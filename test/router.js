@@ -171,3 +171,46 @@ test('Router: upstream events reach ports that loaded the unit', async (t) => {
   assert.equal(chat.packets.at(-1), event);
   assert.equal(cache.packets.length, count);
 });
+
+test('Router: replacing the upstream retires forwarded work', async (t) => {
+  Metacom.transport.routertest = RouterTransport;
+  const options = { transport: 'routertest' };
+  const router = new MetacomRouter({ ...options, url: 'old' });
+  t.after(() => {
+    router.close();
+    delete Metacom.transport.routertest;
+  });
+  await router.open();
+  const previous = RouterTransport.last;
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const receive = (packet) => router.receive(port, JSON.stringify(packet));
+  receive({ type: 'metacom:stream', id: 'forwarded' });
+  receive({ type: 'call', id: 'call', method: 'remote/read' });
+  const init = { type: 'stream', id: 'forwarded', name: 'file', size: 1 };
+  previous.emit('message', JSON.stringify(init));
+  const local = router.createStream(port, 'file', 1);
+  const next = Metacom.create('new', options);
+  await next.open();
+  const current = RouterTransport.last;
+  router.replaceUpstream(next);
+  assert.equal(router.server, next);
+  assert.equal(previous.active, false);
+  assert.deepEqual(JSON.parse(port.packets.at(-1)), {
+    type: 'stream',
+    id: 'forwarded',
+    status: 'terminate',
+  });
+  const error = JSON.parse(port.packets.at(-2));
+  assert.equal(error.id, 'call');
+  assert.equal(error.error.code, 503);
+  const count = port.packets.length;
+  previous.emit('message', JSON.stringify(init));
+  assert.equal(port.packets.length, count);
+  assert.equal(local.write(Uint8Array.of(7)), true);
+  local.end();
+  receive({ type: 'call', id: 'call', method: 'remote/read' });
+  const reply = { type: 'callback', id: 'call', result: 'new' };
+  current.emit('message', JSON.stringify(reply));
+  assert.deepEqual(JSON.parse(port.packets.at(-1)), reply);
+});

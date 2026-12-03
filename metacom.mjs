@@ -903,20 +903,20 @@ class ClientWsTransport extends ClientTransport {
   }
 
   write(data) {
-    if (!this.active) throw new Error('Not connected');
-    this.#socket.send(data);
-    return this.#socket.bufferedAmount < BUFFER_HIGH_WATER_BYTES;
+    const socket = this.#socket;
+    if (socket?.readyState !== WebSocket.OPEN) throw new Error('Not connected');
+    socket.send(data);
+    return socket.bufferedAmount < BUFFER_HIGH_WATER_BYTES;
   }
 
   // Browser WebSocket has no drain event, bufferedAmount is polled
   async drain() {
-    while (this.#isBuffered()) await delay(DRAIN_INTERVAL_MS);
-  }
-
-  #isBuffered() {
     const socket = this.#socket;
-    if (!socket) return false;
-    return socket.bufferedAmount >= BUFFER_HIGH_WATER_BYTES;
+    while (socket?.readyState === WebSocket.OPEN) {
+      if (socket.bufferedAmount < BUFFER_HIGH_WATER_BYTES) return;
+      await delay(DRAIN_INTERVAL_MS);
+    }
+    throw new Error('Connection closed');
   }
 }
 
@@ -1029,8 +1029,11 @@ class ClientRtcTransport extends ClientTransport {
     return this.#endpoint.write(data);
   }
 
-  drain() {
-    return this.#endpoint?.drain() ?? Promise.resolve();
+  async drain() {
+    const endpoint = this.#endpoint;
+    if (!endpoint) throw new Error('RTC transport is not connected');
+    await endpoint.drain();
+    if (endpoint.closed) throw new Error('RTC channel closed');
   }
 
   announce(id) {
@@ -1754,18 +1757,14 @@ const chunkDecode = (chunk) => {
 
 const PUSH_EVENT = Symbol();
 const PULL_EVENT = Symbol();
+const ABORT_EVENT = Symbol();
 const DEFAULT_HIGH_WATER_MARK = 32;
 const MAX_PENDING_PUSHES = 1000;
+const MAX_BUFFERED_STREAM_BYTES = 64 * 1024 * 1024;
 
 const isStreamMeta = (name, size) => {
   const isSize = Number.isSafeInteger(size) && size >= 0;
   return typeof name === 'string' && isSize;
-};
-
-// Works for both node:stream Writable and metautil Emitter
-const waitEvent = (emitter, eventName) => {
-  const executor = (resolve) => emitter.once(eventName, resolve);
-  return new Promise(executor);
 };
 
 class MetaReadable extends Emitter {
@@ -1775,22 +1774,40 @@ class MetaReadable extends Emitter {
   bytesRead = 0;
   highWaterMark = DEFAULT_HIGH_WATER_MARK;
   #pending = [];
+  #received = 0;
+  #buffered = 0;
+  #ending = false;
+  #failure = null;
+  #cancel = null;
 
   constructor(id, name, size, options = {}) {
     super();
     this.id = id;
     this.name = name;
     this.size = size;
-    const { highWaterMark } = options;
+    const { highWaterMark, cancel } = options;
     if (highWaterMark) this.highWaterMark = highWaterMark;
+    this.#cancel = cancel;
   }
 
   // Chunks over highWaterMark wait in arrival order, pull moves them to queue
   async push(data) {
-    if (this.queue.length <= this.highWaterMark) return this.#enqueue(data);
-    if (this.#pending.length >= MAX_PENDING_PUSHES) {
+    if (!this.streaming || this.#ending) {
+      throw new Error('Stream has ended');
+    }
+    if (data.byteLength > this.size - this.#received) {
+      const error = new Error('Stream exceeded its declared size');
+      await this.terminate(error);
+      throw error;
+    }
+    const buffered = this.#buffered + data.byteLength;
+    const isFull = this.#pending.length >= MAX_PENDING_PUSHES;
+    if (isFull || buffered > MAX_BUFFERED_STREAM_BYTES) {
       throw new Error('Stream overflow occurred');
     }
+    this.#buffered = buffered;
+    this.#received += data.byteLength;
+    if (this.queue.length <= this.highWaterMark) return this.#enqueue(data);
     return new Promise((resolve) => {
       this.#pending.push({ data, resolve });
     });
@@ -1803,20 +1820,58 @@ class MetaReadable extends Emitter {
   }
 
   async finalize(writable) {
-    const onError = () => this.terminate();
-    writable.once('error', onError);
-    for await (const chunk of this) {
-      const needDrain = !writable.write(chunk);
-      if (needDrain) await waitEvent(writable, 'drain');
+    if (writable.destroyed) {
+      await this.terminate();
+      throw new Error('Destination closed before stream completion');
     }
-    this.emit('end');
-    writable.end();
-    await waitEvent(writable, 'close');
-    writable.off('error', onError);
+    let failure = null;
+    let waiting = null;
+    const onError = (error) => {
+      failure ??= error;
+      waiting?.(failure);
+      this.terminate().catch((error) => emitError(this, error));
+    };
+    const onClose = () => {
+      if (!writable.writableFinished) {
+        onError(new Error('Destination closed before stream completion'));
+      }
+    };
+    const wait = async (event, action) => {
+      let listener = null;
+      try {
+        await new Promise((resolve, reject) => {
+          if (failure) return void reject(failure);
+          waiting = reject;
+          listener = resolve;
+          writable.once(event, listener);
+          action?.();
+        });
+      } finally {
+        waiting = null;
+        if (listener) writable.off(event, listener);
+      }
+    };
+    writable.once('error', onError);
+    writable.once('close', onClose);
+    this.once(ABORT_EVENT, onError);
+    try {
+      for await (const chunk of this) {
+        if (!writable.write(chunk)) await wait('drain');
+      }
+      await wait('finish', () => writable.end());
+      await this.emit('end');
+    } catch (error) {
+      writable.destroy();
+      throw failure ?? error;
+    } finally {
+      this.off(ABORT_EVENT, onError);
+      writable.off('error', onError);
+      writable.off('close', onClose);
+    }
   }
 
   pipe(writable) {
-    this.finalize(writable).catch((error) => this.emit('error', error));
+    this.finalize(writable).catch((error) => emitError(this, error));
     return writable;
   }
 
@@ -1829,48 +1884,75 @@ class MetaReadable extends Emitter {
   }
 
   async close() {
-    await this.stop(false);
-    const { bytesRead, size } = this;
-    const isComplete = bytesRead === size;
-    this.status = isComplete ? 'closed' : 'terminated';
-    if (isComplete) return;
-    throw new Error(`Stream size mismatch: ${bytesRead} of ${size} bytes`);
+    if (this.streaming) {
+      this.#ending = true;
+      const { size } = this;
+      if (this.#received !== size) {
+        this.abort(
+          new Error(`Stream size mismatch: ${this.#received} of ${size} bytes`),
+        );
+      }
+      await this.#waitForReads();
+      if (this.streaming) this.#finish();
+    }
+    if (this.#failure) throw this.#failure;
   }
 
-  async terminate() {
-    await this.stop(true);
-    this.status = 'terminated';
+  async terminate(error) {
+    if (!this.streaming) return;
+    const cancel = this.#cancel;
+    this.abort(error);
+    await cancel?.(this);
+  }
+
+  abort(error = new Error('Stream terminated')) {
+    if (this.streaming) this.#finish(error);
   }
 
   async stop(force = false) {
-    if (!force) {
-      while (this.streaming && this.queue.length > 0) {
-        await this.toPromise(PULL_EVENT);
-      }
+    this.#ending = true;
+    if (!force) await this.#waitForReads();
+    if (this.streaming) this.#finish();
+  }
+
+  async #waitForReads() {
+    while (this.streaming && this.queue.length > 0) {
+      await this.toPromise(PULL_EVENT);
     }
+  }
+
+  #finish(error = null) {
+    this.#failure = error;
+    this.status = error ? 'terminated' : 'closed';
     this.streaming = false;
     this.queue.length = 0;
+    this.#buffered = 0;
+    this.#cancel = null;
     const pending = this.#pending;
     this.#pending = [];
     for (let i = 0; i < pending.length; i++) {
       const entry = pending[i];
       entry.resolve(entry.data);
     }
+    if (error) this.emit(ABORT_EVENT, error);
     this.emit(PUSH_EVENT, null);
     this.emit(PULL_EVENT);
   }
 
   async read() {
-    if (this.queue.length > 0) return this.pull();
-    const finisher = await this.toPromise(PUSH_EVENT);
-    if (finisher === null) return null;
-    return this.pull();
+    while (this.streaming) {
+      if (this.queue.length > 0) return this.pull();
+      await this.toPromise(PUSH_EVENT);
+    }
+    if (this.#failure) throw this.#failure;
+    return null;
   }
 
   pull() {
     const data = this.queue.shift();
     if (!data) return data;
-    this.bytesRead += data.length;
+    this.bytesRead += data.byteLength;
+    this.#buffered -= data.byteLength;
     const next = this.#pending.shift();
     if (next) next.resolve(this.#enqueue(next.data));
     this.emit(PULL_EVENT);
@@ -1878,23 +1960,32 @@ class MetaReadable extends Emitter {
   }
 
   async *[Symbol.asyncIterator]() {
-    while (this.streaming) {
-      const chunk = await this.read();
-      if (!chunk) return;
-      yield chunk;
+    try {
+      while (true) {
+        const chunk = await this.read();
+        if (chunk === null) return;
+        yield chunk;
+      }
+    } finally {
+      if (this.streaming) await this.terminate();
     }
   }
 }
 
 class MetaWritable extends Emitter {
-  #draining = false;
+  #draining = null;
+  #rejectDrain = null;
+  #failure = null;
+  #closed = false;
+  #onClose = null;
 
-  constructor(id, name, size, transport) {
+  constructor(id, name, size, transport, onClose) {
     super();
     this.id = id;
     this.name = name;
     this.size = size;
     this.transport = transport;
+    this.#onClose = onClose;
     this.init();
   }
 
@@ -1906,28 +1997,97 @@ class MetaWritable extends Emitter {
 
   // Transport returns false when its buffer is full, undefined is writable
   write(data) {
-    const chunk = chunkEncode(this.id, data);
-    const isWritable = this.transport.write(chunk) !== false;
-    if (!isWritable) this.#waitDrain();
-    return isWritable;
+    if (this.#failure) throw this.#failure;
+    if (this.#closed) throw new Error('Stream has ended');
+    try {
+      if (data.byteLength > MAX_BUFFERED_STREAM_BYTES) {
+        throw new RangeError('Stream chunk exceeds the size limit');
+      }
+      const bytes = new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      );
+      const chunk = chunkEncode(this.id, bytes);
+      const isWritable = this.transport.write(chunk) !== false;
+      if (!isWritable) this.#waitDrain();
+      return isWritable;
+    } catch (error) {
+      this.abort(error);
+      throw error;
+    }
   }
 
-  async #waitDrain() {
+  #waitDrain() {
     if (this.#draining) return;
-    this.#draining = true;
-    await this.transport.drain();
-    this.#draining = false;
-    this.emit('drain');
+    this.#draining = new Promise((resolve, reject) => {
+      this.#rejectDrain = reject;
+      const wait = this.transport.drain?.() ?? Promise.resolve();
+      wait.then(resolve, reject);
+    });
+    this.#draining.then(
+      () => {
+        this.#clearDrain();
+        if (!this.#closed) this.emit('drain');
+      },
+      (error) => {
+        this.#clearDrain();
+        this.abort(error);
+      },
+    );
+  }
+
+  #clearDrain() {
+    this.#draining = null;
+    this.#rejectDrain = null;
+  }
+
+  async drain() {
+    if (this.#failure) throw this.#failure;
+    await this.#draining;
+    if (this.#failure) throw this.#failure;
+  }
+
+  toPromise(event) {
+    if (event === 'drain') return this.drain();
+    return super.toPromise(event);
+  }
+
+  removeListener(event, listener) {
+    this.off(event, listener);
+    return this;
   }
 
   end() {
-    const packet = { type: 'stream', id: this.id, status: 'end' };
-    this.transport.send(packet);
+    if (this.#closed) return;
+    try {
+      this.transport.send({ type: 'stream', id: this.id, status: 'end' });
+    } catch (error) {
+      this.abort(error);
+      throw error;
+    }
+    this.#finish();
   }
 
   terminate() {
-    const packet = { type: 'stream', id: this.id, status: 'terminate' };
-    this.transport.send(packet);
+    if (this.#closed) return;
+    this.abort();
+    this.transport.send({ type: 'stream', id: this.id, status: 'terminate' });
+  }
+
+  abort(error = new Error('Stream terminated')) {
+    if (this.#closed) return;
+    this.#failure = error;
+    this.#rejectDrain?.(error);
+    this.#finish();
+    emitError(this, error);
+  }
+
+  #finish() {
+    this.#closed = true;
+    this.#onClose?.(this);
+    this.#onClose = null;
+    this.emit('close').catch((error) => emitError(this, error));
   }
 }
 
@@ -1936,6 +2096,9 @@ class MetaWritable extends Emitter {
 // Blob is the only input that can not be viewed synchronously
 const toByteView = (input) => {
   if (input instanceof Uint8Array) return input;
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
   if (typeof input.arrayBuffer === 'function') return null;
   return new Uint8Array(input);
 };
@@ -2088,7 +2251,7 @@ class Metacom extends Emitter {
       const id = entry[0];
       if (this.#expected.has(id)) continue;
       this.#streams.delete(id);
-      entry[1].terminate().catch((error) => this.#report(error));
+      entry[1].abort(new Error('Connection closed'));
     }
   }
 
@@ -2121,6 +2284,8 @@ class Metacom extends Emitter {
     this.#reconnectTimer = null;
     this.#outbox = [];
     Metacom.connections.delete(this);
+    this.#expected.clear();
+    this.#terminateStreams();
     this.#transport.close();
   }
 
@@ -2188,22 +2353,51 @@ class Metacom extends Emitter {
 
   getStream(id) {
     const stream = this.#streams.get(id);
-    if (stream) return stream;
+    if (stream instanceof MetaReadable) return stream;
     throw new Error(`Stream ${id} is not initialized`);
   }
 
   createStream(name, size) {
+    if (!isStreamMeta(name, size)) {
+      throw new TypeError('Invalid stream metadata');
+    }
     const id = this.#generateId();
-    return new MetaWritable(id, name, size, this);
+    if (this.#streams.has(id)) throw new Error('Stream id already in use');
+    const onClose = (stream) => this.#removeStream(id, stream);
+    const writable = new MetaWritable(id, name, size, this, onClose);
+    this.#streams.set(id, writable);
+    return writable;
   }
 
   // Stream id is created by the receiver and passed to the server in args
   createReadable() {
     const id = this.#generateId();
-    const readable = new MetaReadable(id, '', 0);
-    this.#streams.set(id, readable);
+    if (this.#streams.has(id)) throw new Error('Stream id already in use');
+    const readable = this.#openReadable(id, '', 0);
     this.#expected.add(id);
-    this.#transport.announce(id);
+    try {
+      this.#transport.announce(id);
+    } catch (error) {
+      this.#removeStream(id, readable);
+      readable.abort(error);
+      throw error;
+    }
+    return readable;
+  }
+
+  #removeStream(id, stream) {
+    if (this.#streams.get(id) !== stream) return;
+    this.#expected.delete(id);
+    this.#streams.delete(id);
+  }
+
+  #openReadable(id, name, size) {
+    const cancel = (readable) => {
+      this.#removeStream(id, readable);
+      if (this.active) this.send({ type: 'stream', id, status: 'terminate' });
+    };
+    const readable = new MetaReadable(id, name, size, { cancel });
+    this.#streams.set(id, readable);
     return readable;
   }
 
@@ -2212,11 +2406,16 @@ class Metacom extends Emitter {
     const consumer = this.createStream(name, size);
     const { id } = consumer;
     const upload = async () => {
-      for await (const chunk of blob.stream()) {
-        const isWritable = consumer.write(chunk);
-        if (!isWritable) await consumer.toPromise('drain');
+      try {
+        for await (const chunk of blob.stream()) {
+          const isWritable = consumer.write(chunk);
+          if (!isWritable) await consumer.drain();
+        }
+        consumer.end();
+      } catch (error) {
+        consumer.terminate();
+        throw error;
       }
-      consumer.end();
     };
     return { id, upload };
   }
@@ -2234,9 +2433,14 @@ class Metacom extends Emitter {
     }
     if (!id) throw new Error('Packet structure error');
     if (type === 'callback') {
-      const isForeign = proxy !== null && !this.#calls.has(id);
-      if (isForeign) return void proxy.packet(packet, data);
-      return void this.#handleCallback(packet);
+      if (this.#calls.has(id)) return void this.#handleCallback(packet);
+      const stream = this.#streams.get(id);
+      if (stream && packet.error) {
+        this.#removeStream(id, stream);
+        return void stream.abort(new MetacomError(packet.error));
+      }
+      if (proxy) return void proxy.packet(packet, data);
+      throw new Error(`Callback ${id} not found`);
     }
     if (type !== 'stream') return;
     const isForeign = proxy !== null && !this.#streams.has(id);
@@ -2265,6 +2469,9 @@ class Metacom extends Emitter {
     const { id, name, size, status } = packet;
     const stream = this.#streams.get(id);
     if (status === undefined) {
+      if (!isStreamMeta(name, size)) {
+        throw new TypeError('Invalid stream metadata');
+      }
       if (this.#expected.delete(id)) {
         stream.name = name;
         stream.size = size;
@@ -2273,18 +2480,17 @@ class Metacom extends Emitter {
       if (stream) {
         throw new Error(`Stream ${name} is already initialized`);
       }
-      const readable = new MetaReadable(id, name, size);
-      this.#streams.set(id, readable);
+      this.#openReadable(id, name, size);
       return;
     }
     if (!stream) throw new Error(`Stream ${id} is not initialized`);
     const isEnd = status === 'end';
     if (!isEnd && status !== 'terminate') return;
     try {
-      if (isEnd) await stream.close();
-      else await stream.terminate();
+      if (isEnd && stream instanceof MetaReadable) await stream.close();
+      else stream.abort();
     } finally {
-      this.#streams.delete(id);
+      this.#removeStream(id, stream);
     }
   }
 
@@ -2297,7 +2503,15 @@ class Metacom extends Emitter {
       if (!this.#proxy) throw new Error(`Stream ${id} is not initialized`);
       return void this.#proxy.binary(id, byteView);
     }
-    await stream.push(payload);
+    if (!(stream instanceof MetaReadable)) {
+      throw new Error(`Stream ${id} is not readable`);
+    }
+    try {
+      await stream.push(payload);
+    } catch (error) {
+      await stream.terminate(error);
+      throw error;
+    }
   }
 
   async load(...units) {
@@ -2370,6 +2584,10 @@ const SWEEP_INTERVAL_MS = 10 * 1000;
 const PROXY_QUEUE_SIZE = 1000;
 const BAD_REQUEST = { message: 'Bad Request', code: 400 };
 const DUPLICATE_CALL = { message: 'Duplicate call id', code: 409 };
+const UPSTREAM_REPLACED = {
+  message: 'Upstream connection replaced',
+  code: 503,
+};
 const FINAL_STATUSES = ['end', 'terminate'];
 
 // Router without upstream delivers nothing and keeps uploads local
@@ -2397,16 +2615,24 @@ const encodeCallback = (id, result) => {
   return JSON.stringify(packet);
 };
 
-const createRoute = (port, upload, expires) => ({
+const createRoute = (port, upload, expires, upstream = null) => ({
   port,
   upload,
   expires,
+  upstream,
   packet: null,
   init: null,
   readable: null,
+  writable: null,
   local: false,
   forwarded: false,
 });
+
+const createUpstream = (options) => {
+  const { url, upstream, queueSize = PROXY_QUEUE_SIZE } = options;
+  if (!url && !upstream) return NO_UPSTREAM;
+  return upstream ?? Metacom.create(url, { ...options, queueSize });
+};
 
 // Attached port seen by handlers, like server Client: events to this port,
 // its streams, and `close` when the port is detached
@@ -2481,6 +2707,8 @@ class MetacomRouter extends Emitter {
   #units = new Map();
   #interfaces = new Map();
   #upstream = NO_UPSTREAM;
+  #unlisten = null;
+  #retired = new WeakSet();
   #connecting = false;
   #attempted = false;
   #callTimeout = CALL_TIMEOUT_MS;
@@ -2506,23 +2734,103 @@ class MetacomRouter extends Emitter {
     if (sweepInterval) this.#sweepInterval = sweepInterval;
     this.#localStreams = options.localStreams ?? false;
     this.#getClients = options.getClients ?? null;
-    this.#upstream = this.#createUpstream(options);
+    this.#upstream = createUpstream(options);
+    if (this.#hasUpstream()) this.#unlisten = this.#listen(this.#upstream);
   }
 
-  #createUpstream(options) {
-    const url = options.url;
-    if (!url && !options.upstream) return NO_UPSTREAM;
-    const queueSize = options.queueSize ?? PROXY_QUEUE_SIZE;
-    const upstreamOptions = { ...options, queueSize };
+  #listen(server) {
+    const current = () => this.#upstream === server;
     const proxy = {
-      packet: (packet, data) => this.#route(packet, data),
-      binary: (id, data) => this.#routeBinary(id, data),
+      packet: (packet, data) => {
+        if (current()) this.#route(packet, data);
+      },
+      binary: (id, data) => {
+        if (current()) this.#routeBinary(id, data);
+      },
     };
-    const server = options.upstream ?? Metacom.create(url, upstreamOptions);
+    const open = () => {
+      if (current()) this.#publishUpstream(true, false);
+    };
+    const close = () => {
+      if (!current()) return;
+      this.#abortStreams();
+      this.#publishUpstream(false, false);
+    };
+    const error = (reason) => {
+      if (current()) this.#escalate(reason);
+    };
+    const unlisten = () => {
+      server.off('open', open);
+      server.off('close', close);
+      server.off('error', error);
+      server.setProxy(null);
+    };
     server.setProxy(proxy);
-    server.on('close', () => this.#abortStreams());
-    server.on('error', (error) => this.#escalate(error));
-    return server;
+    try {
+      server.on('open', open);
+      server.on('close', close);
+      server.on('error', error);
+    } catch (reason) {
+      unlisten();
+      throw reason;
+    }
+    return unlisten;
+  }
+
+  #publishUpstream(connected, replaced) {
+    const server = this.#upstream;
+    const status = { server, connected, replaced };
+    this.emit('upstream', status).catch((error) => this.#escalate(error));
+  }
+
+  replaceUpstream(server) {
+    if (!(server instanceof Metacom) || !server.active) {
+      throw new TypeError('An active Metacom connection is required');
+    }
+    const previous = this.#upstream;
+    if (server === previous) return;
+    if (this.#retired.has(server)) throw new Error('Upstream is retired');
+    const unlisten = this.#listen(server);
+    this.#unlisten?.();
+    this.#upstream = server;
+    this.#unlisten = unlisten;
+    this.#connecting = false;
+    this.#attempted = true;
+    this.#interfaces.clear();
+    this.#retireForwarding();
+    if (previous !== NO_UPSTREAM) {
+      this.#retired.add(previous);
+      this.#closeRetired(previous);
+    }
+    if (this.#upstream === server) this.#publishUpstream(server.active, true);
+  }
+
+  #closeRetired(server) {
+    const close = () => {
+      try {
+        server.close();
+      } catch (error) {
+        this.#escalate(error);
+      }
+    };
+    // A connection attempt may still reach open after close on a transport.
+    if (!server.active) server.once('open', close);
+    close();
+  }
+
+  #retireForwarding() {
+    for (const [id, { port, units }] of this.#calls) {
+      this.#calls.delete(id);
+      if (units) this.#sendInterface(port, id, units);
+      else sendError(port, id, UPSTREAM_REPLACED);
+    }
+    for (const [id, stream] of this.#streams) {
+      const { port, upload, expires, local, forwarded } = stream;
+      if (local || (!forwarded && this.#localStreams)) continue;
+      this.#streams.delete(id);
+      if (!upload) sendTerminate(port, id);
+      else if (expires === 0) sendError(port, id, UPSTREAM_REPLACED);
+    }
   }
 
   #hasUpstream() {
@@ -2531,13 +2839,18 @@ class MetacomRouter extends Emitter {
 
   async open() {
     if (!this.#hasUpstream() || this.#upstream.active) return;
+    const upstream = this.#upstream;
     this.#connecting = !this.#attempted;
     try {
-      await this.#upstream.open();
+      await upstream.open();
+    } catch (error) {
+      if (this.#upstream === upstream) throw error;
     } finally {
-      this.#connecting = false;
-      this.#attempted = true;
-      if (!this.#upstream.active) this.#describePending();
+      if (this.#upstream === upstream) {
+        this.#connecting = false;
+        this.#attempted = true;
+        if (!upstream.active) this.#describePending();
+      }
     }
   }
 
@@ -2576,11 +2889,22 @@ class MetacomRouter extends Emitter {
     this.detach(id);
     const client = new RouterClient(id, port, this);
     const units = new Set();
-    this.#ports.set(port, { id, clientId, callTimeout, client, units });
-    if (id) this.#peers.set(id, port);
-    port.addEventListener('message', ({ data }) => {
+    const onMessage = ({ data }) => {
       this.receive(port, data);
+    };
+    const onClose = () => this.#removePort(port);
+    const listeners = { onMessage, onClose };
+    this.#ports.set(port, {
+      id,
+      clientId,
+      callTimeout,
+      client,
+      units,
+      listeners,
     });
+    if (id) this.#peers.set(id, port);
+    port.addEventListener('message', onMessage);
+    port.addEventListener('close', onClose);
     port.start();
     this.#startSweep();
     this.emit('connect', id);
@@ -2595,9 +2919,11 @@ class MetacomRouter extends Emitter {
 
   #removePort(port) {
     if (!this.#ports.has(port)) return;
-    const { id, client } = this.#ports.get(port);
+    const { id, client, listeners } = this.#ports.get(port);
     this.#ports.delete(port);
     this.#peers.delete(id);
+    port.removeEventListener?.('message', listeners.onMessage);
+    port.removeEventListener?.('close', listeners.onClose);
     for (const entry of this.#calls) {
       if (entry[1].port === port) this.#calls.delete(entry[0]);
     }
@@ -2606,20 +2932,25 @@ class MetacomRouter extends Emitter {
       const stream = entry[1];
       if (stream.port !== port) continue;
       this.#streams.delete(streamId);
-      if (stream.readable) {
-        stream.readable.terminate().catch((error) => this.#escalate(error));
+      const error = new Error('Peer disconnected');
+      stream.readable?.abort(error);
+      stream.writable?.abort(error);
+      if (stream.forwarded && stream.expires === 0) {
+        this.#terminateUpstream(streamId);
       }
-      const isUploading = stream.upload && stream.expires === 0;
-      if (isUploading) this.#terminateUpload(streamId);
     }
     port.close();
     client.emit('close').catch((error) => this.#escalate(error));
     this.emit('disconnect', id);
   }
 
-  #terminateUpload(id) {
+  #terminateUpstream(id) {
     if (!this.#upstream.active) return;
-    this.#upstream.send({ type: 'stream', id, status: 'terminate' });
+    try {
+      this.#upstream.send({ type: 'stream', id, status: 'terminate' });
+    } catch (error) {
+      this.#escalate(error);
+    }
   }
 
   #startSweep() {
@@ -2634,9 +2965,13 @@ class MetacomRouter extends Emitter {
       if (entry[1].expires <= now) this.#calls.delete(entry[0]);
     }
     for (const entry of this.#streams) {
-      const { expires } = entry[1];
+      const [id, stream] = entry;
+      const { expires, port, upload } = stream;
       const isExpired = expires !== 0 && expires <= now;
-      if (isExpired) this.#streams.delete(entry[0]);
+      if (!isExpired) continue;
+      this.#streams.delete(id);
+      stream.readable?.abort(new Error('Stream expired'));
+      if (!upload) sendTerminate(port, id);
     }
     this.#sweepClients().catch((error) => this.#escalate(error));
   }
@@ -2787,48 +3122,72 @@ class MetacomRouter extends Emitter {
   // Finished upload keeps its route for a while to pass server errors
   #forwardStream(port, packet, data) {
     const { id, status } = packet;
-    if (this.#localStreams) return void this.#localStream(port, packet, data);
     const existing = this.#streams.get(id);
     if (existing && existing.port !== port) {
       return void sendError(port, id, BAD_REQUEST);
     }
+    if (status === 'terminate' && existing && !existing.upload) {
+      this.#streams.delete(id);
+      if (existing.writable) existing.writable.abort();
+      if (existing.forwarded) this.#terminateUpstream(id);
+      return;
+    }
+    if (this.#localStreams) return void this.#localStream(port, packet, data);
     if (!this.#upstream.active) {
       this.#streams.delete(id);
       return void sendError(port, id, SERVICE_UNAVAILABLE);
     }
+    const isInit = status === undefined;
+    const invalidInit =
+      isInit && (existing || !isStreamMeta(packet.name, packet.size));
+    const invalidEnd =
+      !isInit && (!existing?.upload || !FINAL_STATUSES.includes(status));
+    if (invalidInit || invalidEnd) return void sendError(port, id, BAD_REQUEST);
     const { callTimeout } = this.#ports.get(port);
     const expires = status === undefined ? 0 : Date.now() + callTimeout;
-    this.#streams.set(id, createRoute(port, true, expires));
+    const stream = createRoute(port, true, expires, this.#upstream);
+    stream.forwarded = true;
+    this.#streams.set(id, stream);
     this.#upstream.write(data);
   }
 
   getStream(port, id) {
     const stream = this.#streams.get(id);
-    const isOwned = stream?.port === port && stream.upload;
+    const isOwned = stream?.port === port && stream.upload && stream.packet;
     if (!isOwned || stream.forwarded) {
       throw new Error('Local stream is not available');
     }
     stream.local = true;
+    if (stream.readable) return stream.readable;
     const { name, size } = stream.packet;
-    stream.readable ??= new MetaReadable(id, name, size);
+    const cancel = () => {
+      if (this.#streams.get(id) !== stream) return;
+      this.#streams.delete(id);
+      sendTerminate(port, id);
+    };
+    stream.readable = new MetaReadable(id, name, size, { cancel });
     return stream.readable;
   }
 
   createStream(port, name, size, id = generateUUID()) {
     if (!this.#ports.has(port)) throw new Error('Peer disconnected');
     const existing = this.#streams.get(id);
-    if (existing && (existing.port !== port || existing.upload)) {
+    if (
+      existing &&
+      (existing.port !== port || existing.upload || existing.writable)
+    ) {
       throw new Error('Stream id already in use');
     }
     if (!isStreamMeta(name, size)) {
       throw new TypeError('Invalid stream metadata');
     }
-    this.#streams.set(id, createRoute(port, false, 0));
+    const stream = createRoute(port, false, 0);
+    stream.local = true;
+    this.#streams.set(id, stream);
     const transport = {
       send: (packet) => {
         if (!this.#ports.has(port)) return;
         port.postMessage(JSON.stringify(packet));
-        if (packet.status) this.#streams.delete(id);
       },
       write: (data) => {
         if (!this.#ports.has(port)) throw new Error('Peer disconnected');
@@ -2836,7 +3195,16 @@ class MetacomRouter extends Emitter {
       },
       drain: () => port.drain?.() ?? Promise.resolve(),
     };
-    return new MetaWritable(id, name, size, transport);
+    const onClose = () => {
+      if (this.#streams.get(id) === stream) this.#streams.delete(id);
+    };
+    try {
+      stream.writable = new MetaWritable(id, name, size, transport, onClose);
+      return stream.writable;
+    } catch (error) {
+      onClose();
+      throw error;
+    }
   }
 
   #localStream(port, packet, data) {
@@ -2849,7 +3217,8 @@ class MetacomRouter extends Emitter {
       if (stream || !isStreamMeta(name, size)) {
         return void sendError(port, id, BAD_REQUEST);
       }
-      stream = createRoute(port, true, Date.now() + this.#callTimeout);
+      const expires = Date.now() + this.#callTimeout;
+      stream = createRoute(port, true, expires, this.#upstream);
       stream.packet = packet;
       stream.init = data;
       this.#streams.set(id, stream);
@@ -2861,11 +3230,17 @@ class MetacomRouter extends Emitter {
     if (stream.local || !this.#hasUpstream()) {
       const readable = this.getStream(port, id);
       const isEnd = status === 'end';
-      const finishing = isEnd ? readable.close() : readable.terminate();
-      finishing.catch((error) => {
-        this.#replyError(port, id, error.message, 400);
-      });
-      this.#streams.delete(id);
+      if (!isEnd) {
+        this.#streams.delete(id);
+        readable.abort();
+        return;
+      }
+      readable
+        .close()
+        .catch((error) => this.#replyError(port, id, error.message, 400))
+        .finally(() => {
+          if (this.#streams.get(id) === stream) this.#streams.delete(id);
+        });
       return;
     }
     if (!this.#forwardUpload(port, id, stream, data)) return;
@@ -2874,6 +3249,11 @@ class MetacomRouter extends Emitter {
 
   // Upload not claimed by a local handler goes upstream, its init first
   #forwardUpload(port, id, stream, data) {
+    if (stream.upstream !== this.#upstream) {
+      this.#streams.delete(id);
+      sendError(port, id, UPSTREAM_REPLACED);
+      return false;
+    }
     if (!this.#upstream.active) {
       sendError(port, id, SERVICE_UNAVAILABLE);
       return false;
@@ -2894,6 +3274,9 @@ class MetacomRouter extends Emitter {
     if (stream.local || !this.#hasUpstream()) {
       const readable = this.getStream(port, id);
       readable.push(payload).catch((error) => {
+        if (this.#streams.get(id) !== stream) return;
+        this.#streams.delete(id);
+        readable.abort(error);
         this.#replyError(port, id, error.message, 400);
       });
       return;
@@ -2915,11 +3298,10 @@ class MetacomRouter extends Emitter {
   // Tab creates download stream id before the call that fills the stream
   #expectStream(port, id) {
     if (!isId(id)) return;
-    const existing = this.#streams.get(id);
-    if (existing && existing.port !== port) return;
+    if (this.#streams.has(id)) return;
     const { callTimeout } = this.#ports.get(port);
     const expires = Date.now() + 2 * callTimeout;
-    this.#streams.set(id, createRoute(port, false, expires));
+    this.#streams.set(id, createRoute(port, false, expires, this.#upstream));
   }
 
   #route(packet, data) {
@@ -2927,9 +3309,16 @@ class MetacomRouter extends Emitter {
     if (type === 'event') return void this.#publish(packet.name, data);
     if (type === 'callback') return void this.#routeCallback(packet, data);
     const stream = this.#streams.get(id);
-    if (!stream) return;
-    if (packet.status === undefined) stream.expires = 0;
-    else this.#streams.delete(id);
+    if (!stream || stream.local || stream.upstream !== this.#upstream) {
+      if (packet.status === undefined) this.#terminateUpstream(id);
+      return;
+    }
+    if (packet.status === undefined) {
+      stream.expires = 0;
+      stream.forwarded = true;
+    } else {
+      this.#streams.delete(id);
+    }
     stream.port.postMessage(data);
   }
 
@@ -2944,20 +3333,23 @@ class MetacomRouter extends Emitter {
       return void port.postMessage(reply);
     }
     const stream = this.#streams.get(id);
-    if (stream) stream.port.postMessage(data);
+    if (stream && !stream.local && stream.upstream === this.#upstream) {
+      if (packet.error) this.#streams.delete(id);
+      stream.port.postMessage(data);
+    }
   }
 
   #routeBinary(id, data) {
     const stream = this.#streams.get(id);
-    if (stream) stream.port.postMessage(data);
+    if (stream?.forwarded && !stream.upload) stream.port.postMessage(data);
   }
 
   // Server forgets streams on reconnect, expected downloads stay routed
   #abortStreams() {
     for (const entry of this.#streams) {
       const id = entry[0];
-      const { port, expires, upload } = entry[1];
-      if (expires !== 0) continue;
+      const { port, expires, upload, forwarded } = entry[1];
+      if (expires !== 0 || !forwarded) continue;
       if (upload) sendError(port, id, SERVICE_UNAVAILABLE);
       else sendTerminate(port, id);
       this.#streams.delete(id);
@@ -3360,13 +3752,15 @@ class MetacomProxy extends MetacomRouter {
       return scope.clients.matchAll({ includeUncontrolled: true, type: 'all' });
     };
     super({ ...options, url: options.url ?? getWorkerUrl(), getClients });
+    this.#connected = this.active;
     this.#scope = scope;
     this.#listener = (event) => this.#control(event);
     scope.addEventListener('message', this.#listener);
     this.on('connect', (id) => this.#tabs.add(id));
     this.on('disconnect', (id) => this.#tabs.delete(id));
-    this.server.on('open', () => this.#notify(true));
-    this.server.on('close', () => this.#notify(false));
+    this.on('upstream', ({ server, connected, replaced }) => {
+      if (server === this.server) this.#notify(connected, replaced);
+    });
   }
 
   #control(event) {
@@ -3384,11 +3778,11 @@ class MetacomProxy extends MetacomRouter {
   }
 
   // Failed reconnect attempts close the transport again and again
-  #notify(connected) {
-    if (this.#connected === connected) return;
+  #notify(connected, refresh = false) {
+    if (!refresh && this.#connected === connected) return;
     this.#connected = connected;
     const message = { type: 'metacom:status', connected };
-    for (const id of this.#tabs) this.port(id).postMessage(message);
+    for (const id of this.#tabs) this.port(id)?.postMessage(message);
   }
 
   // Disconnect goes through the port to follow packets sent before it

@@ -85,6 +85,12 @@ test('Integration / Metacom client with Server', async (t) => {
           return `Hello, ${name}`;
         },
       },
+      connection: {
+        handler: async (_args, { client }) => ({
+          peer: client.connection,
+          frozen: Object.isFrozen(client.connection),
+        }),
+      },
       fail: {
         handler: async () => {
           const error = new Error('Boom');
@@ -140,6 +146,14 @@ test('Integration / Metacom client with Server', async (t) => {
     await client.load('test');
     const result = await client.api.test.hello({ name: 'Max' });
     assert.strictEqual(result, 'Hello, Max');
+    const { peer, frozen } = await client.api.test.connection();
+    assert.deepStrictEqual(peer, {
+      transport: 'websocket',
+      secure: false,
+      localAddress: '127.0.0.1',
+      remoteAddress: '127.0.0.1',
+    });
+    assert.strictEqual(frozen, true);
   });
 
   await t.test('HTTP RPC: load and call public method', async () => {
@@ -148,6 +162,8 @@ test('Integration / Metacom client with Server', async (t) => {
     await client.load('test');
     const result = await client.api.test.hello({ name: 'Ada' });
     assert.strictEqual(result, 'Hello, Ada');
+    const { peer } = await client.api.test.connection();
+    assert.strictEqual(peer, null);
   });
 
   await t.test('WS RPC: propagates method errors', async () => {

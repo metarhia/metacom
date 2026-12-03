@@ -49,7 +49,7 @@ const populateStream = (stream) => {
   const fill = (buffer) => {
     const readable = Readable.from(buffer);
     readable.on('data', (chunk) => stream.push(chunk));
-    readable.on('end', () => stream.stop());
+    readable.on('end', () => stream.close());
     return readable;
   };
   return { with: fill };
@@ -181,7 +181,7 @@ test('MetaReadable', async (t) => {
   });
 
   await t.test('push: rejects when too many chunks wait', async () => {
-    const stream = new MetaReadable('id', 'name', 0, { highWaterMark: 1 });
+    const stream = new MetaReadable('id', 'name', 1003, { highWaterMark: 1 });
     const pushes = new Array(1002).fill(null);
     for (let i = 0; i < pushes.length; i++) {
       pushes[i] = stream.push(Buffer.from([i]));
@@ -192,16 +192,19 @@ test('MetaReadable', async (t) => {
     await Promise.all(pushes);
   });
 
-  await t.test('close: rejects when size does not match', async () => {
+  await t.test('close: rejects a truncated stream', async () => {
     const short = new MetaReadable('id1', 'name', 10);
-    const long = new MetaReadable('id2', 'name', 2);
     await short.push(Buffer.alloc(4));
-    await long.push(Buffer.alloc(4));
-    short.read();
-    long.read();
     await assert.rejects(short.close(), /Stream size mismatch: 4 of 10 bytes/);
-    await assert.rejects(long.close(), /Stream size mismatch: 4 of 2 bytes/);
+    await assert.rejects(short.read(), /Stream size mismatch/);
     assert.strictEqual(short.status, 'terminated');
+  });
+
+  await t.test('push: rejects bytes beyond the declared size', async () => {
+    const long = new MetaReadable('id2', 'name', 2);
+    await assert.rejects(long.push(Buffer.alloc(4)), /exceeded its declared/);
+    await assert.rejects(long.close(), /exceeded its declared/);
+    assert.strictEqual(long.status, 'terminated');
   });
 
   await t.test('close: waits for queued chunks to be read', async () => {
