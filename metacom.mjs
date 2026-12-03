@@ -2700,6 +2700,7 @@ class MetacomRouter extends Emitter {
   #instance = generateUUID();
   #getClients = null;
   #localStreams = false;
+  #localIntrospection = false;
   #ports = new Map();
   #peers = new Map();
   #calls = new Map();
@@ -2733,6 +2734,7 @@ class MetacomRouter extends Emitter {
     if (callTimeout) this.#callTimeout = callTimeout;
     if (sweepInterval) this.#sweepInterval = sweepInterval;
     this.#localStreams = options.localStreams ?? false;
+    this.#localIntrospection = options.localIntrospection ?? false;
     this.#getClients = options.getClients ?? null;
     this.#upstream = createUpstream(options);
     if (this.#hasUpstream()) this.#unlisten = this.#listen(this.#upstream);
@@ -3054,7 +3056,10 @@ class MetacomRouter extends Emitter {
     const units = Array.isArray(args) ? args : [];
     const loaded = this.#ports.get(port).units;
     for (let i = 0; i < units.length; i++) loaded.add(units[i]);
+    const allLocal =
+      this.#localIntrospection && units.every((unit) => this.#units.has(unit));
     const isReachable = this.#upstream.active || this.#connecting;
+    if (allLocal) return void this.#sendInterface(port, id, units);
     if (isReachable) return void this.#forwardCall(port, id, data, units);
     this.#sendInterface(port, id, units);
   }

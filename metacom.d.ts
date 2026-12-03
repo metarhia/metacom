@@ -318,6 +318,7 @@ export class MetacomProxy extends MetacomRouter {
 export interface RouterOptions extends MetacomProxyOptions {
   upstream?: Metacom;
   localStreams?: boolean;
+  localIntrospection?: boolean;
   getClients?: () => Promise<Array<{ id: string }> | null>;
 }
 
