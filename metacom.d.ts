@@ -27,8 +27,46 @@ export class MetacomError extends Error {
 // MetacomError does not tell: a reply with any message makes one
 export function isMetacomError(error: unknown): boolean;
 
+// Inbound streams of one peer that no handler claimed yet: how many are
+// open and how many bytes they hold, each its id, its name and 256 bytes,
+// and 256 more for each chunk besides its own. A new one past either bound is
+// refused with 429, a chunk past maxBytes fails its stream
+export class StreamQuota {
+  streams: number;
+  bytes: number;
+  maxStreams: number;
+  // The lower one of both limits while the peer is not known
+  readonly maxBytes: number;
+  // Defaults: 4096 streams, 64 MiB and 4 MiB. isKnown is asked for each use,
+  // without it the peer is known
+  constructor(options?: UnclaimedStreamOptions, isKnown?: () => boolean);
+  // Whether a new stream with this id and name fits
+  accepts(id: string, name: string): boolean;
+}
+
+// Bounds of the inbound streams that no one claimed yet: those a client opens
+// on a server, a server on its client, or an RTC peer on the other. A stream
+// a client expects with createReadable() does not count
+export interface UnclaimedStreamOptions {
+  // 4096 by default
+  maxUnclaimedStreams?: number;
+  // 64 MiB by default
+  maxUnclaimedBytes?: number;
+  // The same while the peer is not known, 4 MiB by default. A server knows a
+  // client by its application session or by an endpoint session whose client
+  // key `trusted` or `verify` accepted, an end of a WebRTC link its peer by
+  // such an endpoint session
+  maxInitialUnclaimedBytes?: number;
+}
+
 export interface ReadableOptions {
   highWaterMark?: number;
+  // Called by terminate()
+  cancel?: (readable: MetaReadable) => void | Promise<void>;
+  // The stream counts against it until claim()
+  quota?: StreamQuota;
+  // With a quota, terminate after this many ms without a claim or a chunk.
+  timeout?: number;
 }
 
 export class MetaReadable extends Emitter {
@@ -40,17 +78,23 @@ export class MetaReadable extends Emitter {
   status: string;
   bytesRead: number;
   highWaterMark: number;
+  // A handler took the stream with getStream()
+  readonly claimed: boolean;
+  // Chunks that wait for the reader to take what is queued
+  readonly waiting: number;
   constructor(
     id: string,
     name: string,
     size: number,
     options?: ReadableOptions,
   );
+  claim(): void;
   push(data: ArrayBufferView): Promise<ArrayBufferView>;
   finalize(writable: Writable): Promise<void>;
   pipe(writable: Writable): Writable;
   toBlob(type?: string): Promise<Blob>;
   close(): Promise<void>;
+  // A failed cancellation is reported through 'error'.
   terminate(): Promise<void>;
   read(): Promise<ArrayBufferView | null>;
   [Symbol.asyncIterator](): AsyncIterableIterator<ArrayBufferView>;
@@ -82,7 +126,10 @@ export class MetaWritable extends Emitter {
   transport: Transport;
   constructor(id: string, name: string, size: number, transport: Transport);
   write(data: ArrayBufferView): boolean;
+  drain(): Promise<void>;
+  removeListener(event: EventName, listener: (data: unknown) => void): this;
   end(): void;
+  // A failed termination notice is reported through 'error'.
   terminate(): void;
 }
 

@@ -32,6 +32,7 @@
     "TRANSPORTS",
     "ClientRtcBridgeTransport",
     "MetacomRtcBridge",
+    "StreamQuota",
     "MetaReadable",
     "MetaWritable",
     "isStreamMeta",
