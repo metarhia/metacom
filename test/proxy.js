@@ -373,14 +373,13 @@ test('MetacomProxy: drops expired calls on flush', async (t) => {
 test('MetacomProxy: answers stream packets with 503 offline', async (t) => {
   const { connect } = await setup(t);
   const tab = await connect('tab1');
-  const errors = [];
-  tab.on('error', (error) => errors.push(error.message));
   const socket = await goOffline();
   const stream = tab.createStream('file', 4);
+  const failure = stream.toPromise('error');
   stream.write(new Uint8Array([1, 2, 3, 4]));
-  await timers.setTimeout(DELIVERY_MS);
+  const error = await failure;
+  assert.strictEqual(error.code, 503);
   assert.strictEqual(socket.sent.length, 0);
-  assert.deepStrictEqual(errors, [`Callback ${stream.id} not found`]);
 });
 
 test('MetacomProxy: local unit is handled in the worker', async (t) => {

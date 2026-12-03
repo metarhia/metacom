@@ -72,6 +72,8 @@ export class MetaWritable extends Emitter {
   transport: Transport;
   constructor(id: string, name: string, size: number, transport: Transport);
   write(data: ArrayBufferView): boolean;
+  drain(): Promise<void>;
+  removeListener(event: EventName, listener: (data: unknown) => void): this;
   end(): void;
   terminate(): void;
 }
@@ -316,7 +318,14 @@ export class MetacomProxy extends MetacomRouter {
 export interface RouterOptions extends MetacomProxyOptions {
   upstream?: Metacom;
   localStreams?: boolean;
+  localIntrospection?: boolean;
   getClients?: () => Promise<Array<{ id: string }> | null>;
+}
+
+export interface RouterUpstreamStatus {
+  server: Metacom;
+  connected: boolean;
+  replaced: boolean;
 }
 
 export class MetacomRouter extends Emitter {
@@ -324,7 +333,13 @@ export class MetacomRouter extends Emitter {
   readonly server: Metacom | null;
   readonly active: boolean;
   constructor(options: RouterOptions);
+  on(
+    eventName: 'upstream',
+    listener: (status: RouterUpstreamStatus) => void,
+  ): void;
+  on(...args: Parameters<Emitter['on']>): void;
   open(): Promise<void>;
+  replaceUpstream(server: Metacom): void;
   close(): void;
   register(unit: string, methods: Record<string, ProxyHandler>): void;
   broadcast(name: string, data?: unknown): void;
@@ -469,8 +484,16 @@ export class ServerHttpTransport extends ServerTransport {
   removeSessionCookie(): void;
 }
 
+export interface WebSocketPeerInfo {
+  readonly transport: 'websocket';
+  readonly secure: boolean;
+  readonly localAddress: string;
+  readonly remoteAddress: string;
+}
+
 export class ServerWsTransport extends ServerTransport {
   static capabilities: TransportCapabilities;
+  readonly peer: WebSocketPeerInfo;
   connection: Connection;
   constructor(req: IncomingMessage, connection: Connection);
   write(data: string | Buffer): boolean;
@@ -550,6 +573,7 @@ export type EventName = PropertyKey;
 
 export class Client extends Emitter {
   source: string;
+  readonly connection: WebSocketPeerInfo | null;
   session: Session | null;
   streams: Map<string, MetaReadable | MetaWritable>;
   constructor(
