@@ -191,6 +191,32 @@ test('MetacomProxy: throws when not in Service Worker context', () => {
   );
 });
 
+test('worker startup extends the connect event', async (t) => {
+  const startup = Promise.withResolvers();
+  const ready = () => startup.promise;
+  const { environment } = await setup(t, { ready });
+  const channel = new MessageChannel();
+  t.after(() => channel.port2.close());
+  const messages = [];
+  channel.port2.on('message', (event) => messages.push(event.type));
+  let lifetime;
+  environment.dispatch({
+    data: { type: 'metacom:connect', id: 'waiting' },
+    source: { id: 'waiting' },
+    ports: [channel.port1],
+    waitUntil: (task) => {
+      lifetime = task;
+    },
+  });
+  assert.ok(lifetime instanceof Promise);
+  await timers.setImmediate();
+  assert.deepEqual(messages, []);
+  startup.resolve();
+  await lifetime;
+  await timers.setTimeout(DELIVERY_MS);
+  assert.equal(messages[0], 'metacom:ready');
+});
+
 test('MetacomProxy: control messages online and offline', async (t) => {
   const { environment } = await setup(t);
   const calls = [];

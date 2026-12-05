@@ -284,6 +284,9 @@ export interface MetacomOptions {
 }
 
 export interface MetacomProxyOptions extends MetacomOptions {
+  ready?: () => Promise<void>;
+  localStreams?: boolean;
+  localIntrospection?: boolean;
   url?: string;
   sweepInterval?: number;
 }
@@ -317,8 +320,6 @@ export class MetacomProxy extends MetacomRouter {
 
 export interface RouterOptions extends MetacomProxyOptions {
   upstream?: Metacom;
-  localStreams?: boolean;
-  localIntrospection?: boolean;
   getClients?: () => Promise<Array<{ id: string }> | null>;
 }
 

@@ -3743,6 +3743,7 @@ const getWorkerUrl = () => {
 
 class MetacomProxy extends MetacomRouter {
   #scope;
+  #ready;
   #listener;
   #tabs = new Set();
   #connected = false;
@@ -3759,6 +3760,7 @@ class MetacomProxy extends MetacomRouter {
     super({ ...options, url: options.url ?? getWorkerUrl(), getClients });
     this.#connected = this.active;
     this.#scope = scope;
+    this.#ready = options.ready;
     this.#listener = (event) => this.#control(event);
     scope.addEventListener('message', this.#listener);
     this.on('connect', (id) => this.#tabs.add(id));
@@ -3771,7 +3773,22 @@ class MetacomProxy extends MetacomRouter {
   #control(event) {
     const type = event.data?.type;
     const handler = Object.hasOwn(CONTROL, type) ? CONTROL[type] : null;
-    if (handler) handler(this, event);
+    if (!handler) return;
+    if (type !== 'metacom:connect' || !this.#ready) {
+      handler(this, event);
+      return;
+    }
+    const connect = async () => {
+      try {
+        await this.#ready();
+        handler(this, event);
+      } catch (error) {
+        event.ports[0]?.close();
+        event.source?.postMessage({ type: 'metacom:reset' });
+        throw error;
+      }
+    };
+    event.waitUntil(connect());
   }
 
   // Tab waits for ready before it treats the port as connected
