@@ -191,6 +191,32 @@ test('MetacomProxy: throws when not in Service Worker context', () => {
   );
 });
 
+test('worker startup extends the connect event', async (t) => {
+  const startup = Promise.withResolvers();
+  const ready = () => startup.promise;
+  const { environment } = await setup(t, { ready });
+  const channel = new MessageChannel();
+  t.after(() => channel.port2.close());
+  const messages = [];
+  channel.port2.on('message', (event) => messages.push(event.type));
+  let lifetime;
+  environment.dispatch({
+    data: { type: 'metacom:connect', id: 'waiting' },
+    source: { id: 'waiting' },
+    ports: [channel.port1],
+    waitUntil: (task) => {
+      lifetime = task;
+    },
+  });
+  assert.ok(lifetime instanceof Promise);
+  await timers.setImmediate();
+  assert.deepEqual(messages, []);
+  startup.resolve();
+  await lifetime;
+  await timers.setTimeout(DELIVERY_MS);
+  assert.equal(messages[0], 'metacom:ready');
+});
+
 test('MetacomProxy: control messages online and offline', async (t) => {
   const { environment } = await setup(t);
   const calls = [];
@@ -373,14 +399,13 @@ test('MetacomProxy: drops expired calls on flush', async (t) => {
 test('MetacomProxy: answers stream packets with 503 offline', async (t) => {
   const { connect } = await setup(t);
   const tab = await connect('tab1');
-  const errors = [];
-  tab.on('error', (error) => errors.push(error.message));
   const socket = await goOffline();
   const stream = tab.createStream('file', 4);
+  const failure = stream.toPromise('error');
   stream.write(new Uint8Array([1, 2, 3, 4]));
-  await timers.setTimeout(DELIVERY_MS);
+  const error = await failure;
+  assert.strictEqual(error.code, 503);
   assert.strictEqual(socket.sent.length, 0);
-  assert.deepStrictEqual(errors, [`Callback ${stream.id} not found`]);
 });
 
 test('MetacomProxy: local unit is handled in the worker', async (t) => {
