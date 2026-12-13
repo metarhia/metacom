@@ -76,3 +76,60 @@ test('utils: internal entry factory is not exported', () => {
   assert.equal(utils.createEntry, undefined);
   assert.equal(typeof utils.registerUnit, 'function');
 });
+
+test('Fifo: keeps order through shifts, unshift and removal', () => {
+  const { Fifo } = require('../lib/utils.js');
+  const queue = new Fifo();
+  assert.equal(queue.length, 0);
+  assert.equal(queue.shift(), null);
+  for (let i = 0; i < 5; i++) queue.push(i);
+  assert.equal(queue.shift(), 0);
+  assert.equal(queue.shift(), 1);
+  queue.unshift('head');
+  assert.equal(queue.length, 4);
+  assert.equal(queue.at(0), 'head');
+  assert.equal(
+    queue.findIndex((item) => item === 3),
+    2,
+  );
+  assert.equal(
+    queue.findIndex((item) => item === 9),
+    -1,
+  );
+  queue.remove(2);
+  const rest = [];
+  while (queue.length > 0) rest.push(queue.shift());
+  assert.deepEqual(rest, ['head', 2, 4]);
+  queue.unshift('only');
+  assert.equal(queue.shift(), 'only');
+  assert.equal(queue.length, 0);
+});
+
+test('Fifo: a long queue compacts and stays in order', () => {
+  const { Fifo } = require('../lib/utils.js');
+  const queue = new Fifo();
+  const count = 10000;
+  for (let i = 0; i < count; i++) queue.push(i);
+  for (let i = 0; i < count / 2; i++) assert.equal(queue.shift(), i);
+  for (let i = count; i < count + 100; i++) queue.push(i);
+  assert.equal(queue.length, count / 2 + 100);
+  assert.equal(queue.at(0), count / 2);
+  let expected = count / 2;
+  while (queue.length > 0) assert.equal(queue.shift(), expected++);
+  assert.equal(expected, count + 100);
+});
+
+test('SizedFifo: bytes follow every change of the queue', () => {
+  const { SizedFifo } = require('../lib/utils.js');
+  const queue = new SizedFifo();
+  for (const size of [1, 2, 4]) queue.push({ size });
+  queue.unshift({ size: 8 });
+  assert.equal(queue.bytes, 15);
+  assert.equal(queue.shift().size, 8);
+  assert.equal(queue.remove(1).size, 2);
+  assert.equal(queue.bytes, 5);
+  queue.shift();
+  queue.shift();
+  assert.equal(queue.shift(), null);
+  assert.equal(queue.bytes, 0);
+});

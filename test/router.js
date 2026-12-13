@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { MetacomRouter, Metacom, ClientTransport } = require('../metacom.js');
 const { RtcTarget } = require('./helpers/rtc.js');
 const { chunkEncode } = require('../lib/chunks-browser.js');
+const { portHop, webrtcHop } = require('../lib/protection.js');
 
 class RouterTransport extends ClientTransport {
   static last;
@@ -26,7 +27,10 @@ class RouterTransport extends ClientTransport {
   }
 }
 
+const localHops = () => [portHop()];
+
 class RouterPort extends RtcTarget {
+  hops = localHops;
   packets = [];
   postMessage(data) {
     this.packets.push(data);
@@ -38,6 +42,28 @@ class RouterPort extends RtcTarget {
     this.closed = true;
   }
 }
+
+test('Router: only local ports can share an upstream', async (t) => {
+  const upstream = new Metacom('local', new RouterTransport('local'));
+  const worker = new MetacomRouter({ upstream });
+  const host = new MetacomRouter();
+  t.after(() => {
+    worker.close();
+    host.close();
+  });
+  await worker.open();
+  const peer = new RouterPort();
+  peer.hops = () => [webrtcHop('remote')];
+  assert.throws(() => worker.attach(peer), /local ports/);
+  host.attach(peer, { id: 'peer' });
+  assert.throws(() => host.replaceUpstream(upstream), /local ports/);
+  assert.equal(host.server, null);
+  assert.equal(worker.server, upstream);
+  const call = { type: 'call', id: '1', method: 'other/read' };
+  host.receive(peer, JSON.stringify(call));
+  assert.equal(JSON.parse(peer.packets[0]).error.code, 503);
+  assert.deepEqual(RouterTransport.last.sent, []);
+});
 
 test('Router: colliding call IDs cannot steal callbacks', async (t) => {
   Metacom.transport.routertest = RouterTransport;
@@ -249,4 +275,41 @@ test('Router: replacing the upstream retires forwarded work', async (t) => {
   const reply = { type: 'callback', id: 'call', result: 'new' };
   current.emit('message', JSON.stringify(reply));
   assert.deepEqual(JSON.parse(port.packets.at(-1)), reply);
+});
+
+test('Router: a port keeps routes of its last finished uploads', async (t) => {
+  Metacom.transport.routertest = RouterTransport;
+  const router = new MetacomRouter({ url: 'peer', transport: 'routertest' });
+  t.after(() => {
+    router.close();
+    delete Metacom.transport.routertest;
+  });
+  await router.open();
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const bound = 1024;
+  const count = bound + 10;
+  for (let i = 0; i < count; i++) {
+    const id = `u${i}`;
+    const init = { type: 'stream', id, name: 'file', size: 1 };
+    router.receive(port, JSON.stringify(init));
+    router.receive(port, chunkEncode(id, new Uint8Array([7])));
+    const end = { type: 'stream', id, status: 'end' };
+    router.receive(port, JSON.stringify(end));
+  }
+  const ends = RouterTransport.last.sent.filter(
+    (data) => typeof data === 'string' && data.includes('"end"'),
+  );
+  assert.equal(ends.length, count, 'every upload ended upstream');
+  const errorOf = (id) => {
+    const error = { message: 'Stream failed', code: 400 };
+    return JSON.stringify({ type: 'callback', id, error });
+  };
+  const before = port.packets.length;
+  for (let i = 0; i < count; i++) {
+    RouterTransport.last.emit('message', errorOf(`u${i}`));
+  }
+  const errors = port.packets.slice(before).map((data) => JSON.parse(data).id);
+  const kept = Array.from({ length: bound }, (_, i) => `u${count - bound + i}`);
+  assert.deepEqual(errors, kept);
 });

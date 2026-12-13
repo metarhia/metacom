@@ -7,8 +7,10 @@ const metacom = require('../metacom.js');
 const { Metacom, MetacomPeer, MetacomProxy } = metacom;
 const { MetacomRtcBridge, ClientRtcBridgeTransport } = metacom;
 const { ClientEventTransport } = metacom;
+const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
 const { RtcTarget, RtcMockPeer, rtcSignals, rtcOptions } = helpers;
+const { mockFingerprint } = helpers;
 
 globalThis.RTCPeerConnection = RtcMockPeer;
 
@@ -212,4 +214,243 @@ test('RTC bridge: controller change, reattach and bounded drain', async (t) => {
   await draining;
   await delay(10);
   assert.equal(second.closed, true);
+});
+
+test('RTC bridge: protection reaches the worker and its tabs', async (t) => {
+  const { worker } = bridgeWorker(t);
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const proxy = new MetacomProxy({
+    url: 'host',
+    transport: 'rtc-bridge',
+    bridge: { peerId: 'host', authorize: (client) => client.id === 'owner' },
+  });
+  const idle = proxy.server.protection;
+  assert.deepEqual(
+    idle.hops.map((hop) => hop.link),
+    ['rtc-bridge', 'webrtc'],
+  );
+  assert.equal(idle.hops[1].fingerprints, null);
+  assert.equal(idle.ordinary, 'hop');
+  const opening = proxy.open();
+  const accepting = host.open();
+  const bridge = MetacomRtcBridge.attach(worker, rtcOptions(signaling));
+  const transport = new ClientEventTransport('host');
+  const tab = new Metacom('host', transport, { worker });
+  t.after(() => {
+    tab.close();
+    proxy.close();
+    bridge.close();
+    host.close();
+  });
+  await Promise.all([opening, accepting, bridge.ready]);
+  await tab.open();
+  const peers = [...RtcMockPeer.peers.values()];
+  const offer = peers.find((peer) => peer.localDescription.type === 'offer');
+  const answer = peers.find((peer) => peer.localDescription.type === 'answer');
+  const upstream = proxy.server.protection;
+  const links = upstream.hops.map((hop) => hop.link);
+  assert.deepEqual(links, ['rtc-bridge', 'webrtc']);
+  assert.equal(upstream.hops[0].network, false);
+  const webrtc = upstream.hops[1];
+  assert.equal(webrtc.name, 'host');
+  assert.equal(webrtc.authenticated, 'fingerprint');
+  assert.equal(webrtc.fingerprints.local, mockFingerprint(offer.id));
+  assert.equal(webrtc.fingerprints.remote, mockFingerprint(answer.id));
+  const tabLinks = tab.protection.hops.map((hop) => hop.link);
+  assert.deepEqual(tabLinks, ['service-worker', 'rtc-bridge', 'webrtc']);
+  assert.equal(tab.protection.hops[2].name, 'host');
+  assert.equal(tab.protection.ordinary, 'hop');
+  assert.equal(tab.protection.intermediaries, 'unknown');
+
+  const statuses = [];
+  tab.on('status', (status) => void statuses.push(status));
+  await until(() => tab.protection.hops[2].route === 'direct');
+  assert.equal(proxy.server.protection.hops[1].route, 'direct');
+  assert.equal(tab.protection.hops[2].route, 'direct');
+  offer.candidateTypes = ['relay', 'host'];
+  offer.sctp.transport.iceTransport.dispatch('selectedcandidatepairchange');
+  await until(() => tab.protection.hops[2].route === 'relay');
+  assert.equal(proxy.server.protection.hops[1].route, 'relay');
+  assert.equal(tab.protection.hops[2].route, 'relay');
+  assert.equal(statuses.at(-1).protection, tab.protection);
+});
+
+test('RTC bridge: attachment of the first version is rejected', async (t) => {
+  const { worker } = bridgeWorker(t);
+  const transport = new ClientRtcBridgeTransport('host');
+  const options = { bridge: { peerId: 'host', authorize: () => true } };
+  const pending = transport.open(options);
+  pending.catch(() => {});
+  t.after(() => transport.close());
+  const { port1, port2 } = new MessageChannel();
+  const reply = new Promise((resolve) => {
+    port1.addEventListener('message', ({ data }) => resolve(data));
+  });
+  port1.start();
+  const attach = {
+    protocol: 'metacom:rtc-bridge',
+    version: 1,
+    generation: 'old',
+    kind: 'attach',
+    peerId: 'host',
+  };
+  worker.postMessage(attach, [port2]);
+  const answer = await reply;
+  assert.equal(answer.kind, 'error');
+  assert.match(answer.message, /rejected/);
+  port1.close();
+});
+
+test('RTC bridge: a required endpoint session reaches the tabs', async (t) => {
+  const { worker } = bridgeWorker(t);
+  const signaling = rtcSignals();
+  const { subtle } = globalThis.crypto;
+  const algorithm = { name: 'Ed25519' };
+  const keys = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
+  const spki = new Uint8Array(await subtle.exportKey('spki', keys.publicKey));
+  const digest = new Uint8Array(await subtle.digest('SHA-256', spki));
+  const hex = Buffer.from(digest).toString('hex');
+  const identity = { publicKey: keys.publicKey, privateKey: keys.privateKey };
+  const host = new MetacomPeer({
+    rtc: rtcOptions(signaling, 'answerer'),
+    protection: { session: 'required', identity },
+  });
+  host.register('test', { echo: ({ value }) => value });
+  const proxy = new MetacomProxy({
+    url: 'host',
+    transport: 'rtc-bridge',
+    bridge: { peerId: 'host', authorize: (client) => client.id === 'owner' },
+    protection: { session: 'required', trusted: [`sha-256:${hex}`] },
+  });
+  const opening = proxy.open();
+  const accepting = host.open();
+  const bridge = MetacomRtcBridge.attach(worker, rtcOptions(signaling));
+  const transport = new ClientEventTransport('host');
+  const tab = new Metacom('host', transport, { worker });
+  t.after(() => {
+    tab.close();
+    proxy.close();
+    bridge.close();
+    host.close();
+  });
+  await Promise.all([opening, accepting, bridge.ready]);
+  await tab.open();
+  const upstream = proxy.server.protection;
+  assert.equal(upstream.endpoint.state, 'established');
+  assert.equal(upstream.endpoint.binding, 'dtls');
+  assert.equal(upstream.endpoint.audience, 'rtc:host');
+  assert.equal(upstream.hops[1].authenticated, 'verified');
+  await until(() => tab.protection.endpoint.state === 'established');
+  const { endpoint, hops } = tab.protection;
+  assert.equal(tab.protection.ordinary, 'endpoint');
+  assert.equal(tab.protection.selected, 'endpoint');
+  assert.equal(tab.protection.intermediaries, 'none');
+  assert.equal(endpoint.id, upstream.endpoint.id);
+  assert.equal(endpoint.peer.verified, true);
+  assert.equal(hops[2].authenticated, 'verified');
+  await tab.load('test');
+  assert.equal(await tab.api.test.echo({ value: 7 }), 7);
+  const seen = host.protection('caller');
+  assert.equal(seen.endpoint.state, 'established');
+  assert.equal(seen.endpoint.id, upstream.endpoint.id);
+});
+
+test('RTC bridge: a tab calls and streams sealed to the host', async (t) => {
+  const { worker } = bridgeWorker(t);
+  const signaling = rtcSignals();
+  const { subtle } = globalThis.crypto;
+  const algorithm = { name: 'Ed25519' };
+  const keys = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
+  const spki = new Uint8Array(await subtle.exportKey('spki', keys.publicKey));
+  const digest = new Uint8Array(await subtle.digest('SHA-256', spki));
+  const hex = Buffer.from(digest).toString('hex');
+  const identity = { publicKey: keys.publicKey, privateKey: keys.privateKey };
+  const host = new MetacomPeer({
+    rtc: rtcOptions(signaling, 'answerer'),
+    protection: { session: 'auto', identity },
+  });
+  const methods = {
+    echo: (args, context) => context.sealed,
+    upload: async ({ id }, context) => {
+      const chunks = [];
+      for await (const chunk of context.getStream(id)) chunks.push(chunk);
+      return Buffer.concat(chunks).toString();
+    },
+    download: ({ id }, context) => {
+      const stream = context.createStream('d', 4, id);
+      queueMicrotask(() => {
+        stream.write(Buffer.from('down'));
+        stream.end();
+      });
+      return id;
+    },
+  };
+  host.register('secure', methods, { protect: true });
+  const proxy = new MetacomProxy({
+    url: 'host',
+    transport: 'rtc-bridge',
+    bridge: { peerId: 'host', authorize: (client) => client.id === 'owner' },
+    protection: { trusted: [`sha-256:${hex}`], protect: ['secure'] },
+  });
+  const opening = proxy.open();
+  const accepting = host.open();
+  const bridge = MetacomRtcBridge.attach(worker, rtcOptions(signaling));
+  const transport = new ClientEventTransport('host');
+  const tab = new Metacom('host', transport, { worker });
+  t.after(() => {
+    tab.close();
+    proxy.close();
+    bridge.close();
+    host.close();
+  });
+  await Promise.all([opening, accepting, bridge.ready]);
+  await tab.open();
+  await tab.load('secure');
+  assert.equal(await tab.api.secure.echo({}), true);
+  const writable = tab.createStream('u', 2, { protect: true });
+  const uploading = tab.api.secure.upload({ id: writable.id });
+  writable.write(Buffer.from('up'));
+  writable.end();
+  assert.equal(await uploading, 'up');
+  const readable = tab.createReadable({ protect: true });
+  await tab.api.secure.download({ id: readable.id });
+  const blob = await readable.toBlob();
+  assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), 'down');
+  const { endpoint } = proxy.server.protection;
+  assert.equal(endpoint.state, 'established');
+  assert.equal(endpoint.binding, 'dtls');
+});
+
+test('RTC bridge: owner facts never make WebRTC local', async (t) => {
+  const { worker } = bridgeWorker(t);
+  const { ClientRtcTransport } = metacom;
+  const { hops } = ClientRtcTransport.prototype;
+  ClientRtcTransport.prototype.hops = function localHops() {
+    return hops.call(this).map((hop) => ({ ...hop, network: false }));
+  };
+  t.after(() => {
+    ClientRtcTransport.prototype.hops = hops;
+  });
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const proxy = new MetacomProxy({
+    url: 'host',
+    transport: 'rtc-bridge',
+    bridge: { peerId: 'host', authorize: (client) => client.id === 'owner' },
+  });
+  const opening = proxy.open();
+  const accepting = host.open();
+  const bridge = MetacomRtcBridge.attach(worker, rtcOptions(signaling));
+  t.after(() => {
+    proxy.close();
+    bridge.close();
+    host.close();
+  });
+  await Promise.all([opening, accepting, bridge.ready]);
+  const upstream = proxy.server.protection;
+  assert.equal(upstream.hops[1].link, 'webrtc');
+  assert.equal(upstream.hops[1].network, true);
+  assert.notEqual(upstream.ordinary, 'local');
+  assert.notEqual(upstream.selected, 'local');
 });

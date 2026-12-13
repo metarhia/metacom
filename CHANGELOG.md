@@ -2,16 +2,168 @@
 
 ## [Unreleased][unreleased]
 
+- The link no longer keeps a table of plain inbound streams: test option
+  `plainLimit` and `tracked.plain` are removed.
+- Queues of the link take from their head in constant time.
 - Breaking change for RTC hosts. `MetacomPeer` serves registered methods
   locally and rejects `upstream` and top-level `url`.
+  Only local ports may share an upstream through `MetacomRouter`.
   Direct peer RPC, media relay and the worker RTC bridge remain available.
+- Offline calls with no queue fail immediately. Calls waiting for keys
+  can be cancelled before the link assigns a record number. A worker owns
+  download reservations until the first stream packet arrives.
+- Queued writes respect transport backpressure. A rejected numbered record
+  fails the session immediately. Empty hop lists follow the same unknown
+  network policy as the public connection description.
+- Sealed text records use lookup tables for base64url, a sealed chunk is
+  copied once, and an RTC host parses each packet once and reads its SDP
+  only for protected traffic. A listener lets go of the first bytes of a
+  connection once its protocol is known.
+- Every connection describes its protection as facts: `metacom.protection`,
+  `client.protection`, `Context#protection`, `RouterClient#protection`,
+  `ProxyContext#protection` and `peer.protection(peerId)` hold one frozen,
+  JSON-safe `Protection` with `hops`, `endpoint`, `ordinary`, `selected` and
+  `intermediaries`, replaced as a whole and announced by a `'protection'`
+  event; hops report TLS, DTLS fingerprints and the selected ICE route, and
+  `loopback` only from the URL or the accepted socket address
+- A link nothing is known about is a `link: 'unknown'` network hop without
+  encryption: a transport that reports no links, an empty hop list, a tab
+  whose worker has no valid upstream description and a router port that is
+  not a `MessagePort` are never described as local
+- In a browser `authenticated: 'certificate'` means the browser accepted the
+  certificate, including an exception the user made; Node.js clients report
+  `'none'` for TLS hops, and server hops never report a certificate
+- `status` is `{ connected, protection }`; `metacom:ready` and
+  `metacom:status` carry the upstream's description, which a tab reads
+  field by field and recomputes; `MetacomProxy` re-sends it when the
+  upstream changes or is replaced, and `MetacomRouter` emits `'protection'`
+  for its current upstream
+- Breaking: the RTC bridge protocol is version 2: the owner reports its
+  WebRTC hop with a `facts` message before `ready` and on change
+- `'protection'` on a server `Client` is a local event and is never sent to
+  the remote side
+- Endpoint sessions: a `protection` policy on `Metacom`, `MetacomProxy` and
+  `MetacomRouter` (initiator), `Server` and an RTC host `MetacomPeer`
+  (responder) with `encryption`, `session`, `identity` (a private key or a
+  `sign` hook), `trusted`, `verify` (only `true` accepts), `requireKey`,
+  `names` and `timeout`; an identity's key pair is checked before traffic
+- A SIGMA-I handshake over WebCrypto (X25519, Ed25519 or ECDSA P-256,
+  HKDF-SHA-256, AES-GCM) with a transcript over every negotiated field and,
+  for WebRTC, a binding to both DTLS fingerprints in role order;
+  `protection.endpoint` reports `state`, `code`, `role`, `sealing`, `peer`,
+  `audience`, `binding` and `id`, and a WebRTC hop is
+  `authenticated: 'verified'` only for the bound certificates
+- `metacom.exportBinding(label, context)`, `client.exportBinding` and
+  `Context#exportBinding` derive 32 bytes from the exporter secret of the
+  connection's established session under an application label (visible
+  ASCII without spaces, up to 64 bytes, `metacom/` reserved) and an
+  optional context of up to 1024 bytes, the same on both ends and
+  different in any other session; `EPROTECTION` without an established
+  session, for a tab behind the proxy, from the moment `close()` is called
+  or the session's teardown begins, and when the session ends meanwhile.
+  The exporter secret is a non-extractable key and is in no description
+- `close()` on `Metacom` and on a server `Client` ends the endpoint session
+  at once, before the transport reports the close, and drops what arrives
+  meanwhile; `open()` right after `close()` waits for the transport to
+  close and connects anew instead of resolving on the closing connection,
+  and `active` is `false` in between. A WebSocket peer that does not answer
+  the close frame within 1 second is let go then, with one `close` event,
+  and events of a socket let go reach no later connection
+- `close()` while a WebSocket connects, or while the client identity is
+  checked, rejects the pending `open()` with `Connection closed` in every
+  session mode; before, the socket opened anyway and the session was
+  established
+- `session: 'required'` holds calls, events and streams until established;
+  `EUNTRUSTED`, `EHANDSHAKE` and `ERECORD` close without reconnect until
+  `open()`, `EPROTECTION` (no session available) may reconnect, and
+  `EUNENCRYPTED` refuses unencrypted network hops; one session per
+  connection, and a handshake step that ends after its connection has no
+  effect
+- Before a session is established a link queues at most 1,024 packets and
+  4 MiB, then alerts `limit`
+- `endpoint.peer` names the key that completed the handshake: authorize by
+  it only calls with `context.sealed`, or any call when `ordinary` is
+  `endpoint`
+- Selected protection: `protection.protect` (`'unit'`, `'unit/name'`,
+  `'*'`, or a responder predicate) seals chosen calls with their replies
+  and cancels, events and streams in the endpoint session with AES-256-GCM
+  records (per-direction keys, strict 64-bit sequence nonces, 2^24 records
+  per key, then reconnect with new keys); protected traffic never goes
+  unsealed, it fails with `EPROTECTION`
+- A connection whose session broke or ended writes nothing more in the
+  clear, a server that requires a session sends no event before it, and a
+  sealed stream replaces a plain one started with its id
+- `register(unit, methods, { protect: true })` on `Server`, `MetacomRouter`,
+  `MetacomProxy` and `MetacomPeer`: the methods run only for calls that
+  arrived sealed, or over a local port
+- `Context#sealed` and `ProxyContext#sealed`: the basis for authorizing by
+  the session's peer key; `context.createStream` seals with its call,
+  `context.getStream` refuses an unsealed stream in a sealed call
+- `{ protect }` option for `createStream`, `createReadable`,
+  `createBlobUploader` and `client.createStream`
+- `metacom.relay(packet, data, protect, timeout)` handles worker traffic
+  with a boolean protection flag. Packet proxies receive a `sealed` flag.
+- The client's endpoint session becomes `established` only after the
+  server's first sealed record proves it holds the keys
+- Replayed, reordered, spliced or cut records fail with `ERECORD` and close
+  the connection; unsealed packets for sealed calls and protected streams,
+  including their closing packets, are dropped and reported as
+  `EPROTECTION`
+- Breaking: inside an endpoint session every binary chunk carries a kind
+  byte after its id (`0x00` plain, `0x01` record); both ends switch at the
+  accept and the confirm, whatever the session outcome
+- A link opens at most 256 records or 8 MiB at a time and keeps arrival
+  order; it accepts at most 4,096 open protected streams (then alerts
+  `limit`) and remembers 65,536 open plain streams, forgetting the oldest;
+  it lets go of a stream of the peer that it terminates
+- Transports may implement `pause()` and `resume()`: a Node.js server stops
+  reading a connection with more than 16 MiB waiting to be opened and
+  resumes below 4 MiB, and its heartbeat keeps a paused connection alive
+- Routers forward at most 1,024 streams per port through the upstream and
+  answer `429 Too many streams` past it; a finished upload stops counting,
+  takes no further chunks (400) and keeps its route only to pass server
+  errors, for the last 1,024 finished uploads of a port
+- Tabs behind `MetacomProxy` see their worker's endpoint session
+- Procedure `enter(context)` and `leave(context)` receive the call context,
+  so hosts can limit calls per client; an `enter` refusal with a numeric
+  `code` is answered with that code
+- Calls take `{ signal, timeout }` in `api[unit][name](args, options)` and
+  `peer.call`: `timeout` is an integer 0..2147483647 ms, `0` starts no timer
+  and requires a signal, other values throw `TypeError`; an abort rejects
+  with `signal.reason`, the timer with `MetacomError` code `ETIMEOUT`, and
+  both send `{ type: 'cancel', id }` for a written call or drop a queued one
+- New wire packet `{ type: 'cancel', id }`, never answered; the call packet
+  carries `timeout` only when the caller passed it, and routers read it
+- Handlers get `context.signal` on `Server`, `MetacomRouter`,
+  `MetacomProxy` and port links: it aborts with `ECANCELED` on cancel and
+  `ECONNRESET` on close; a cancel works only for a call of the same
+  connection or port, an aborted call is not answered, and a duplicate
+  active id is answered 409; `client.createContext(signal)` is the host hook
+- A closed transport rejects written calls with `ECONNRESET` and
+  `metacom.close()` rejects all pending calls; a late reply for an unknown
+  id is dropped silently instead of raising "Callback not found"
+- Routers accept cancel and deliver it upstream; a closed tab or port
+  cancels its forwarded calls and aborts its local handlers; a call packet
+  `timeout` overrides the route lifetime and `0` skips the sweep; routes
+  dropped by the sweep are cancelled upstream; a closed upstream answers
+  503 to calls already written, while calls still queued, also during
+  `restore`, wait for the reconnect and stay cancellable
+- Routers answer 409 to a port call whose id is pending for a call of the
+  router's own upstream connection, and 400 to a call packet with an
+  invalid `timeout`; `router.close()` also closes ports attached with an
+  empty id
+- New `Metacom.cancel(id)`, `Metacom.queued(id)` and `Metacom.pending(id)`;
+  `Metacom.deliver(data, timeout, id)` takes the call id
 - `register` on `Server`, `MetacomRouter`, `MetacomProxy` and `MetacomPeer`
   returns `unregister()`: identity-checked and idempotent, it drops an empty
   unit and its introspection entry; router and peer `register` throw
   `TypeError` for `access` other than `'public'`
+- A `{ type: 'cancel' }` packet posted to the HTTP `/api` is answered 400
 - Fix: the HTTP server transport emits `close` from the response, not the
   request, which closed as soon as the body was read and destroyed the
   `Client` before the handler replied
+- `MetacomError` is exported from `lib/utils.js` and its `code` may be a
+  string; `MetacomPacket.error.code` is `number | string`
 - WebSocket `Connection.send` accepts any `ArrayBufferView`, server frames
   are written without intermediate objects
 - WebSocket server ping timer does not keep the process alive

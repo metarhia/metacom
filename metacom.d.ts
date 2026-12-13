@@ -13,8 +13,17 @@ import { Writable } from 'node:stream';
 import { Emitter } from 'metautil';
 
 export class MetacomError extends Error {
-  code: number;
-  constructor(options: { message: string; code: number });
+  code: number | string;
+  constructor(options: { message: string; code: number | string });
+}
+
+// Options of a call: `api[unit][name](args, options)` and `peer.call`.
+// `timeout` (ms, integer 0..2147483647, else TypeError) defaults to
+// `callTimeout`; `0` starts no timer and needs a `signal`, so a call without a timer always has an owner who can end it.
+// An abort rejects the call with `signal.reason` and cancels it on the callee.
+export interface CallOptions {
+  signal?: AbortSignal;
+  timeout?: number;
 }
 
 export interface ReadableOptions {
@@ -52,6 +61,161 @@ export interface Transport {
   drain?(): Promise<void>;
 }
 
+// Facts about the protection of one connection, never a trust judgement.
+// Frozen and JSON-safe, replaced as a whole when a fact changes
+
+export interface ProtectionHop {
+  link:
+    | 'websocket'
+    | 'http'
+    | 'webrtc'
+    | 'service-worker'
+    | 'rtc-bridge'
+    | 'port'
+    // Nothing is known about it: described as an unencrypted network hop
+    | 'unknown';
+  // False for a hop inside the process or the origin
+  network: boolean;
+  encryption: 'none' | 'tls' | 'dtls';
+  // certificate: the platform accepted the TLS certificate for the name,
+  // in a browser also one the user made an exception for;
+  // fingerprint: the DTLS certificate matches the signaled fingerprint;
+  // verified: both fingerprints are bound into an established endpoint
+  // session whose peer key was verified
+  authenticated: 'none' | 'certificate' | 'fingerprint' | 'verified';
+  // URL host[:port], SNI of the accepted socket, or the RTC peer id
+  name: string;
+  // From the URL or the socket address, never from what the remote says
+  loopback: boolean;
+  // Selected ICE pair of a WebRTC hop, empty for other hops
+  route: 'direct' | 'relay' | 'unknown' | '';
+  // Certificate fingerprints from the descriptions, 'sha-256 AB:CD:..'
+  fingerprints: { local: string; remote: string } | null;
+  // Accepted socket of a server hop
+  remote: { address: string; port: number } | null;
+}
+
+export interface EndpointPeer {
+  fingerprint: string;
+  algorithm: 'Ed25519' | 'ECDSA-P256';
+  verified: boolean;
+  credential: unknown;
+}
+
+// Endpoint session of the path, 'off' until one is negotiated
+export interface EndpointState {
+  state: 'off' | 'pending' | 'established' | 'unavailable' | 'failed';
+  code:
+    | ''
+    | 'EPROTECTION'
+    | 'EUNTRUSTED'
+    | 'EHANDSHAKE'
+    | 'ERECORD'
+    | 'EUNENCRYPTED';
+  role: 'initiator' | 'responder' | '';
+  sealing: 'selected' | 'all' | '';
+  peer: EndpointPeer | null;
+  audience: string;
+  binding: 'dtls' | 'none';
+  id: string;
+}
+
+// Endpoint session policy. The initiator (a client) says hello, the
+// responder (a server or an RTC host) answers. Fields are checked when the
+// policy is given and a wrong one is a TypeError
+export interface ProtectionPolicy {
+  // required: an unencrypted network hop is refused with EUNENCRYPTED
+  encryption?: 'optional' | 'required';
+  // required: all traffic waits for an established session, and a failure
+  // closes the connection with no reconnect until open() is called;
+  // auto: answer a hello (responder), negotiate when needed (initiator)
+  session?: 'off' | 'auto' | 'required';
+  // Key of this endpoint, or a function asked at every handshake
+  identity?: EndpointIdentity | EndpointIdentitySource | null;
+  // Accepted peer keys: CryptoKeys or 'sha-256:<hex>' of their SPKI
+  trusted?: ReadonlyArray<string | CryptoKey>;
+  // Called after trusted accepted the key or when trusted is empty: only
+  // true accepts, a throw or anything else rejects with EUNTRUSTED
+  verify?: (peer: EndpointKey) => boolean | Promise<boolean>;
+  // Responder: the initiator must present a key that is accepted
+  requireKey?: boolean;
+  // Responder: audiences this endpoint answers for, any when empty
+  names?: ReadonlyArray<string>;
+  // Handshake timeout in milliseconds, 10000 by default
+  timeout?: number;
+  // Traffic that is sealed in the endpoint session or refused with
+  // EPROTECTION: 'unit' or 'unit/name' of calls and events, '*' for all
+  // traffic (sealing 'all'). A responder may give a predicate of
+  // 'unit/name' that protects every name it does not answer false for.
+  // An initiator that selects traffic starts a session under 'auto'
+  protect?: ReadonlyArray<string> | '*' | ProtectPredicate;
+}
+
+export type ProtectPredicate = (name: string) => boolean;
+
+// Stream option: sealed in the endpoint session, or EPROTECTION when no
+// session can carry it; a tab marks it protected for its worker
+export interface StreamProtection {
+  protect?: boolean;
+}
+
+export type EndpointIdentitySource = () =>
+  EndpointIdentity | null | Promise<EndpointIdentity | null>;
+
+// Ed25519 or ECDSA P-256 key with exactly one of privateKey and sign.
+// sign receives only 'metacom/1 initiator' or 'metacom/1 responder'
+// followed by a 32-byte transcript hash and returns a 64-byte signature.
+// A privateKey is matched to publicKey before the first connection: open()
+// and listen() reject a mismatched pair with TypeError
+export type EndpointIdentity =
+  | {
+      publicKey: CryptoKey;
+      privateKey: CryptoKey;
+      sign?: undefined;
+      // JSON shown to the peer, at most 64 KiB
+      credential?: unknown;
+    }
+  | {
+      publicKey: CryptoKey;
+      privateKey?: undefined;
+      sign: (
+        data: Uint8Array<ArrayBuffer>,
+      ) =>
+        ArrayBuffer | ArrayBufferView | Promise<ArrayBuffer | ArrayBufferView>;
+      credential?: unknown;
+    };
+
+// Peer key as verify sees it, frozen
+export interface EndpointKey {
+  key: CryptoKey;
+  fingerprint: string;
+  algorithm: 'Ed25519' | 'ECDSA-P256';
+  credential: unknown;
+  audience: string;
+  binding: string;
+  role: 'initiator' | 'responder';
+}
+
+export interface Protection {
+  version: 1;
+  // From this side outward, as far as known
+  hops: ReadonlyArray<ProtectionHop>;
+  endpoint: EndpointState;
+  // Unselected traffic: local, none (some network hop is unencrypted),
+  // hop (every network hop is encrypted, ends may read it) or endpoint
+  ordinary: 'local' | 'none' | 'hop' | 'endpoint';
+  // Selected traffic: local, endpoint (session established) or refused
+  selected: 'local' | 'endpoint' | 'refused';
+  // Who may sit on the path: none, ciphertext only (TURN), or unknown
+  // (a TLS terminator, reverse proxy or signaling attacker is not excluded)
+  intermediaries: 'none' | 'ciphertext' | 'unknown';
+}
+
+export interface MetacomStatus {
+  connected: boolean;
+  protection: Protection;
+}
+
 export interface MetacomPacket {
   type: string;
   id?: string;
@@ -60,9 +224,10 @@ export interface MetacomPacket {
   name?: string;
   data?: unknown;
   result?: unknown;
-  error?: { message: string; code: number };
+  error?: { message: string; code: number | string };
   status?: 'end' | 'terminate';
   size?: number;
+  timeout?: number;
 }
 
 export class MetaWritable extends Emitter {
@@ -128,9 +293,23 @@ export class ClientTransport extends Emitter {
   send(obj: object): void;
   write(data: string | ArrayBufferView): boolean | void;
   drain(): Promise<void>;
+  // Optional: stop and restart reading while received data waits
+  pause?(): void;
+  resume?(): void;
+  cancel(id: string): void;
   announce(id: string): void;
   online(): void;
   offline(): void;
+  // Links from this side outward. A transport that does not override it is
+  // described as unknown, never as local. Emit 'protection' (no data) when
+  // the links change
+  hops(): ProtectionHop[];
+  // False for one exchange per request, like HTTP: it carries no session
+  duplex: boolean;
+  // Endpoint a session is meant for: the URL origin or 'rtc:<peerId>'
+  audience(): string;
+  // Endpoint state when another context negotiates for this connection
+  endpoint(): EndpointState | null;
 }
 
 export class ClientWsTransport extends ClientTransport {}
@@ -191,12 +370,18 @@ export interface RtcOpenOptions extends RtcOptions {
 
 export class RtcConnection extends Emitter {
   readonly peerConnection: RTCPeerConnection | null;
+  // Known when the channel is open, 'facts' follows a route change
+  readonly facts: {
+    fingerprints: { local: string; remote: string } | null;
+    route: 'direct' | 'relay' | 'unknown';
+  };
   open(options: RtcOpenOptions): Promise<RTCDataChannel>;
   setTrack(slot: string, track: MediaStreamTrack | null): Promise<void>;
   sender(slot: string): RTCRtpSender | null;
   receiver(slot: string): RTCRtpReceiver | null;
   close(): void;
   on(event: 'track', listener: (event: RtcTrackEvent) => void): void;
+  on(event: 'facts', listener: () => void): void;
   on(event: PropertyKey, listener: (data: unknown) => void): void;
 }
 
@@ -242,29 +427,68 @@ export class Metacom extends Emitter {
   url: string;
   api: Record<string, Emitter>;
   readonly active: boolean;
+  // Facts about the path of this connection, also while it is closed
+  readonly protection: Protection;
+  // 32 bytes both ends of the established endpoint session derive for an
+  // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
+  // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  // EPROTECTION without a session of its own, from close() or the start of
+  // the session's teardown on, and when the session ends meanwhile
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
 
   constructor(
     url: string,
     transport: ClientTransport,
     options?: MetacomOptions,
   );
+  // After close(), waits for the transport to close (at most 1 s for a
+  // WebSocket peer that does not answer), then connects anew; rejects with
+  // 'Connection closed' when close() is called before it connects
   open(): Promise<void>;
+  // Ends the endpoint session at once, then closes the transport
   close(): void;
   load(...units: Array<string>): Promise<void>;
   getStream(id: string): MetaReadable;
-  createStream(name: string, size: number): MetaWritable;
-  createReadable(): MetaReadable;
-  createBlobUploader(blob: Blob): BlobUploader;
+  createStream(
+    name: string,
+    size: number,
+    options?: StreamProtection,
+  ): MetaWritable;
+  createReadable(options?: StreamProtection): MetaReadable;
+  createBlobUploader(blob: Blob, options?: StreamProtection): BlobUploader;
   send(obj: object): void;
   write(data: string | ArrayBufferView): boolean | void;
   drain(): Promise<void>;
   setProxy(proxy: PacketProxy | null): void;
-  deliver(data: string, timeout?: number): boolean;
+  // Timeout in ms, 0 never expires; a queued packet carries the id of its call
+  deliver(data: string, timeout?: number, id?: string): boolean;
+  // Forward a trusted local port's packet (null for a binary chunk).
+  // The upstream seals selected traffic and packets of protected calls
+  // and streams. Set protect to require sealing for this packet as well.
+  // Returns false if protection is unavailable. Queue failures and later
+  // refusals of calls are reported to the proxy.
+  relay(
+    packet: MetacomPacket | null,
+    data: string | Uint8Array,
+    protect?: boolean,
+    timeout?: number,
+  ): boolean;
+  // Tells the callee to stop the call, withdraws it if it is still queued
+  cancel(id: string): void;
+  // The packet of the call waits in the queue: not written, may still run
+  queued(id: string): boolean;
+  // The id belongs to a call of this connection that is not answered yet
+  pending(id: string): boolean;
+  // Announced on open and close and when a fact changes
+  on(eventName: 'protection', listener: (protection: Protection) => void): void;
+  on(eventName: 'status', listener: (status: MetacomStatus) => void): void;
+  on(...args: Parameters<Emitter['on']>): void;
 }
 
+// Packets of the upstream for a router, with whether they arrived sealed
 export interface PacketProxy {
-  packet(packet: MetacomPacket, data: string): void;
-  binary(id: string, data: Uint8Array): void;
+  packet(packet: MetacomPacket, data: string, sealed?: boolean): void;
+  binary(id: string, data: Uint8Array, sealed?: boolean): void;
 }
 
 export interface MetacomOptions {
@@ -281,6 +505,8 @@ export interface MetacomOptions {
   pingInterval?: number;
   pongTimeout?: number;
   handshakeTimeout?: number;
+  // Initiator policy; a tab behind a proxy has none, its worker negotiates
+  protection?: ProtectionPolicy;
 }
 
 export interface MetacomProxyOptions extends MetacomOptions {
@@ -293,18 +519,39 @@ export interface MetacomProxyOptions extends MetacomOptions {
 
 export interface RouterClient extends Emitter {
   readonly id: string;
+  // The port of this client: local for a MessagePort (a tab), the RTC link
+  // for an RTC peer, unknown for any other port
+  readonly protection: Protection;
   emit(name: EventName, data?: unknown): Promise<void>;
   getStream(id: string): MetaReadable;
-  createStream(name: string, size: number, id?: string): MetaWritable;
+  // A protected stream goes sealed or to a local port, else EPROTECTION
+  createStream(
+    name: string,
+    size: number,
+    id?: string,
+    options?: StreamProtection,
+  ): MetaWritable;
 }
 
 export interface ProxyContext {
   server: Metacom | null;
   client: RouterClient;
   peerId: string;
+  // Protection of the port the call came from
+  readonly protection: Protection;
+  // Aborts with ECANCELED when the port cancels the call, with ECONNRESET
+  // when the port is detached or the router closes
+  signal: AbortSignal;
+  // The call arrived sealed in the endpoint session of its port; false
+  // from a local port
+  readonly sealed: boolean;
+  // An event of the port's selection is sealed or throws EPROTECTION
   emit(name: string, data?: unknown): void;
+  // Ports that can not carry it are skipped
   broadcast(name: string, data?: unknown): void;
+  // In a sealed call an unsealed stream throws EPROTECTION
   getStream(id: string): MetaReadable;
+  // Sealed when the call was
   createStream(name: string, size: number, id?: string): MetaWritable;
 }
 
@@ -314,6 +561,8 @@ export type Unregister = () => void;
 // Router and peer have no sessions: any access but public is a TypeError
 export interface HostlessRegisterOptions {
   access?: 'public';
+  // The methods run only for calls that arrived sealed or from a local port
+  protect?: boolean;
 }
 
 export type ProxyHandler = (
@@ -346,6 +595,8 @@ export class MetacomRouter extends Emitter {
     eventName: 'upstream',
     listener: (status: RouterUpstreamStatus) => void,
   ): void;
+  // Protection of the current upstream changed
+  on(eventName: 'protection', listener: (value: Protection) => void): void;
   on(...args: Parameters<Emitter['on']>): void;
   open(): Promise<void>;
   replaceUpstream(server: Metacom): void;
@@ -373,6 +624,8 @@ export interface PeerOptions {
   rtc: RtcOptions | RtcOptions[];
   callTimeout?: number;
   reconnectTimeout?: number;
+  // Responder policy for every RTC peer
+  protection?: ProtectionPolicy;
 }
 
 export interface PeerPortLike {
@@ -390,6 +643,9 @@ export interface PeerPortOptions {
 
 export interface PeerPortContext {
   peer: MetacomPeer;
+  // Aborts with ECANCELED when the other end cancels the call and with
+  // ECONNRESET when the link closes
+  signal: AbortSignal;
 }
 
 export type PeerPortHandler = (
@@ -397,13 +653,24 @@ export type PeerPortHandler = (
   context: PeerPortContext,
 ) => unknown | Promise<unknown>;
 
-export interface PeerCallOptions {
-  timeout?: number;
+export type PeerCallOptions = CallOptions;
+
+export interface PeerProtectionEvent {
+  peerId: string;
+  protection: Protection;
 }
 
 export class MetacomPeer extends Emitter {
   readonly active: boolean;
   constructor(options: PeerOptions | PeerPortOptions);
+  // RTC host: the link to one peer, null while it has no session.
+  // Port mode: the local port, the argument is ignored
+  protection(peerId?: string): Protection | null;
+  on(
+    eventName: 'protection',
+    listener: (event: PeerProtectionEvent) => void,
+  ): void;
+  on(...args: Parameters<Emitter['on']>): void;
   register(
     unit: string,
     methods: Record<string, ProxyHandler | PeerPortHandler>,
@@ -425,7 +692,7 @@ export class MetacomPeer extends Emitter {
 
 export interface RtcBridgeRequest {
   protocol: 'metacom:rtc-bridge';
-  version: 1;
+  version: 2;
   generation: string;
   peerId: string;
   localId: string;
@@ -470,10 +737,15 @@ export class ServerTransport extends Emitter {
   source: string;
   constructor(source: string);
   close(): void;
+  // Link of the accepted client, unknown when the transport does not say
+  hop(): ProtectionHop;
   getCookies(): Record<string, string>;
   sendSessionCookie(token: string): void;
   removeSessionCookie(): void;
   drain(): Promise<void>;
+  // Optional: stop and restart reading while received data waits
+  pause?(): void;
+  resume?(): void;
   error(code?: number | string, options?: ErrorOptions): void;
   send(obj: object, code?: number): void;
   write(data: string | Buffer, code?: number): boolean | void;
@@ -510,6 +782,8 @@ export class ServerWsTransport extends ServerTransport {
   connection: Connection;
   constructor(req: IncomingMessage, connection: Connection);
   write(data: string | Buffer): boolean;
+  pause(): void;
+  resume(): void;
 }
 
 export class ServerEventTransport extends ServerTransport {
@@ -526,12 +800,30 @@ export interface ApplicationContext {
     constructor: { name: string };
     serve(path: string, transport: Transport): void;
   };
-  getMethod?(unit: string, version: string, methodName: string): object | null;
+  getMethod?(
+    unit: string,
+    version: string,
+    methodName: string,
+  ): Procedure | null;
   // Fallback when getMethod supplies no explicit system/introspect.
   introspect?(
     units: string[],
     context: Context,
   ): Record<string, object> | Promise<Record<string, object>>;
+}
+
+// Method a host resolves for a call. enter() runs before invoke() with the
+// call context and may refuse it: an error with a numeric code is answered
+// with that code, any other with 503. leave() gets the same context after
+// invoke(), and also when the call was cancelled before invoke()
+export interface Procedure {
+  access?: string;
+  // Invoked only for a call that arrived sealed, or over a local link;
+  // any other call is answered EPROTECTION
+  protect?: boolean;
+  enter(context?: Context): Promise<void>;
+  leave(context?: Context): void;
+  invoke(context: Context, args: any): unknown;
 }
 
 export type ServerHandler = (
@@ -564,6 +856,8 @@ export interface Options {
   generateId?: () => string;
   maxBodySize?: number;
   maxMessageSize?: number;
+  // Responder policy for every client
+  protection?: ProtectionPolicy;
 }
 
 export interface ErrorOptions {
@@ -592,24 +886,51 @@ export type EventName = PropertyKey;
 export class Client extends Emitter {
   source: string;
   readonly connection: WebSocketPeerInfo | null;
+  // Facts about the link of this client, fixed for the connection
+  readonly protection: Protection;
+  // 32 bytes both ends of the established endpoint session derive for an
+  // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
+  // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  // EPROTECTION without a session, from close() or the start of its
+  // teardown on, and when it ends meanwhile
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
   session: Session | null;
   streams: Map<string, MetaReadable | MetaWritable>;
+  calls: Map<string, AbortController>;
   constructor(
     transport: ServerTransport,
     context: ApplicationContext,
     options?: { generateId?: () => string },
   );
   error(code: number, options?: ErrorOptions): void;
-  send(obj: object, options?: { code?: number; method?: string }): void;
-  createContext(): Context;
+  // Answers a call that needed an endpoint session with EPROTECTION
+  refuse(id: string, method?: string): void;
+  // protect: seal the packet or throw EPROTECTION
+  send(
+    obj: object,
+    options?: { code?: number; method?: string; protect?: boolean },
+  ): void;
+  createContext(signal?: AbortSignal, sealed?: boolean): Context;
+  cancel(id: string): void;
+  // An event in the server's selection is sealed or throws EPROTECTION
   emit(name: EventName, data: unknown): Promise<void>;
   sendEvent(name: string, data?: unknown): void;
+  // Whether a method or event name is in the server's selection
+  selects(name: string): boolean;
+  // Whether a stream of this client travels sealed
+  protects(id: string): boolean;
   getStream(id: string): MetaReadable | MetaWritable;
-  createStream(name: string, size: number, id?: string): MetaWritable;
+  createStream(
+    name: string,
+    size: number,
+    id?: string,
+    options?: StreamProtection,
+  ): MetaWritable;
   initializeSession(token: string, data?: object): boolean;
   finalizeSession(): boolean;
   startSession(token: string, data?: object): boolean;
   restoreSession(token: string): boolean;
+  // Ends the endpoint session at once, then closes the transport
   close(): void;
   destroy(): void;
 }
@@ -691,10 +1012,11 @@ export class Server extends Emitter {
   httpServer: HttpServer | HttpsServer;
   wsServer: WebsocketServer | null;
   constructor(context: ApplicationContext, options: Options);
+  // protect: the methods run only for calls that arrived sealed
   register(
     unit: string,
     methods: Record<string, ServerHandler>,
-    options?: { access?: string },
+    options?: { access?: string; protect?: boolean },
   ): Unregister;
   listen(): Promise<Server>;
   close(): Promise<void>;
@@ -714,10 +1036,25 @@ export class Session {
 
 export class Context {
   client: Client;
+  // Aborts with ECANCELED when the caller cancels and with ECONNRESET when
+  // the connection closes. A host may replace it with a signal that follows
+  // this one (`AbortSignal.any([context.signal, own])`), never drop it.
+  signal: AbortSignal;
   uuid: string;
   state: Record<string, unknown>;
   session: Session | null;
-  constructor(client: Client);
+  readonly protection: Protection | null;
+  // The call arrived sealed in the endpoint session of its connection, so
+  // protection.endpoint.peer made it: the basis for authorization by key.
+  // False on a local link, where protection.selected is 'local'
+  readonly sealed: boolean;
+  // The client's exportBinding; EPROTECTION for a context without a client
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
+  constructor(client: Client, signal?: AbortSignal, sealed?: boolean);
+  // Sealed when the call was
+  createStream(name: string, size: number, id?: string): MetaWritable;
+  // In a sealed call an unsealed stream throws EPROTECTION
+  getStream(id: string): MetaReadable | MetaWritable;
 }
 
 export interface CallPacket {
@@ -725,6 +1062,13 @@ export interface CallPacket {
   id: string;
   method: string;
   args: object;
+  // Read by routers only, ms, 0 means no timer
+  timeout?: number;
+}
+
+export interface CancelPacket {
+  type: 'cancel';
+  id: string;
 }
 
 export interface StreamPacket {
@@ -740,6 +1084,8 @@ export function createProxy<T extends object>(
   save?: (data: T) => void,
 ): T;
 
+// Chunk of a host. In a session a link writes it with a kind byte after
+// the id (0x00 plain, 0x01 sealed record) and gives the host back this
 export function chunkEncode(id: string, payload: Uint8Array): Uint8Array;
 export function chunkDecode(chunk: Uint8Array): {
   id: string;

@@ -64,6 +64,12 @@ class RtcMockChannel extends RtcTarget {
 
 const SDP_MID = 'a=mid:';
 
+// Every mock peer has a certificate, its fingerprint follows from its id
+const mockFingerprint = (id) => {
+  const digest = Number(id).toString(16).padStart(2, '0').toUpperCase();
+  return `sha-256 ${digest}:AA`;
+};
+
 const mockPeerId = (sdp) => {
   const splitAt = sdp.indexOf('\n');
   const line = splitAt === -1 ? sdp : sdp.slice(0, splitAt);
@@ -94,7 +100,11 @@ class RtcMockPeer extends RtcTarget {
   static sequence = 0;
   id = `${++RtcMockPeer.sequence}`;
   candidates = [];
-  sctp = { maxMessageSize: 65536 };
+  sctp = {
+    maxMessageSize: 65536,
+    transport: { iceTransport: new RtcTarget() },
+  };
+  candidateTypes = ['host', 'host'];
   transceivers = [];
 
   constructor() {
@@ -166,12 +176,28 @@ class RtcMockPeer extends RtcTarget {
     return { type: 'answer', sdp: this.id };
   }
 
+  // Statistics report of the selected pair, as browsers describe it
+  async getStats() {
+    const local = this.candidateTypes[0];
+    const remote = this.candidateTypes[1];
+    const pair = { localCandidateId: 'l', remoteCandidateId: 'r' };
+    return new Map([
+      ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+      ['p', { type: 'candidate-pair', ...pair }],
+      ['l', { type: 'local-candidate', candidateType: local }],
+      ['r', { type: 'remote-candidate', candidateType: remote }],
+    ]);
+  }
+
   async setLocalDescription(value) {
+    const fingerprint = `a=fingerprint:${mockFingerprint(this.id)}`;
     if (!this.transceivers.length) {
-      this.localDescription = { ...value, toJSON: () => value };
+      const sdp = `${this.id}\n${fingerprint}`;
+      const description = { ...value, sdp };
+      this.localDescription = { ...description, toJSON: () => description };
       return;
     }
-    const lines = [this.id];
+    const lines = [this.id, fingerprint];
     for (let i = 0; i < this.transceivers.length; i++) {
       const transceiver = this.transceivers[i];
       const mid = `${i}`;
@@ -252,6 +278,7 @@ const rtcOptions = (signaling, role = 'offerer') => ({
 
 module.exports = {
   RtcTarget,
+  mockFingerprint,
   RtcMockChannel,
   RtcMockPeer,
   rtcSignals,

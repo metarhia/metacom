@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Metacom, MetacomPeer } = require('../metacom.js');
+const { watcher } = require('./helpers/watcher.js');
 const { RtcMockPeer, rtcSignals, rtcOptions } = require('./helpers/rtc.js');
 
 globalThis.RTCPeerConnection = RtcMockPeer;
@@ -130,4 +131,53 @@ test('Peer: isolated clients share only local handlers', async (t) => {
   }
   clients[0].close();
   assert.equal((await clients[1].api.local.who()).peerId, 'two');
+});
+
+test('Peer: RTC caller cancel aborts the host handler', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const controller = new AbortController();
+  const call = client.api.test.run({}, { signal: controller.signal });
+  call.catch(() => {});
+  await delay(30);
+  assert.equal(seen.contexts[0].signal.aborted, false);
+  controller.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  await delay(30);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+});
+
+test('Peer: RTC caller close aborts the host handler', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const call = client.api.test.run();
+  await delay(30);
+  client.close();
+  await assert.rejects(call, { code: 'ECONNRESET' });
+  await delay(50);
+  assert.equal(seen.reasons[0].code, 'ECONNRESET');
 });

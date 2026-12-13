@@ -10,6 +10,83 @@ const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 
+const { Server } = require('../lib/server.js');
+const { keyFingerprint } = require('../lib/policy.js');
+
+const noop = () => {};
+const quiet = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
+
+// Ed25519 key of the test hosts: JWKs for the pages, its fingerprint
+const createHostKeys = async () => {
+  const { subtle } = globalThis.crypto;
+  const usages = ['sign', 'verify'];
+  const pair = await subtle.generateKey({ name: 'Ed25519' }, true, usages);
+  const publicKey = await subtle.exportKey('jwk', pair.publicKey);
+  const privateKey = await subtle.exportKey('jwk', pair.privateKey);
+  const fingerprint = await keyFingerprint(pair.publicKey);
+  return { pair, jwk: { publicKey, privateKey }, fingerprint };
+};
+
+const keysModule = (keys, url) => {
+  const jwk = JSON.stringify(keys.jwk);
+  const fingerprint = JSON.stringify(keys.fingerprint);
+  return `export const hostKeys = ${jwk};
+export const hostFingerprint = ${fingerprint};
+export const secureUrl = ${JSON.stringify(url)};
+`;
+};
+
+// Methods that run only for sealed calls: whether the call was sealed, a
+// stream read in it and one written in it
+const secureMethods = {
+  sealed: (args, context) => context.sealed,
+  upload: async ({ id }, context) => {
+    const blob = await context.getStream(id).toBlob();
+    return new TextDecoder().decode(await blob.arrayBuffer());
+  },
+  download: ({ id, text }, context) => {
+    const payload = new TextEncoder().encode(text);
+    const stream = context.createStream('sealed', payload.length, id);
+    queueMicrotask(() => {
+      stream.write(payload);
+      stream.end();
+    });
+    return id;
+  },
+};
+
+// What a tab sees of the secure methods: a sealed call, and the text of a
+// protected upload and of a protected download
+const expectedSealed = {
+  sealed: true,
+  upload: 'sealed upload 😀',
+  download: 'sealed download 😀',
+};
+
+// Metacom server in this process that answers endpoint sessions
+const startSecureServer = async (keys) => {
+  const { publicKey, privateKey } = keys.pair;
+  const identity = { publicKey, privateKey, credential: { node: 'harness' } };
+  const protection = { session: 'required', identity };
+  const options = { host: '127.0.0.1', port: 0, protocol: 'http' };
+  const settings = { ...options, timeouts: { bind: 100 }, protection };
+  const server = new Server({ console: quiet }, settings);
+  server.register('test', {
+    hello: ({ name }) => `Hello, ${name}`,
+    who: (args, context) => context.protection,
+    bind: async ({ label, data }, context) => {
+      const bytes = await context.exportBinding(
+        label,
+        Buffer.from(data, 'hex'),
+      );
+      return Buffer.from(bytes).toString('hex');
+    },
+  });
+  server.register('secure', secureMethods, { protect: true });
+  await server.listen();
+  return server;
+};
+
 class BrowserProtocol {
   #socket;
   #id = 0;
@@ -130,12 +207,16 @@ test(
     let browser = null;
     const pages = [];
     let revision = 1;
+    const hostKeys = await createHostKeys();
+    const secureServer = await startSecureServer(hostKeys);
+    t.after(() => secureServer.close());
     const routes = {
       '/metacom.mjs': path.resolve('metacom.mjs'),
       '/metautil.js': path.resolve('node_modules/metautil/metautil.mjs'),
       '/fixture.mjs': path.resolve('browser/fixture.mjs'),
       '/relay.mjs': path.resolve('browser/relay.mjs'),
       '/worker.mjs': path.resolve('browser/worker.mjs'),
+      '/ws/worker.mjs': path.resolve('browser/ws-worker.mjs'),
       '/signaling.mjs': path.resolve('examples/webrtc/signaling.mjs'),
       '/example/': path.resolve('examples/webrtc/index.html'),
       '/example/app.mjs': path.resolve('examples/webrtc/app.mjs'),
@@ -149,7 +230,13 @@ test(
     const server = http.createServer(async (req, res) => {
       try {
         const pathname = new URL(req.url, 'http://localhost').pathname;
-        if (pathname === '/') {
+        if (pathname === '/keys.mjs') {
+          res.setHeader('Content-Type', 'text/javascript');
+          const { port } = secureServer.httpServer.address();
+          const url = `ws://127.0.0.1:${port}/`;
+          return void res.end(keysModule(hostKeys, url));
+        }
+        if (pathname === '/' || pathname === '/ws/') {
           res.setHeader('Content-Type', 'text/html');
           return void res.end(
             '<!doctype html><script type="module" src="/fixture.mjs"></script>',
@@ -253,6 +340,60 @@ test(
     browser = new BrowserProtocol(socket);
     const version = await browser.request('Browser.getVersion');
     console.log(`Verified browser: ${version.product}, ${version.userAgent}`);
+    const normalize = (value) => {
+      const space = value.indexOf(' ');
+      const algorithm = value.slice(0, space).toLowerCase();
+      return `${algorithm} ${value.slice(space + 1).toUpperCase()}`;
+    };
+    const sdpPairs = async (page) =>
+      (await browser.evaluate(page, 'lab.sdpFingerprints()')).map((pair) => ({
+        local: normalize(pair.local),
+        remote: normalize(pair.remote),
+      }));
+    // Facts of a client page: one WebRTC hop, fingerprints equal to its SDP
+    const expectWebrtc = async (page, hop, name, proof = 'fingerprint') => {
+      assert.equal(hop.link, 'webrtc');
+      assert.equal(hop.network, true);
+      assert.equal(hop.encryption, 'dtls');
+      assert.equal(hop.authenticated, proof);
+      assert.equal(hop.name, name);
+      assert.equal(hop.loopback, false);
+      assert.equal(hop.remote, null);
+      const pairs = await sdpPairs(page);
+      assert.ok(
+        pairs.some(
+          (pair) =>
+            pair.local === hop.fingerprints.local &&
+            pair.remote === hop.fingerprints.remote,
+        ),
+        `Fingerprints differ from SDP: ${JSON.stringify([hop, pairs])}`,
+      );
+    };
+    const expectProtection = async (page, peerName, name) => {
+      await browser.wait(
+        page,
+        `lab.protection().hops.at(-1).route === 'direct'`,
+      );
+      const protection = await browser.evaluate(page, 'lab.protection()');
+      assert.equal(protection.hops.length, 1, peerName);
+      await expectWebrtc(page, protection.hops[0], name);
+      assert.equal(protection.hops[0].route, 'direct');
+      assert.equal(protection.ordinary, 'hop');
+      assert.equal(protection.selected, 'refused');
+      assert.equal(protection.intermediaries, 'unknown');
+      assert.equal(protection.endpoint.state, 'off');
+    };
+    const expectHostSide = async (hostPage, peerId, clientPage) => {
+      const code = `lab.hostProtection('${peerId}')`;
+      await browser.wait(hostPage, `${code}?.hops[0].route === 'direct'`);
+      const protection = await browser.evaluate(hostPage, code);
+      await expectWebrtc(hostPage, protection.hops[0], peerId);
+      const client = await browser.evaluate(clientPage, 'lab.protection()');
+      const mine = protection.hops[0].fingerprints;
+      const theirs = client.hops[0].fingerprints;
+      assert.equal(mine.local, theirs.remote);
+      assert.equal(mine.remote, theirs.local);
+    };
     const host = await browser.page(`${origin}/?role=host`);
     const one = await browser.page(`${origin}/?role=one`);
     const two = await browser.page(`${origin}/?role=two`, true);
@@ -275,6 +416,9 @@ test(
           results.map((result) => result.marker),
           ['one', 'two'],
         );
+        await expectProtection(one, 'host', 'host');
+        await expectHostSide(host, 'one', one);
+        await expectHostSide(host, 'two', two);
         await browser.evaluate(one, 'lab.close()');
         assert.equal(
           (await browser.evaluate(two, `lab.exercise('survivor')`)).bytes,
@@ -417,6 +561,49 @@ test(
       );
     });
 
+    await t.test('endpoint session with a server over WebSocket', async () => {
+      const secure = await browser.page(`${origin}/?role=secure`);
+      pages.push(secure);
+      const { port } = secureServer.httpServer.address();
+      const url = JSON.stringify(`ws://127.0.0.1:${port}/`);
+      const fingerprint = JSON.stringify(hostKeys.fingerprint);
+      const code = `lab.connectSecure(${url}, ${fingerprint})`;
+      const result = await browser.evaluate(secure, code);
+      assert.equal(result.reply, 'Hello, browser');
+      assert.equal(result.active, true);
+      const { endpoint, hops } = result.protection;
+      assert.equal(endpoint.state, 'established');
+      assert.equal(endpoint.role, 'initiator');
+      assert.equal(endpoint.binding, 'none');
+      assert.equal(endpoint.audience, `ws://127.0.0.1:${port}`);
+      assert.equal(endpoint.peer.fingerprint, hostKeys.fingerprint);
+      assert.deepEqual(endpoint.peer.credential, { node: 'harness' });
+      assert.equal(hops[0].link, 'websocket');
+      assert.equal(result.protection.selected, 'endpoint');
+      assert.equal(result.protection.ordinary, 'none');
+      assert.equal(result.server.endpoint.state, 'established');
+      assert.equal(result.server.endpoint.role, 'responder');
+      assert.equal(result.server.endpoint.id, endpoint.id);
+      assert.equal(Object.hasOwn(result.server.endpoint, 'exporter'), false);
+      assert.equal(Object.hasOwn(endpoint, 'exporter'), false);
+      assert.match(result.binding.own, /^[0-9a-f]{64}$/);
+      assert.equal(result.binding.own, result.binding.server);
+      assert.deepEqual(result.sealed, expectedSealed);
+    });
+
+    await t.test('sealed traffic through a worker over WebSocket', async () => {
+      const tab = await browser.page(`${origin}/ws/?role=ws-tab`);
+      pages.push(tab);
+      const result = await browser.evaluate(tab, 'lab.connectSealedWorker()');
+      assert.deepEqual(result.sealed, expectedSealed);
+      assert.deepEqual(
+        result.protection.hops.map((hop) => hop.link),
+        ['service-worker', 'websocket'],
+      );
+      assert.equal(result.protection.endpoint.state, 'established');
+      assert.equal(result.protection.selected, 'endpoint');
+    });
+
     const owner = await browser.page(`${origin}/?role=owner`);
     const tabA = await browser.page(`${origin}/?role=worker-tab-a`);
     const tabB = await browser.page(`${origin}/?role=worker-tab-b`);
@@ -438,6 +625,44 @@ test(
           browser.evaluate(tabB, `lab.exercise('worker-b')`),
         ]);
         assert.ok(results.every((result) => result.bytes === 100000));
+        await browser.wait(
+          tabA,
+          `lab.protection().hops.at(-1).route === 'direct'`,
+        );
+        const protection = await browser.evaluate(tabA, 'lab.protection()');
+        assert.deepEqual(
+          protection.hops.map((hop) => hop.link),
+          ['service-worker', 'rtc-bridge', 'webrtc'],
+        );
+        assert.deepEqual(
+          protection.hops.map((hop) => hop.network),
+          [false, false, true],
+        );
+        await expectWebrtc(owner, protection.hops[2], 'host', 'verified');
+        assert.equal(protection.hops[2].route, 'direct');
+        assert.equal(protection.ordinary, 'endpoint');
+        assert.equal(protection.selected, 'endpoint');
+        assert.equal(protection.intermediaries, 'none');
+        const { endpoint } = protection;
+        assert.equal(endpoint.state, 'established');
+        assert.equal(endpoint.role, 'initiator');
+        assert.equal(endpoint.binding, 'dtls');
+        assert.equal(endpoint.audience, 'rtc:host');
+        assert.equal(endpoint.peer.fingerprint, hostKeys.fingerprint);
+        assert.equal(endpoint.peer.verified, true);
+        assert.deepEqual(endpoint.peer.credential, { host: 'browser' });
+        const seen = await browser.evaluate(
+          host,
+          `lab.hostProtection('owner')`,
+        );
+        assert.equal(seen.endpoint.state, 'established');
+        assert.equal(seen.endpoint.id, endpoint.id);
+        assert.equal(seen.hops[0].authenticated, 'fingerprint');
+        const other = await browser.evaluate(tabB, 'lab.protection()');
+        assert.deepEqual(other.hops[2], protection.hops[2]);
+        assert.equal(other.endpoint.id, endpoint.id);
+        const sealed = await browser.evaluate(tabA, 'lab.exerciseSealed()');
+        assert.deepEqual(sealed, expectedSealed);
       },
     );
     await t.test('owner closure and fresh attachment', async () => {

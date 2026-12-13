@@ -61,7 +61,7 @@ test('Server: host discovery preserves versions and overrides', async (t) => {
     getMethod: () => null,
     async introspect(units, context) {
       assert.equal(this, host);
-      assert.ok(context.client);
+      assert.ok(context.signal instanceof AbortSignal);
       seen.push(units);
       return Object.fromEntries(units.map((unit) => [unit, { echo: {} }]));
     },

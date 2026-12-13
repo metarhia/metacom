@@ -7,5 +7,5 @@
     "noEmit": true,
     "preserveWatchOutput": true
   },
-  "include": ["*.d.ts"]
+  "include": ["*.d.ts", "types-check.ts"]
 }

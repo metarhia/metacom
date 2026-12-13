@@ -50,7 +50,7 @@ test('Chunk / chunkEncode', async (t) => {
 
     assert.throws(
       () => chunkEncode(id, payload),
-      /ID length \d+ exceeds maximum of 255 characters/,
+      /ID length \d+ exceeds maximum of 255 bytes/,
     );
   });
 
