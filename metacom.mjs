@@ -1,9 +1,11 @@
-import { split, Emitter, generateUUID, delay, jsonParse } from './metautil.js';
+import { split, jsonParse, Emitter, generateUUID, delay } from './metautil.js';
 
 // utils.js
 
 const CALL_TIMEOUT_MS = 7 * 1000;
 const RECONNECT_TIMEOUT_MS = 2 * 1000;
+// A close frame unanswered this long: the connection counts as closed
+const CLOSE_TIMEOUT_MS = 1000;
 const SERVICE_UNAVAILABLE = { message: 'Service Unavailable', code: 503 };
 const TEXT_ENCODER = new TextEncoder();
 
@@ -43,35 +45,119 @@ const emitError = (emitter, error) => {
 
 const isId = (value) => typeof value === 'string' && value !== '';
 
-// Units map: unit name to Map of method handlers, later methods win
-const registerUnit = (units, unit, methods) => {
-  const handlers = units.get(unit) ?? new Map();
+// Router and peer hosts have no sessions, so access can only be public
+const requirePublicAccess = (options = {}) => {
+  const { access } = options;
+  if (access === undefined || access === 'public') return;
+  throw new TypeError(`Access '${access}' needs a session, host has none`);
+};
+
+// Every registration stores its own entry, so removal can tell it apart
+const createEntry = (handler) => ({ handler });
+
+// Units map: unit name to Map of method entries, later methods win.
+// Returns remover: it takes out only entries that are still its own,
+// so a newer registration survives the removal of an older one
+const registerUnit = (units, unit, methods, create = createEntry) => {
+  const entries = units.get(unit) ?? new Map();
+  const installed = new Map();
   const names = Object.keys(methods);
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
-    handlers.set(name, methods[name]);
+    const entry = create(methods[name], name);
+    entries.set(name, entry);
+    installed.set(name, entry);
   }
-  units.set(unit, handlers);
+  units.set(unit, entries);
+  return () => {
+    for (const [name, entry] of installed) {
+      if (entries.get(name) === entry) entries.delete(name);
+    }
+    installed.clear();
+    if (entries.size === 0 && units.get(unit) === entries) units.delete(unit);
+  };
 };
 
-// Kept apart from the caller so the pending timer does not retain args
-const expectCall = (calls, id, timeoutMs) =>
-  new Promise((resolve, reject) => {
-    const onTimeout = () => {
-      calls.delete(id);
-      reject(new Error('Request timeout'));
-    };
-    const timer = setTimeout(onTimeout, timeoutMs);
-    calls.set(id, { resolve, reject, timer });
-  });
+// Error with a numeric (HTTP like) or string code, as sent in packets
+class MetacomError extends Error {
+  constructor({ message, code }) {
+    super(message);
+    this.code = code;
+  }
+}
+
+// Signal reasons: the caller cancelled the call, the connection was lost
+const cancelReason = () =>
+  new MetacomError({ message: 'Call canceled', code: 'ECANCELED' });
+
+const resetReason = (message = 'Connection closed') =>
+  new MetacomError({ message, code: 'ECONNRESET' });
+
+// Timers longer than this fire at once, so it is the longest valid timeout
+const MAX_TIMEOUT_MS = 2147483647;
+
+const isTimeout = (value) =>
+  Number.isInteger(value) && value >= 0 && value <= MAX_TIMEOUT_MS;
+
+// Timeout in ms, 0 means no timer and then the caller must hold a signal
+const parseCallOptions = (options, defaultTimeout) => {
+  const { signal, timeout = defaultTimeout } = options ?? {};
+  if (!isTimeout(timeout)) {
+    throw new TypeError(
+      `Call timeout must be an integer, 0..${MAX_TIMEOUT_MS}`,
+    );
+  }
+  if (signal !== undefined && !(signal instanceof AbortSignal)) {
+    throw new TypeError('Call signal must be an AbortSignal');
+  }
+  if (timeout === 0 && signal === undefined) {
+    throw new TypeError('Call without a timeout needs a signal');
+  }
+  return { signal, timeout };
+};
 
 const takeCall = (calls, id) => {
   const pending = calls.get(id);
   if (!pending) return null;
   calls.delete(id);
   clearTimeout(pending.timer);
+  pending.signal?.removeEventListener('abort', pending.onAbort);
   return pending;
 };
+
+// Pending call settles on a reply, a timeout, or an abort of its signal.
+// Timeout and abort reject the call and report it to `cancel(id)`.
+// Kept apart from the caller so the pending timer does not retain args
+const expectCall = (calls, id, settings, cancel) =>
+  new Promise((resolve, reject) => {
+    const { signal, timeout } = settings;
+    const call = {
+      resolve,
+      reject,
+      timer: null,
+      signal,
+      onAbort: null,
+      sent: false,
+    };
+    const stop = (error) => {
+      if (calls.get(id) !== call) return;
+      takeCall(calls, id);
+      reject(error);
+      cancel(id);
+    };
+    if (timeout > 0) {
+      const onTimeout = () => {
+        const message = 'Request timeout';
+        stop(new MetacomError({ message, code: 'ETIMEOUT' }));
+      };
+      call.timer = setTimeout(onTimeout, timeout);
+    }
+    if (signal) {
+      call.onAbort = () => stop(signal.reason);
+      signal.addEventListener('abort', call.onAbort, { once: true });
+    }
+    calls.set(id, call);
+  });
 
 // Tab side of a Service Worker link, returns a function to stop watching
 const watchWorker = (container, handlers) => {
@@ -101,6 +187,3139 @@ class Waiters {
     const list = this.#list;
     this.#list = [];
     for (let i = 0; i < list.length; i++) list[i]();
+  }
+}
+
+// chunks-browser.js
+
+const ID_LENGTH_BYTES = 1;
+const MAX_ID_LENGTH = 255;
+const TEXT_DECODER = new TextDecoder();
+
+const chunkEncode = (id, payload) => {
+  const idBuffer = TEXT_ENCODER.encode(id);
+  const idLength = idBuffer.length;
+  if (idLength > MAX_ID_LENGTH) {
+    const limit = `maximum of ${MAX_ID_LENGTH} characters`;
+    throw new Error(`ID length ${idLength} exceeds ${limit}`);
+  }
+  const chunk = new Uint8Array(ID_LENGTH_BYTES + idLength + payload.length);
+  chunk[0] = idLength;
+  chunk.set(idBuffer, ID_LENGTH_BYTES);
+  chunk.set(payload, ID_LENGTH_BYTES + idLength);
+  return chunk;
+};
+
+const chunkDecode = (chunk) => {
+  const idLength = chunk[0];
+  const idBuffer = chunk.subarray(ID_LENGTH_BYTES, ID_LENGTH_BYTES + idLength);
+  const id = TEXT_DECODER.decode(idBuffer);
+  const payload = chunk.subarray(ID_LENGTH_BYTES + idLength);
+  return { id, payload };
+};
+
+// protection.js
+
+const PROTECTION_VERSION = 1;
+const MAX_CREDENTIAL_BYTES = 64 * 1024;
+const FINGERPRINT_LINE = 'a=fingerprint:';
+const IPV4 =
+  /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
+const IPV6_GROUP = /^[0-9a-f]{1,4}$/i;
+const FINGERPRINT = /^[a-z0-9-]+ [0-9A-F]{2}(:[0-9A-F]{2})*$/;
+const SECURE_SCHEMES = ['wss:', 'https:'];
+const LINKS = [
+  'websocket',
+  'http',
+  'webrtc',
+  'service-worker',
+  'rtc-bridge',
+  'port',
+  'unknown',
+];
+const ENCRYPTIONS = ['none', 'tls', 'dtls'];
+const AUTHENTICATIONS = ['none', 'certificate', 'fingerprint', 'verified'];
+const ROUTES = ['direct', 'relay', 'unknown', ''];
+const STATES = ['off', 'pending', 'established', 'unavailable', 'failed'];
+const CODES = [
+  '',
+  'EPROTECTION',
+  'EUNTRUSTED',
+  'EHANDSHAKE',
+  'ERECORD',
+  'EUNENCRYPTED',
+];
+const ROLES = ['initiator', 'responder', ''];
+const SEALINGS = ['selected', 'all', ''];
+const ALGORITHMS = ['Ed25519', 'ECDSA-P256'];
+const BINDINGS = ['dtls', 'none'];
+const RTC_UNKNOWN = Object.freeze({ fingerprints: null, route: 'unknown' });
+
+const parseIpv4 = (text) => {
+  const match = IPV4.exec(text);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  return octets.every((octet) => octet <= 255) ? octets : null;
+};
+
+// Dotted tail is rewritten as two groups: 1.2.3.4 is 102:304
+const expandIpv6Tail = (address) => {
+  if (!address.includes('.')) return address;
+  const cut = address.lastIndexOf(':') + 1;
+  const octets = parseIpv4(address.slice(cut));
+  if (!octets) return null;
+  const high = (octets[0] * 256 + octets[1]).toString(16);
+  const low = (octets[2] * 256 + octets[3]).toString(16);
+  return `${address.slice(0, cut)}${high}:${low}`;
+};
+
+// Eight 16-bit groups of a textual IPv6 address, null when it is not one
+const parseIpv6 = (text) => {
+  const zone = text.indexOf('%');
+  const address = expandIpv6Tail(zone === -1 ? text : text.slice(0, zone));
+  if (!address?.includes(':')) return null;
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const isCompressed = halves.length === 2;
+  const tail = isCompressed && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (isCompressed ? missing < 1 : missing !== 0) return null;
+  const gap = isCompressed ? new Array(missing).fill('0') : [];
+  const groups = head.concat(gap, tail);
+  if (!groups.every((group) => IPV6_GROUP.test(group))) return null;
+  return groups.map((group) => parseInt(group, 16));
+};
+
+const isLoopbackIpv6 = (groups) => {
+  const isZero = (group) => group === 0;
+  if (!groups.slice(0, 5).every(isZero)) return false;
+  const isLocal = groups[5] === 0 && groups[6] === 0 && groups[7] === 1;
+  const isMapped = groups[5] === 0xffff && groups[6] >> 8 === 127;
+  return isLocal || isMapped;
+};
+
+// Only the text of a URL or of an accepted socket address is looked at:
+// localhost, *.localhost, 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/104
+const isLoopback = (host) => {
+  if (typeof host !== 'string') return false;
+  const lower = host.toLowerCase();
+  const isBracketed = lower.startsWith('[') && lower.endsWith(']');
+  const name = isBracketed ? lower.slice(1, -1) : lower;
+  if (name === 'localhost' || name.endsWith('.localhost')) return true;
+  const octets = parseIpv4(name);
+  if (octets) return octets[0] === 127;
+  const groups = parseIpv6(name);
+  return groups !== null && isLoopbackIpv6(groups);
+};
+
+const freezeFingerprints = (fingerprints) => {
+  if (!fingerprints) return null;
+  const { local, remote } = fingerprints;
+  return Object.freeze({ local, remote });
+};
+
+const freezeRemote = (remote) => {
+  if (!remote) return null;
+  const { address, port } = remote;
+  return Object.freeze({ address, port });
+};
+
+// Hop facts are fixed here, each builder below knows its own link
+const createHop = (fields) => {
+  const { link, network, encryption = 'none', name = '' } = fields;
+  const { authenticated = 'none', loopback = false, route = '' } = fields;
+  const fingerprints = freezeFingerprints(fields.fingerprints);
+  const remote = freezeRemote(fields.remote);
+  return Object.freeze({
+    link,
+    network,
+    encryption,
+    authenticated,
+    name,
+    loopback,
+    route,
+    fingerprints,
+    remote,
+  });
+};
+
+const parseUrl = (url) => {
+  try {
+    return new URL(url, globalThis.location?.href);
+  } catch {
+    return null;
+  }
+};
+
+// Browsers refuse a TLS connection whose certificate they did not validate.
+// Node.js WebSocket and fetch hide their socket, so its `authorized` flag is
+// not known and the hop stays unauthenticated
+const platformCertifies = () =>
+  typeof globalThis.process?.versions !== 'object';
+
+// Client hop for the URL the application opened, nothing else is trusted.
+// Certificate is reported only when the platform validated it
+const urlHop = (link, url, isCertified = false) => {
+  const target = parseUrl(url);
+  if (!target) return createHop({ link, network: true });
+  const isSecure = SECURE_SCHEMES.includes(target.protocol);
+  const encryption = isSecure ? 'tls' : 'none';
+  const authenticated = isSecure && isCertified ? 'certificate' : 'none';
+  const { host, hostname } = target;
+  const loopback = isLoopback(hostname);
+  const name = host;
+  const fields = { link, network: true, encryption, authenticated };
+  return createHop({ ...fields, name, loopback });
+};
+
+// Server hop for an accepted socket: client certificates are not requested
+const socketHop = (link, socket) => {
+  const { remoteAddress, remotePort, servername } = socket;
+  const hasAddress = typeof remoteAddress === 'string' && remoteAddress !== '';
+  const remote = hasAddress
+    ? { address: remoteAddress, port: remotePort }
+    : null;
+  return createHop({
+    link,
+    network: true,
+    encryption: socket.encrypted === true ? 'tls' : 'none',
+    name: typeof servername === 'string' ? servername : '',
+    loopback: isLoopback(remoteAddress),
+    remote,
+  });
+};
+
+const portHop = () => createHop({ link: 'port', network: false });
+
+const serviceWorkerHop = () =>
+  createHop({ link: 'service-worker', network: false });
+
+// A link nothing is known about: it may be on a network and unencrypted
+const unknownHop = () => createHop({ link: 'unknown', network: true });
+
+const bridgeHop = () => createHop({ link: 'rtc-bridge', network: false });
+
+const webrtcHop = (name, facts = RTC_UNKNOWN) => {
+  const { fingerprints, route } = facts;
+  const authenticated = fingerprints ? 'fingerprint' : 'none';
+  return createHop({
+    link: 'webrtc',
+    network: true,
+    encryption: 'dtls',
+    authenticated,
+    name,
+    route,
+    fingerprints,
+  });
+};
+
+const normalizeFingerprint = (line) => {
+  const text = line.slice(FINGERPRINT_LINE.length).trim();
+  const space = text.indexOf(' ');
+  if (space === -1) return '';
+  const algorithm = text.slice(0, space).toLowerCase();
+  const digest = text
+    .slice(space + 1)
+    .trim()
+    .toUpperCase();
+  return `${algorithm} ${digest}`;
+};
+
+// The one distinct certificate fingerprint of a description, else null
+const sdpFingerprint = (sdp) => {
+  if (typeof sdp !== 'string') return null;
+  const found = new Set();
+  const lines = sdp.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith(FINGERPRINT_LINE)) continue;
+    const fingerprint = normalizeFingerprint(line);
+    if (!FINGERPRINT.test(fingerprint)) return null;
+    found.add(fingerprint);
+  }
+  return found.size === 1 ? found.values().next().value : null;
+};
+
+const sdpFingerprints = (local, remote) => {
+  const first = sdpFingerprint(local?.sdp);
+  const second = sdpFingerprint(remote?.sdp);
+  return first && second ? { local: first, remote: second } : null;
+};
+
+// Route of the selected ICE pair: either side relayed through TURN is relay
+const routeFromStats = (stats) => {
+  if (!stats || typeof stats.values !== 'function') return 'unknown';
+  let selected = '';
+  for (const report of stats.values()) {
+    if (report.type === 'transport' && report.selectedCandidatePairId) {
+      selected = report.selectedCandidatePairId;
+    }
+  }
+  const pair = stats.get(selected);
+  if (!pair) return 'unknown';
+  const local = stats.get(pair.localCandidateId)?.candidateType;
+  const remote = stats.get(pair.remoteCandidateId)?.candidateType;
+  if (typeof local !== 'string' || typeof remote !== 'string') return 'unknown';
+  return local === 'relay' || remote === 'relay' ? 'relay' : 'direct';
+};
+
+const isVerifiedDtls = (hop) =>
+  hop.encryption === 'dtls' && hop.authenticated === 'verified';
+
+const deriveOrdinary = (network, endpoint) => {
+  if (network.length === 0) return 'local';
+  const isSealed = endpoint.state === 'established';
+  const isAll = isSealed && endpoint.sealing === 'all';
+  if (isAll || network.every(isVerifiedDtls)) return 'endpoint';
+  return network.some((hop) => hop.encryption === 'none') ? 'none' : 'hop';
+};
+
+const deriveSelected = (network, endpoint) => {
+  if (network.length === 0) return 'local';
+  return endpoint.state === 'established' ? 'endpoint' : 'refused';
+};
+
+const deriveIntermediaries = (network) => {
+  if (network.length === 0) return 'none';
+  if (!network.every(isVerifiedDtls)) return 'unknown';
+  if (network.every((hop) => hop.route === 'direct')) return 'none';
+  return network.every((hop) => hop.route !== 'unknown')
+    ? 'ciphertext'
+    : 'unknown';
+};
+
+// Parsed JSON is frozen in depth, so a description stays immutable
+const freezeJson = (value) => {
+  if (typeof value !== 'object' || value === null) return value;
+  Object.freeze(value);
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) freezeJson(value[keys[i]]);
+  return value;
+};
+
+const createPeer = (peer) => {
+  if (!peer) return null;
+  const { fingerprint, algorithm, verified } = peer;
+  const credential = freezeJson(peer.credential ?? null);
+  return Object.freeze({ fingerprint, algorithm, verified, credential });
+};
+
+// An endpoint session sets its values, any other key is dropped. Without
+// them the endpoint is off
+const createEndpoint = (values = {}) => {
+  const { state = 'off', code = '', role = '', sealing = '' } = values;
+  const { audience = '', binding = 'none', id = '' } = values;
+  const peer = createPeer(values.peer);
+  return Object.freeze({
+    state,
+    code,
+    role,
+    sealing,
+    peer,
+    audience,
+    binding,
+    id,
+  });
+};
+
+// The one network hop of a link that a session can bind: WebRTC, else null
+const boundHop = (hops) => {
+  const network = hops.filter((hop) => hop.network);
+  const hop = network.length === 1 ? network[0] : null;
+  return hop?.link === 'webrtc' ? hop : null;
+};
+
+// Channel binding for a session role: both DTLS certificate fingerprints of
+// the WebRTC hop, the initiator's first. Empty when no hop binds, null when
+// a description lacks exactly one fingerprint and the hop can not be bound
+const linkBinding = (hops, role) => {
+  const hop = boundHop(hops);
+  if (!hop) return '';
+  const { fingerprints } = hop;
+  if (!fingerprints) return null;
+  const { local, remote } = fingerprints;
+  const isInitiator = role === 'initiator';
+  const first = isInitiator ? local : remote;
+  const second = isInitiator ? remote : local;
+  return `dtls|${first}|${second}`;
+};
+
+const hasVerifiedBinding = (endpoint) => {
+  const isEstablished = endpoint.state === 'established';
+  const isBound = endpoint.binding === 'dtls';
+  return isEstablished && isBound && endpoint.peer?.verified === true;
+};
+
+const authenticationOf = (hop, isBound) => {
+  if (hop.link !== 'webrtc') {
+    return hop.authenticated === 'verified' ? 'none' : hop.authenticated;
+  }
+  if (!hop.fingerprints) return 'none';
+  return isBound ? 'verified' : 'fingerprint';
+};
+
+// The hop's certificates in session role order are the ones bound. A
+// description relayed from the side that holds the session has no binding
+// and keeps verified only where that side reported it
+const isBoundHop = (hop, endpoint, binding) => {
+  if (binding === undefined) return hop.authenticated === 'verified';
+  return linkBinding([hop], endpoint.role) === binding;
+};
+
+// Verified is never taken from the facts: it is the WebRTC hop an
+// established session bound, with a peer key the application accepted
+const authenticateHops = (hops, endpoint, binding) => {
+  const bound = hasVerifiedBinding(endpoint) ? boundHop(hops) : null;
+  return hops.map((hop) => {
+    const isBound = hop === bound && isBoundHop(hop, endpoint, binding);
+    const authenticated = authenticationOf(hop, isBound);
+    if (authenticated === hop.authenticated) return hop;
+    return createHop({ ...hop, authenticated });
+  });
+};
+
+// One immutable JSON-safe description of a connection, derived fields included
+// No hop at all is not a local connection, it is one nothing is known about.
+// binding is the channel binding of the session, undefined when relayed
+const describeProtection = (hops, endpointValues, binding) => {
+  const endpoint = createEndpoint(endpointValues);
+  const facts = hops.length === 0 ? [unknownHop()] : hops;
+  const known = authenticateHops(facts, endpoint, binding);
+  const network = known.filter((hop) => hop.network);
+  return Object.freeze({
+    version: PROTECTION_VERSION,
+    hops: Object.freeze(known.slice()),
+    endpoint,
+    ordinary: deriveOrdinary(network, endpoint),
+    selected: deriveSelected(network, endpoint),
+    intermediaries: deriveIntermediaries(network),
+  });
+};
+
+// Description of a link that is local: a MessagePort has no network behind it
+const PORT_PROTECTION = describeProtection([portHop()]);
+
+// Description of a link nothing is known about
+const UNKNOWN_PROTECTION = describeProtection([unknownHop()]);
+
+const sameProtection = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+const isRecord = (value) =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isText = (value) => typeof value === 'string';
+
+const readFingerprints = (value) => {
+  if (value === null) return { ok: true, value: null };
+  const { local, remote } = value ?? {};
+  const ok = FINGERPRINT.test(local) && FINGERPRINT.test(remote);
+  return { ok, value: ok ? { local, remote } : null };
+};
+
+const readRemote = (value) => {
+  if (value === null) return { ok: true, value: null };
+  const { address, port } = value ?? {};
+  const ok = isText(address) && Number.isInteger(port);
+  return { ok, value: ok ? { address, port } : null };
+};
+
+// Hop received from another context: every field is checked, none is kept
+const readHop = (value) => {
+  if (!isRecord(value)) return null;
+  const { link, network, encryption, authenticated } = value;
+  const { name, loopback, route } = value;
+  const fingerprints = readFingerprints(value.fingerprints);
+  const remote = readRemote(value.remote);
+  const isValid =
+    LINKS.includes(link) &&
+    typeof network === 'boolean' &&
+    ENCRYPTIONS.includes(encryption) &&
+    AUTHENTICATIONS.includes(authenticated) &&
+    isText(name) &&
+    typeof loopback === 'boolean' &&
+    ROUTES.includes(route) &&
+    fingerprints.ok &&
+    remote.ok;
+  if (!isValid) return null;
+  const fields = { link, network, encryption, authenticated, name };
+  fields.loopback = loopback;
+  fields.route = route;
+  fields.fingerprints = fingerprints.value;
+  fields.remote = remote.value;
+  return createHop(fields);
+};
+
+// JSON text of a value, empty when it has none
+const jsonText = (value) => {
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return '';
+  }
+};
+
+// Credential is opaque JSON of at most 64 KiB, as a handshake carries it
+const isCredential = (value) => {
+  if (value === null || value === undefined) return true;
+  const text = jsonText(value);
+  const isJson = text !== '';
+  return isJson && TEXT_ENCODER.encode(text).length <= MAX_CREDENTIAL_BYTES;
+};
+
+const readPeer = (value) => {
+  if (value === null) return true;
+  if (!isRecord(value)) return false;
+  const { fingerprint, algorithm, verified, credential } = value;
+  return (
+    isText(fingerprint) &&
+    ALGORITHMS.includes(algorithm) &&
+    typeof verified === 'boolean' &&
+    isCredential(credential)
+  );
+};
+
+const isEndpoint = (value) =>
+  isRecord(value) &&
+  STATES.includes(value.state) &&
+  CODES.includes(value.code) &&
+  ROLES.includes(value.role) &&
+  SEALINGS.includes(value.sealing) &&
+  readPeer(value.peer) &&
+  isText(value.audience) &&
+  BINDINGS.includes(value.binding) &&
+  isText(value.id);
+
+// Protection received from another context, null when it is not one.
+// Derived fields are computed again, never taken from the sender
+const readProtection = (value) => {
+  if (!isRecord(value) || value.version !== PROTECTION_VERSION) return null;
+  if (!Array.isArray(value.hops) || !isEndpoint(value.endpoint)) return null;
+  const hops = value.hops.map(readHop);
+  if (hops.includes(null)) return null;
+  return describeProtection(hops, value.endpoint);
+};
+
+// policy.js
+
+const POLICY_ENCRYPTIONS = ['optional', 'required'];
+const POLICY_SESSIONS = ['off', 'auto', 'required'];
+const POLICY_FIELDS = [
+  'encryption',
+  'session',
+  'identity',
+  'trusted',
+  'verify',
+  'requireKey',
+  'names',
+  'timeout',
+  'protect',
+];
+const IDENTITY_FIELDS = ['publicKey', 'privateKey', 'sign', 'credential'];
+const SESSION_TIMEOUT_MS = 10000;
+const MAX_AUDIENCE_LENGTH = 1024;
+const KEY_FINGERPRINT = /^sha-256:[0-9a-f]{64}$/;
+const SELECTION_NAME = /^[^/.]+(\/[^/]+)?$/;
+const PROTECT_ALL = '*';
+const SIGNATURE_PARAMS = {
+  Ed25519: { name: 'Ed25519' },
+  'ECDSA-P256': { name: 'ECDSA', hash: 'SHA-256' },
+};
+const IDENTITY_PROBE = TEXT_ENCODER.encode('metacom/1 identity probe');
+const POLICIES = new WeakSet();
+const FINGERPRINTS = new WeakMap();
+const KEY_PAIRS = new WeakSet();
+const PAIR_CHECKS = new WeakMap();
+
+const isPlainObject = (value) =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isCryptoKey = (value) => {
+  const { CryptoKey } = globalThis;
+  return typeof CryptoKey === 'function' && value instanceof CryptoKey;
+};
+
+// Signature algorithm of a key: Ed25519 or ECDSA over P-256, else null
+const keyAlgorithm = (key) => {
+  if (!isCryptoKey(key)) return null;
+  const { name, namedCurve } = key.algorithm;
+  if (name === 'Ed25519') return 'Ed25519';
+  const isP256 = name === 'ECDSA' && namedCurve === 'P-256';
+  return isP256 ? 'ECDSA-P256' : null;
+};
+
+const checkFields = (value, fields, what) => {
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!fields.includes(key)) throw new TypeError(`Unknown ${what}: ${key}`);
+  }
+};
+
+const toHex = (bytes) => {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+};
+
+// Public key fingerprint: SHA-256 of its SubjectPublicKeyInfo, hex
+const keyFingerprint = async (publicKey) => {
+  const { subtle } = globalThis.crypto;
+  const spki = await subtle.exportKey('spki', publicKey);
+  const digest = await subtle.digest('SHA-256', spki);
+  return `sha-256:${toHex(new Uint8Array(digest))}`;
+};
+
+// Opaque JSON of an identity, sent to the peer: its exact text is signed
+const credentialText = (credential) => {
+  if (credential === undefined) return '';
+  const text = jsonText(credential);
+  if (text === '') throw new TypeError('Identity credential must be JSON');
+  const sizeBytes = TEXT_ENCODER.encode(text).length;
+  if (sizeBytes > MAX_CREDENTIAL_BYTES) {
+    throw new TypeError('Identity credential exceeds 64 KiB');
+  }
+  return text;
+};
+
+const keySigner = (privateKey, algorithm) => {
+  const params = SIGNATURE_PARAMS[algorithm];
+  return (data) => globalThis.crypto.subtle.sign(params, privateKey, data);
+};
+
+// Identity of this endpoint: a public key and either its private key or a
+// signing hook, so the private key may stay in another context
+const readIdentity = (value) => {
+  if (!isPlainObject(value)) throw new TypeError('Invalid identity');
+  checkFields(value, IDENTITY_FIELDS, 'identity field');
+  const { publicKey, privateKey, sign } = value;
+  const algorithm = keyAlgorithm(publicKey);
+  if (!algorithm || publicKey.type !== 'public') {
+    throw new TypeError('Identity needs an Ed25519 or ECDSA P-256 public key');
+  }
+  const hasPrivate = privateKey !== undefined;
+  const hasSign = sign !== undefined;
+  if (hasPrivate === hasSign) {
+    throw new TypeError('Identity needs either privateKey or sign');
+  }
+  if (hasSign && typeof sign !== 'function') {
+    throw new TypeError('Identity sign must be a function');
+  }
+  if (hasPrivate) {
+    const isPrivate = privateKey?.type === 'private';
+    const isSame = keyAlgorithm(privateKey) === algorithm;
+    const canSign = isPrivate && privateKey.usages.includes('sign');
+    if (!isSame || !canSign) {
+      throw new TypeError('Identity privateKey does not match publicKey');
+    }
+  }
+  const signer = hasSign ? sign : keySigner(privateKey, algorithm);
+  const credential = credentialText(value.credential);
+  const fields = { publicKey, algorithm, sign: signer, credential };
+  const identity = Object.freeze(fields);
+  if (hasPrivate) KEY_PAIRS.add(identity);
+  return identity;
+};
+
+const probeKeyPair = async (identity) => {
+  const { subtle } = globalThis.crypto;
+  const params = SIGNATURE_PARAMS[identity.algorithm];
+  const signature = await identity.sign(IDENTITY_PROBE);
+  const { publicKey } = identity;
+  const isPair = await subtle.verify(
+    params,
+    publicKey,
+    signature,
+    IDENTITY_PROBE,
+  );
+  if (!isPair) {
+    throw new TypeError('Identity privateKey does not match publicKey');
+  }
+};
+
+// WebCrypto signs asynchronously, so a private key is matched to its public
+// key once, before the first connection, not when the policy is created;
+// null when there is no key pair to check
+const checkIdentity = (policy) => {
+  const { identity } = policy;
+  if (!KEY_PAIRS.has(identity)) return null;
+  const known = PAIR_CHECKS.get(identity);
+  if (known) return known;
+  const checking = probeKeyPair(identity);
+  PAIR_CHECKS.set(identity, checking);
+  return checking;
+};
+
+const readTrusted = (trusted) => {
+  if (!Array.isArray(trusted)) throw new TypeError('trusted must be an array');
+  const result = [];
+  for (let i = 0; i < trusted.length; i++) {
+    const entry = trusted[i];
+    if (typeof entry === 'string') {
+      const fingerprint = entry.toLowerCase();
+      if (!KEY_FINGERPRINT.test(fingerprint)) {
+        throw new TypeError(`Invalid trusted fingerprint: ${entry}`);
+      }
+      result.push(fingerprint);
+      continue;
+    }
+    const isPublic = entry?.type === 'public';
+    if (!isPublic || !keyAlgorithm(entry)) {
+      throw new TypeError('Trusted keys must be Ed25519 or ECDSA P-256');
+    }
+    result.push(entry);
+  }
+  return Object.freeze(result);
+};
+
+const readNames = (names) => {
+  if (!Array.isArray(names)) throw new TypeError('names must be an array');
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const isName = typeof name === 'string' && name !== '';
+    if (!isName || name.length > MAX_AUDIENCE_LENGTH) {
+      throw new TypeError('names must hold audience strings');
+    }
+  }
+  return Object.freeze(names.slice());
+};
+
+const readChoice = (value, choices, name) => {
+  if (choices.includes(value)) return value;
+  throw new TypeError(`${name} must be one of: ${choices.join(', ')}`);
+};
+
+// Selection of protected traffic: unit or unit/name entries, '*' for all,
+// and on a responder also a predicate of 'unit/name'
+const readProtect = (protect, role) => {
+  if (protect === PROTECT_ALL) return protect;
+  const isPredicate = typeof protect === 'function';
+  if (isPredicate && role === 'responder') return protect;
+  if (!Array.isArray(protect)) {
+    throw new TypeError('protect must be an array of names or *');
+  }
+  for (let i = 0; i < protect.length; i++) {
+    const name = protect[i];
+    if (typeof name !== 'string' || !SELECTION_NAME.test(name)) {
+      throw new TypeError(`Invalid protect entry: ${name}`);
+    }
+  }
+  return Object.freeze(protect.slice());
+};
+
+// Whether a policy selects any traffic for protection
+const hasSelection = (policy) => {
+  const { protect } = policy;
+  return typeof protect !== 'object' || protect.length > 0;
+};
+
+// A predicate protects every name it does not exclude with false: a throw
+// or any other answer keeps the traffic protected
+const askPredicate = (predicate, name) => {
+  try {
+    return predicate(name) !== false;
+  } catch {
+    return true;
+  }
+};
+
+// Whether a method or event name ('unit/name', the unit may carry a
+// version after a dot) is protected by the policy
+const selects = (policy, name) => {
+  const { protect } = policy;
+  if (protect === PROTECT_ALL) return true;
+  if (typeof name !== 'string') return false;
+  if (typeof protect === 'function') return askPredicate(protect, name);
+  if (protect.length === 0) return false;
+  const slash = name.indexOf('/');
+  const target = slash === -1 ? name : name.slice(0, slash);
+  const dot = target.indexOf('.');
+  const unit = dot === -1 ? target : target.slice(0, dot);
+  if (protect.includes(unit)) return true;
+  const rest = slash === -1 ? '' : name.slice(slash + 1);
+  return protect.includes(`${unit}/${rest}`);
+};
+
+// Identity is resolved again for every handshake when it is a function
+const readIdentityOption = (identity) => {
+  if (identity === null || typeof identity === 'function') return identity;
+  return readIdentity(identity);
+};
+
+const checkInitiator = (policy) => {
+  const { requireKey, names, session, trusted, verify } = policy;
+  if (requireKey || names.length > 0) {
+    throw new TypeError('requireKey and names apply to a responder');
+  }
+  const canTrust = trusted.length > 0 || verify !== null;
+  const isAuto = session === 'auto' && hasSelection(policy);
+  if ((session === 'required' || isAuto) && !canTrust) {
+    throw new TypeError('An initiator session needs trusted keys or verify');
+  }
+};
+
+const checkResponder = (policy) => {
+  const { identity, requireKey, session, trusted, verify } = policy;
+  if (session === 'required' && identity === null) {
+    throw new TypeError('A responder session needs an identity');
+  }
+  const canTrust = trusted.length > 0 || verify !== null;
+  if (requireKey && !canTrust) {
+    throw new TypeError('requireKey needs trusted keys or verify');
+  }
+};
+
+// Protection policy of one side, checked before any traffic. Only `protect`
+// '*' asks for sealing 'all', any other selection for 'selected'
+const createPolicy = (options, role) => {
+  if (POLICIES.has(options)) {
+    if (options.role === role) return options;
+    throw new TypeError(`Protection policy is for the ${options.role}`);
+  }
+  const value = options ?? {};
+  if (!isPlainObject(value)) throw new TypeError('Invalid protection policy');
+  checkFields(value, POLICY_FIELDS, 'protection field');
+  const { encryption = 'optional', session = 'auto' } = value;
+  const { identity = null, trusted = [], verify = null } = value;
+  const { requireKey = false, names = [] } = value;
+  const { timeout = SESSION_TIMEOUT_MS, protect = [] } = value;
+  if (verify !== null && typeof verify !== 'function') {
+    throw new TypeError('verify must be a function');
+  }
+  if (typeof requireKey !== 'boolean') {
+    throw new TypeError('requireKey must be a boolean');
+  }
+  if (!isTimeout(timeout) || timeout === 0) {
+    throw new TypeError('Handshake timeout must be a positive integer');
+  }
+  const policy = Object.freeze({
+    role,
+    encryption: readChoice(encryption, POLICY_ENCRYPTIONS, 'encryption'),
+    session: readChoice(session, POLICY_SESSIONS, 'session'),
+    protect: readProtect(protect, role),
+    sealing: protect === PROTECT_ALL ? 'all' : 'selected',
+    identity: readIdentityOption(identity),
+    trusted: readTrusted(trusted),
+    verify,
+    requireKey,
+    names: readNames(names),
+    timeout,
+  });
+  if (role === 'initiator') checkInitiator(policy);
+  else checkResponder(policy);
+  POLICIES.add(policy);
+  return policy;
+};
+
+// Fingerprints of the trusted keys, computed once per policy
+const trustedFingerprints = (policy) => {
+  const cached = FINGERPRINTS.get(policy);
+  if (cached) return cached;
+  const toFingerprint = (entry) =>
+    typeof entry === 'string' ? entry : keyFingerprint(entry);
+  const all = Promise.all(policy.trusted.map(toFingerprint));
+  const set = all.then((list) => new Set(list));
+  FINGERPRINTS.set(policy, set);
+  return set;
+};
+
+// session.js
+
+const HANDSHAKE_VERSION = 1;
+const LABEL_PREFIX = 'metacom/1 ';
+const HANDSHAKE_DOMAIN = 'metacom/1 handshake';
+const SIGNING_LABELS = ['metacom/1 initiator', 'metacom/1 responder'];
+const HASH_BYTES = 32;
+const SHARE_BYTES = 32;
+const NONCE_BYTES = 32;
+const SESSION_ID_BYTES = 16;
+const EXPORTER_BYTES = 32;
+const EXPORT_DOMAIN = 'metacom/1 export';
+const EXPORT_BYTES = 32;
+const EXPORT_LABEL = /^[\x21-\x7e]{1,64}$/;
+const EXPORT_RESERVED = 'metacom/';
+const MAX_EXPORT_CONTEXT = 1024;
+const AES_KEY_BYTES = 32;
+const AES_IV_BYTES = 12;
+const AES_TAG_BYTES = 16;
+const SIGNATURE_BYTES = 64;
+const LENGTH_BYTES = 4;
+const MAX_KEY_BYTES = 91;
+const SEALED_FIELD_LIMITS = [
+  MAX_KEY_BYTES,
+  MAX_CREDENTIAL_BYTES,
+  SIGNATURE_BYTES,
+  HASH_BYTES,
+];
+const MAX_SEALED_BYTES =
+  SEALED_FIELD_LIMITS.reduce((sum, limit) => sum + LENGTH_BYTES + limit, 0) +
+  AES_TAG_BYTES;
+const MAX_DATA_LENGTH = Math.ceil((MAX_SEALED_BYTES * 4) / 3);
+const MAX_HANDSHAKE_LENGTH = MAX_DATA_LENGTH + 512;
+const SEALING_REQUESTS = ['selected', 'all'];
+const HANDSHAKE_TYPES = [
+  'metacom:hello',
+  'metacom:accept',
+  'metacom:confirm',
+  'metacom:alert',
+];
+const HELLO_FIELDS = ['type', 'version', 'share', 'nonce', 'sealing'];
+const HELLO_ALL_FIELDS = HELLO_FIELDS.concat(['audience']);
+const ACCEPT_FIELDS = HELLO_FIELDS.concat(['requireKey', 'data']);
+const CONFIRM_FIELDS = ['type', 'data'];
+const ALERT_FIELDS = ['type', 'code'];
+// Alert on the wire and the failure it reports, limit is a normal close
+const ALERT_CODES = {
+  unsupported: 'EPROTECTION',
+  untrusted: 'EUNTRUSTED',
+  handshake: 'EHANDSHAKE',
+  record: 'ERECORD',
+  limit: '',
+};
+const FAILURE_ALERTS = {
+  EPROTECTION: 'unsupported',
+  EUNTRUSTED: 'untrusted',
+  EHANDSHAKE: 'handshake',
+  ERECORD: 'record',
+};
+const FAILURE_MESSAGES = {
+  EPROTECTION: 'Endpoint session unavailable',
+  EUNTRUSTED: 'Endpoint key not accepted',
+  EHANDSHAKE: 'Endpoint handshake failed',
+  ERECORD: 'Endpoint record failed',
+  EUNENCRYPTED: 'Unencrypted connection refused',
+};
+// SubjectPublicKeyInfo header and full length of each accepted key form
+const SPKI_FORMS = [
+  {
+    algorithm: 'Ed25519',
+    header: '302a300506032b6570032100',
+    length: 44,
+    params: { name: 'Ed25519' },
+  },
+  {
+    algorithm: 'ECDSA-P256',
+    header: '3059301306072a8648ce3d020106082a8648ce3d03010703420004',
+    length: 91,
+    params: { name: 'ECDSA', namedCurve: 'P-256' },
+  },
+];
+const BASE64URL =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const BASE64URL_TEXT = /^[A-Za-z0-9_-]*$/;
+const BASE64URL_DIGITS = new Map(
+  Array.from(BASE64URL, (digit, index) => [digit, index]),
+);
+const STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
+const EMPTY_BYTES = new Uint8Array(0);
+
+const webCrypto = () => globalThis.crypto.subtle;
+
+const sessionFailure = (code) => {
+  const message = FAILURE_MESSAGES[code];
+  return new MetacomError({ message, code });
+};
+
+const encodeBase64url = (bytes) => {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const rest = bytes.length - i;
+    const second = rest > 1 ? bytes[i + 1] : 0;
+    const third = rest > 2 ? bytes[i + 2] : 0;
+    const chunk = (bytes[i] << 16) | (second << 8) | third;
+    text += BASE64URL[(chunk >> 18) & 63] + BASE64URL[(chunk >> 12) & 63];
+    if (rest > 1) text += BASE64URL[(chunk >> 6) & 63];
+    if (rest > 2) text += BASE64URL[chunk & 63];
+  }
+  return text;
+};
+
+// Only the canonical unpadded form is accepted, else null
+const decodeBase64url = (text) => {
+  const isText = typeof text === 'string' && BASE64URL_TEXT.test(text);
+  if (!isText || text.length % 4 === 1) return null;
+  const bytes = new Uint8Array(Math.floor((text.length * 3) / 4));
+  let bits = 0;
+  let value = 0;
+  let index = 0;
+  for (let i = 0; i < text.length; i++) {
+    value = (value << 6) | BASE64URL_DIGITS.get(text[i]);
+    bits += 6;
+    if (bits < 8) continue;
+    bits -= 8;
+    bytes[index++] = (value >> bits) & 255;
+    value &= (1 << bits) - 1;
+  }
+  return value === 0 ? bytes : null;
+};
+
+const hexBytes = (hex) => {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+};
+
+const SPKI_HEADERS = SPKI_FORMS.map((form) => hexBytes(form.header));
+
+const toFieldBytes = (field) =>
+  typeof field === 'string' ? TEXT_ENCODER.encode(field) : field;
+
+const concatBytes = (first, second) => {
+  const bytes = new Uint8Array(first.length + second.length);
+  bytes.set(first, 0);
+  bytes.set(second, first.length);
+  return bytes;
+};
+
+// Fields of a transcript or of a sealed handshake body: each one follows
+// its 4-byte big-endian length, so no two field lists encode alike
+const frameFields = (fields) => {
+  const parts = fields.map(toFieldBytes);
+  let size = 0;
+  for (let i = 0; i < parts.length; i++) size += LENGTH_BYTES + parts[i].length;
+  const bytes = new Uint8Array(size);
+  const view = new DataView(bytes.buffer);
+  let offset = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    view.setUint32(offset, part.length);
+    bytes.set(part, offset + LENGTH_BYTES);
+    offset += LENGTH_BYTES + part.length;
+  }
+  return bytes;
+};
+
+// Exactly one field per limit and nothing after them, else null
+const unframeFields = (bytes, limits) => {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const fields = [];
+  let offset = 0;
+  for (let i = 0; i < limits.length; i++) {
+    if (offset + LENGTH_BYTES > bytes.length) return null;
+    const size = view.getUint32(offset);
+    offset += LENGTH_BYTES;
+    if (size > limits[i] || offset + size > bytes.length) return null;
+    fields.push(bytes.slice(offset, offset + size));
+    offset += size;
+  }
+  return offset === bytes.length ? fields : null;
+};
+
+const transcriptHash = async (...fields) => {
+  const digest = await webCrypto().digest('SHA-256', frameFields(fields));
+  return new Uint8Array(digest);
+};
+
+const randomBytes = (size) =>
+  globalThis.crypto.getRandomValues(new Uint8Array(size));
+
+// HKDF-SHA-256: the transcript hash is the salt, the label is the info
+const deriveBytes = async (secret, salt, label, size) => {
+  const info = TEXT_ENCODER.encode(LABEL_PREFIX + label);
+  const params = { name: 'HKDF', hash: 'SHA-256', salt, info };
+  const bits = await webCrypto().deriveBits(params, secret, size * 8);
+  return new Uint8Array(bits);
+};
+
+const deriveCipher = async (secret, salt, label, usage) => {
+  const keyLabel = `${label} key`;
+  const keyBytes = await deriveBytes(secret, salt, keyLabel, AES_KEY_BYTES);
+  const iv = await deriveBytes(secret, salt, `${label} iv`, AES_IV_BYTES);
+  const usages = [usage];
+  const subtle = webCrypto();
+  const key = await subtle.importKey('raw', keyBytes, 'AES-GCM', false, usages);
+  keyBytes.fill(0);
+  return { key, iv };
+};
+
+const deriveMac = async (secret, salt, label) => {
+  const bytes = await deriveBytes(secret, salt, label, HASH_BYTES);
+  const params = { name: 'HMAC', hash: 'SHA-256' };
+  const usages = ['sign', 'verify'];
+  const key = await webCrypto().importKey('raw', bytes, params, false, usages);
+  bytes.fill(0);
+  return key;
+};
+
+// Exporter secret as a non-extractable HKDF key, its bytes are erased
+const deriveExporter = async (secret, final) => {
+  const size = EXPORTER_BYTES;
+  const bytes = await deriveBytes(secret, final, 'exporter', size);
+  const usages = ['deriveBits'];
+  const subtle = webCrypto();
+  const key = await subtle.importKey('raw', bytes, 'HKDF', false, usages);
+  bytes.fill(0);
+  return key;
+};
+
+// Name of a typed array from its internal slot, undefined for anything
+// else: true for a Uint8Array or Buffer of any realm, a vm context
+// included, and false for an object that only borrows the prototype
+const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+).get;
+
+const isUint8Array = (value) => TYPED_ARRAY_TAG.call(value) === 'Uint8Array';
+
+// Label and context of an export, checked before any session is looked
+// at: visible ASCII, no spaces, up to 64 bytes outside the reserved
+// metacom/ prefix, and a Uint8Array up to 1024 bytes, copied first so the
+// limit applies to the bytes kept and later writes do not count
+const readExport = (label, context = EMPTY_BYTES) => {
+  const isLabel = typeof label === 'string' && EXPORT_LABEL.test(label);
+  if (!isLabel) {
+    throw new TypeError('Export label must be 1 to 64 visible ASCII bytes');
+  }
+  if (label.startsWith(EXPORT_RESERVED)) {
+    throw new TypeError('Export labels starting with metacom/ are reserved');
+  }
+  const bytes = isUint8Array(context) ? new Uint8Array(context) : null;
+  if (bytes === null || bytes.length > MAX_EXPORT_CONTEXT) {
+    throw new TypeError(
+      'Export context must be a Uint8Array of at most 1024 bytes',
+    );
+  }
+  return { label, context: bytes };
+};
+
+// HKDF-SHA-256 from the exporter key: empty salt, the export domain, label
+// and context framed as info, 32 bytes
+const exportBytes = async (exporter, input) => {
+  const { label, context } = input;
+  const info = frameFields([EXPORT_DOMAIN, label, context]);
+  const salt = EMPTY_BYTES;
+  const params = { name: 'HKDF', hash: 'SHA-256', salt, info };
+  const bits = await webCrypto().deriveBits(params, exporter, EXPORT_BYTES * 8);
+  return new Uint8Array(bits);
+};
+
+const otherRole = (role) => (role === 'initiator' ? 'responder' : 'initiator');
+
+// Each direction has its own key, nonce and Finished key; a handshake key
+// seals one message only, so its derived nonce is used once
+const handshakeKeys = async (secret, salt, role) => {
+  const other = otherRole(role);
+  return {
+    seal: await deriveCipher(secret, salt, `${role} handshake`, 'encrypt'),
+    open: await deriveCipher(secret, salt, `${other} handshake`, 'decrypt'),
+    finish: await deriveMac(secret, salt, `${role} finished`),
+    check: await deriveMac(secret, salt, `${other} finished`),
+  };
+};
+
+const sealBytes = async (cipher, aad, plaintext) => {
+  const { key, iv } = cipher;
+  const params = { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 };
+  const sealed = await webCrypto().encrypt(params, key, plaintext);
+  return new Uint8Array(sealed);
+};
+
+const openBytes = async (cipher, aad, sealed) => {
+  const { key, iv } = cipher;
+  const params = { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 };
+  try {
+    const plaintext = await webCrypto().decrypt(params, key, sealed);
+    return new Uint8Array(plaintext);
+  } catch {
+    throw sessionFailure('EHANDSHAKE');
+  }
+};
+
+const finishedMac = async (key, hash) => {
+  const mac = await webCrypto().sign('HMAC', key, hash);
+  return new Uint8Array(mac);
+};
+
+const checkFinished = async (key, mac, hash) => {
+  const isValid = await webCrypto().verify('HMAC', key, mac, hash);
+  if (!isValid) throw sessionFailure('EHANDSHAKE');
+};
+
+const createShare = async () => {
+  try {
+    const params = { name: 'X25519' };
+    const pair = await webCrypto().generateKey(params, false, ['deriveBits']);
+    const raw = await webCrypto().exportKey('raw', pair.publicKey);
+    return { privateKey: pair.privateKey, share: new Uint8Array(raw) };
+  } catch {
+    throw sessionFailure('EPROTECTION');
+  }
+};
+
+const isZero = (bytes) => bytes.every((byte) => byte === 0);
+
+// X25519 shared secret as an HKDF key, a low order share is refused
+const agreeSecret = async (privateKey, share) => {
+  try {
+    const params = { name: 'X25519' };
+    const peer = await webCrypto().importKey('raw', share, params, true, []);
+    const agreement = { name: 'X25519', public: peer };
+    const bits = await webCrypto().deriveBits(agreement, privateKey, 256);
+    const shared = new Uint8Array(bits);
+    if (isZero(shared)) throw sessionFailure('EHANDSHAKE');
+    const usages = ['deriveBits'];
+    const subtle = webCrypto();
+    const secret = await subtle.importKey('raw', shared, 'HKDF', false, usages);
+    shared.fill(0);
+    return secret;
+  } catch {
+    throw sessionFailure('EHANDSHAKE');
+  }
+};
+
+const hasHeader = (bytes, header) => {
+  for (let i = 0; i < header.length; i++) {
+    if (bytes[i] !== header[i]) return false;
+  }
+  return true;
+};
+
+const spkiForm = (spki) => {
+  for (let i = 0; i < SPKI_FORMS.length; i++) {
+    const form = SPKI_FORMS[i];
+    const isLength = spki.length === form.length;
+    if (isLength && hasHeader(spki, SPKI_HEADERS[i])) return form;
+  }
+  return null;
+};
+
+const importPeerKey = async (spki) => {
+  const form = spkiForm(spki);
+  if (!form) throw sessionFailure('EHANDSHAKE');
+  try {
+    const usages = ['verify'];
+    const { params } = form;
+    const subtle = webCrypto();
+    const key = await subtle.importKey('spki', spki, params, true, usages);
+    return { key, algorithm: form.algorithm };
+  } catch {
+    throw sessionFailure('EHANDSHAKE');
+  }
+};
+
+const exportSpki = async (publicKey) => {
+  const spki = await webCrypto().exportKey('spki', publicKey);
+  return new Uint8Array(spki);
+};
+
+const toOwnBytes = (value) => {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+  if (!ArrayBuffer.isView(value)) return null;
+  const { buffer, byteOffset, byteLength } = value;
+  return new Uint8Array(buffer, byteOffset, byteLength).slice();
+};
+
+const signedData = (label, hash) =>
+  concatBytes(TEXT_ENCODER.encode(label), hash);
+
+// The only way an identity signs: the label of one role followed by a
+// 32-byte transcript hash. A hook that throws or returns anything but a
+// valid signature of exactly that input fails the handshake
+const signTranscript = async (identity, label, hash) => {
+  if (!SIGNING_LABELS.includes(label)) {
+    throw new TypeError('Signing label refused');
+  }
+  const isHash = hash instanceof Uint8Array && hash.length === HASH_BYTES;
+  if (!isHash) throw new TypeError('Signing input refused');
+  const data = signedData(label, hash);
+  const signature = toOwnBytes(await identity.sign(data.slice()));
+  if (signature?.length !== SIGNATURE_BYTES) {
+    throw new Error('Identity signature is invalid');
+  }
+  const params = SIGNATURE_PARAMS[identity.algorithm];
+  const { publicKey } = identity;
+  const verifying = webCrypto().verify(params, publicKey, signature, data);
+  const isValid = await verifying;
+  if (!isValid) throw new Error('Identity signature is invalid');
+  return signature;
+};
+
+const checkSignature = async (peerKey, label, hash, signature) => {
+  if (signature.length !== SIGNATURE_BYTES) throw sessionFailure('EHANDSHAKE');
+  const params = SIGNATURE_PARAMS[peerKey.algorithm];
+  const data = signedData(label, hash);
+  const verifying = webCrypto().verify(params, peerKey.key, signature, data);
+  const isValid = await verifying;
+  if (!isValid) throw sessionFailure('EHANDSHAKE');
+};
+
+const readCredential = (bytes) => {
+  if (bytes.length === 0) return null;
+  try {
+    return freezeJson(JSON.parse(STRICT_DECODER.decode(bytes)));
+  } catch {
+    throw sessionFailure('EHANDSHAKE');
+  }
+};
+
+const hasExactFields = (packet, fields) => {
+  const keys = Object.keys(packet);
+  const isKnown = (key) => fields.includes(key);
+  return keys.length === fields.length && keys.every(isKnown);
+};
+
+const readFixed = (text, size) => {
+  const isLength = typeof text === 'string' && text.length <= size * 2;
+  const bytes = isLength ? decodeBase64url(text) : null;
+  return bytes?.length === size ? bytes : null;
+};
+
+const readSealed = (text) => {
+  const isLength = typeof text === 'string' && text.length <= MAX_DATA_LENGTH;
+  return isLength ? decodeBase64url(text) : null;
+};
+
+const readHello = (packet) => {
+  const { version, sealing, audience } = packet;
+  const share = readFixed(packet.share, SHARE_BYTES);
+  const nonce = readFixed(packet.nonce, NONCE_BYTES);
+  const isAudience =
+    typeof audience === 'string' && audience.length <= MAX_AUDIENCE_LENGTH;
+  const isValid =
+    hasExactFields(packet, HELLO_ALL_FIELDS) &&
+    version === HANDSHAKE_VERSION &&
+    share !== null &&
+    nonce !== null &&
+    SEALING_REQUESTS.includes(sealing) &&
+    isAudience;
+  if (!isValid) throw sessionFailure('EHANDSHAKE');
+  return { share, nonce, sealing, audience };
+};
+
+const readAccept = (packet) => {
+  const { version, sealing, requireKey } = packet;
+  const share = readFixed(packet.share, SHARE_BYTES);
+  const nonce = readFixed(packet.nonce, NONCE_BYTES);
+  const data = readSealed(packet.data);
+  const isValid =
+    hasExactFields(packet, ACCEPT_FIELDS) &&
+    version === HANDSHAKE_VERSION &&
+    share !== null &&
+    nonce !== null &&
+    SEALING_REQUESTS.includes(sealing) &&
+    typeof requireKey === 'boolean' &&
+    data !== null;
+  if (!isValid) throw sessionFailure('EHANDSHAKE');
+  return { share, nonce, sealing, requireKey, data };
+};
+
+const readConfirm = (packet) => {
+  const data = readSealed(packet.data);
+  const isValid = hasExactFields(packet, CONFIRM_FIELDS) && data !== null;
+  if (!isValid) throw sessionFailure('EHANDSHAKE');
+  return data;
+};
+
+// Code of a well-formed alert, null for anything else
+const readAlert = (packet) => {
+  const { code } = packet;
+  const isCode = typeof code === 'string' && Object.hasOwn(ALERT_CODES, code);
+  const isValid = isCode && hasExactFields(packet, ALERT_FIELDS);
+  return isValid ? code : null;
+};
+
+const createAlert = (code) => ({ type: 'metacom:alert', code });
+
+// Sealed handshake body: key, credential, signature, Finished
+const readBody = (plaintext) => {
+  const fields = unframeFields(plaintext, SEALED_FIELD_LIMITS);
+  if (!fields) throw sessionFailure('EHANDSHAKE');
+  const key = fields[0];
+  const credential = fields[1];
+  const signature = fields[2];
+  const finished = fields[3];
+  if (finished.length !== HASH_BYTES) throw sessionFailure('EHANDSHAKE');
+  const isAnonymous = key.length === 0;
+  const isEmpty = credential.length === 0 && signature.length === 0;
+  if (isAnonymous && !isEmpty) throw sessionFailure('EHANDSHAKE');
+  return { key, credential, signature, finished };
+};
+
+// Identity of this side: a function is asked again for every handshake.
+// Anything but a valid identity, or null for none, fails the handshake
+const resolveIdentity = async (identity) => {
+  if (typeof identity !== 'function') return identity;
+  try {
+    const value = await identity();
+    return value === null ? null : readIdentity(value);
+  } catch {
+    throw sessionFailure('EHANDSHAKE');
+  }
+};
+
+const identityFields = async (identity) => {
+  if (!identity) return { key: EMPTY_BYTES, credential: EMPTY_BYTES };
+  const key = await exportSpki(identity.publicKey);
+  const credential = TEXT_ENCODER.encode(identity.credential);
+  return { key, credential };
+};
+
+const signAs = async (identity, label, hash) => {
+  if (!identity) return EMPTY_BYTES;
+  try {
+    return await signTranscript(identity, label, hash);
+  } catch {
+    throw sessionFailure('EHANDSHAKE');
+  }
+};
+
+// One SIGMA-I handshake in the TLS 1.3 shape: signed ephemeral X25519,
+// encrypted identities, HMAC Finished, keys from HKDF over the transcript
+class EndpointSession {
+  #policy = null;
+  #role = '';
+  #audience = '';
+  #binding = '';
+  #ephemeral = null;
+  #nonce = null;
+  #hello = null;
+  #sealing = '';
+  #secret = null;
+  #keys = null;
+  #transcript = null;
+  #verifying = false;
+  result = null;
+
+  constructor(policy, role) {
+    this.#policy = policy;
+    this.#role = role;
+  }
+
+  get role() {
+    return this.#role;
+  }
+
+  get audience() {
+    return this.#audience;
+  }
+
+  get binding() {
+    return this.#binding;
+  }
+
+  // A key the application is still judging: a timeout then rejects it
+  get verifying() {
+    return this.#verifying;
+  }
+
+  // Initiator: the first message, before anything else on the link
+  async start(audience, binding) {
+    this.#audience = audience;
+    this.#binding = binding;
+    this.#ephemeral = await createShare();
+    this.#nonce = randomBytes(NONCE_BYTES);
+    const { sealing } = this.#policy;
+    this.#hello = { share: this.#ephemeral.share, nonce: this.#nonce, sealing };
+    return {
+      type: 'metacom:hello',
+      version: HANDSHAKE_VERSION,
+      share: encodeBase64url(this.#ephemeral.share),
+      nonce: encodeBase64url(this.#nonce),
+      sealing,
+      audience,
+    };
+  }
+
+  // Every negotiated field and the channel binding, in a fixed order
+  #handshakeHash(hello, accept) {
+    const requireKey = accept.requireKey ? 'true' : 'false';
+    const version = `${HANDSHAKE_VERSION}`;
+    const fields = [HANDSHAKE_DOMAIN, 'hello', version];
+    const helloFields = [hello.share, hello.nonce, hello.sealing];
+    const helloEnd = [this.#audience, 'accept', version];
+    const acceptFields = [accept.share, accept.nonce, accept.sealing];
+    const acceptEnd = [requireKey, this.#binding];
+    const all = fields.concat(helloFields, helloEnd, acceptFields, acceptEnd);
+    return transcriptHash(...all);
+  }
+
+  // Responder: checks the hello and answers with its signed identity
+  async answer(packet, binding) {
+    const hello = readHello(packet);
+    const policy = this.#policy;
+    const { names } = policy;
+    this.#audience = hello.audience;
+    this.#binding = binding;
+    if (names.length > 0 && !names.includes(hello.audience)) {
+      throw sessionFailure('EUNTRUSTED');
+    }
+    const identity = await resolveIdentity(policy.identity);
+    if (!identity) throw sessionFailure('EHANDSHAKE');
+    const ephemeral = await createShare();
+    const nonce = randomBytes(NONCE_BYTES);
+    const isAll = hello.sealing === 'all' || policy.sealing === 'all';
+    const sealing = isAll ? 'all' : 'selected';
+    const { requireKey } = policy;
+    const share = ephemeral.share;
+    const accept = { share, nonce, sealing, requireKey };
+    const handshake = await this.#handshakeHash(hello, accept);
+    const secret = await agreeSecret(ephemeral.privateKey, hello.share);
+    const keys = await handshakeKeys(secret, handshake, 'responder');
+    const own = await identityFields(identity);
+    const label = 'responder identity';
+    const ownFields = [handshake, label, own.key, own.credential];
+    const signing = await transcriptHash(...ownFields);
+    const signature = await signAs(identity, SIGNING_LABELS[1], signing);
+    const signed = await transcriptHash(signing, signature);
+    const finished = await finishedMac(keys.finish, signed);
+    const body = frameFields([own.key, own.credential, signature, finished]);
+    const data = await sealBytes(keys.seal, handshake, body);
+    this.#sealing = sealing;
+    this.#secret = secret;
+    this.#keys = keys;
+    this.#transcript = await transcriptHash(signed, finished);
+    return {
+      type: 'metacom:accept',
+      version: HANDSHAKE_VERSION,
+      share: encodeBase64url(share),
+      nonce: encodeBase64url(nonce),
+      sealing,
+      requireKey,
+      data: encodeBase64url(data),
+    };
+  }
+
+  // Initiator: checks the responder, then proves its own key if it has one
+  async confirm(packet) {
+    const accept = readAccept(packet);
+    const policy = this.#policy;
+    if (policy.sealing === 'all' && accept.sealing !== 'all') {
+      throw sessionFailure('EHANDSHAKE');
+    }
+    const handshake = await this.#handshakeHash(this.#hello, accept);
+    const secret = await agreeSecret(this.#ephemeral.privateKey, accept.share);
+    const keys = await handshakeKeys(secret, handshake, 'initiator');
+    const plaintext = await openBytes(keys.open, handshake, accept.data);
+    const body = readBody(plaintext);
+    if (body.key.length === 0) throw sessionFailure('EHANDSHAKE');
+    const label = 'responder identity';
+    const { key, credential } = body;
+    const signing = await transcriptHash(handshake, label, key, credential);
+    const peerKey = await importPeerKey(key);
+    const { signature, finished } = body;
+    await checkSignature(peerKey, SIGNING_LABELS[1], signing, signature);
+    const signed = await transcriptHash(signing, signature);
+    await checkFinished(keys.check, finished, signed);
+    const accepted = await transcriptHash(signed, finished);
+    const peerCredential = readCredential(credential);
+    const peer = await this.#trust(peerKey, peerCredential, 'responder');
+    const identity = await resolveIdentity(policy.identity);
+    if (accept.requireKey && !identity) throw sessionFailure('EUNTRUSTED');
+    const own = await identityFields(identity);
+    const ownLabel = 'initiator identity';
+    const fields = [accepted, ownLabel, own.key, own.credential];
+    const proving = await transcriptHash(...fields);
+    const ownSignature = await signAs(identity, SIGNING_LABELS[0], proving);
+    const proved = await transcriptHash(proving, ownSignature);
+    const ownFinished = await finishedMac(keys.finish, proved);
+    const parts = [own.key, own.credential, ownSignature, ownFinished];
+    const data = await sealBytes(keys.seal, accepted, frameFields(parts));
+    const final = await transcriptHash(proved, ownFinished);
+    this.result = await this.#finish(secret, final, accept.sealing, peer);
+    return { type: 'metacom:confirm', data: encodeBase64url(data) };
+  }
+
+  // Responder: checks the initiator's proof and, if required, its key
+  async complete(packet) {
+    const sealed = readConfirm(packet);
+    const keys = this.#keys;
+    const accepted = this.#transcript;
+    const plaintext = await openBytes(keys.open, accepted, sealed);
+    const body = readBody(plaintext);
+    const { key, credential, signature, finished } = body;
+    const label = 'initiator identity';
+    const proving = await transcriptHash(accepted, label, key, credential);
+    const hasKey = key.length > 0;
+    const peerKey = hasKey ? await importPeerKey(key) : null;
+    if (peerKey) {
+      await checkSignature(peerKey, SIGNING_LABELS[0], proving, signature);
+    }
+    const proved = await transcriptHash(proving, signature);
+    await checkFinished(keys.check, finished, proved);
+    const final = await transcriptHash(proved, finished);
+    const peerCredential = readCredential(credential);
+    if (this.#policy.requireKey && !hasKey) throw sessionFailure('EUNTRUSTED');
+    const trust = () => this.#trust(peerKey, peerCredential, 'initiator');
+    const peer = hasKey ? await trust() : null;
+    this.result = await this.#finish(this.#secret, final, this.#sealing, peer);
+  }
+
+  // Trusted fingerprints and verify must both accept the key when given.
+  // A responder that has neither keeps the key unverified; an initiator
+  // never accepts a responder it cannot judge
+  async #trust(peerKey, credential, role) {
+    const { key, algorithm } = peerKey;
+    const fingerprint = await keyFingerprint(key);
+    const { trusted, verify } = this.#policy;
+    const canJudge = trusted.length > 0 || verify !== null;
+    if (!canJudge && role === 'responder') throw sessionFailure('EUNTRUSTED');
+    const unverified = { fingerprint, algorithm, verified: false, credential };
+    if (!canJudge) return unverified;
+    if (trusted.length > 0) {
+      const listing = trustedFingerprints(this.#policy);
+      const accepted = await listing.catch(() => null);
+      if (!accepted?.has(fingerprint)) throw sessionFailure('EUNTRUSTED');
+    }
+    if (verify !== null) {
+      const audience = this.#audience;
+      const binding = this.#binding;
+      const fields = { key, fingerprint, algorithm, credential, audience };
+      const peer = Object.freeze({ ...fields, binding, role });
+      const isAccepted = await this.#ask(verify, peer);
+      if (!isAccepted) throw sessionFailure('EUNTRUSTED');
+    }
+    return { fingerprint, algorithm, verified: true, credential };
+  }
+
+  // Only true accepts: false, another value or a throw rejects
+  async #ask(verify, peer) {
+    this.#verifying = true;
+    try {
+      const verdict = await verify(peer);
+      return verdict === true;
+    } catch {
+      return false;
+    } finally {
+      this.#verifying = false;
+    }
+  }
+
+  // Traffic keys per direction, session id and exporter, each its own label.
+  // The exporter is a key that never leaves the session: exportBinding
+  // derives labeled bytes from it
+  async #finish(secret, final, sealing, peer) {
+    const role = this.#role;
+    const other = otherRole(role);
+    const sending = `${role} traffic`;
+    const receiving = `${other} traffic`;
+    const send = await deriveCipher(secret, final, sending, 'encrypt');
+    const receive = await deriveCipher(secret, final, receiving, 'decrypt');
+    const traffic = Object.freeze({ send, receive });
+    const idSize = SESSION_ID_BYTES;
+    const idBytes = await deriveBytes(secret, final, 'session id', idSize);
+    const exporter = await deriveExporter(secret, final);
+    const id = encodeBase64url(idBytes);
+    this.#ephemeral = null;
+    this.#secret = null;
+    this.#keys = null;
+    const audience = this.#audience;
+    const binding = this.#binding;
+    const values = { sealing, peer, audience, binding, id, exporter, traffic };
+    return Object.freeze(values);
+  }
+}
+
+// records.js
+
+// Records one key seals in one direction; the connection closes before
+// the next one and a new connection derives new keys
+const RECORD_LIMIT = 2 ** 24;
+const RECORD_TAG_BYTES = 16;
+// Kind byte that starts the payload of every chunk a link writes: a plain
+// chunk carries the host's bytes after it, a sealed one a record
+const PLAIN_CHUNK = 0;
+const SEALED_CHUNK = 1;
+const SEALED_FIELDS = ['type', 'data'];
+const TEXT_AAD = TEXT_ENCODER.encode('metacom/1 text');
+const CHUNK_LABEL = TEXT_ENCODER.encode('metacom/1 chunk');
+const RECORD_DECODER = new TextDecoder('utf-8', { fatal: true });
+const UINT32_RANGE = 2 ** 32;
+
+const recordFailure = () => sessionFailure('ERECORD');
+
+const limitReached = () => {
+  const error = new Error('Record limit reached');
+  error.code = 'ELIMIT';
+  return error;
+};
+
+// Nonce of a record: the static IV of its direction XOR the 64-bit
+// sequence number, big-endian in the last eight bytes, as in TLS 1.3
+const recordNonce = (iv, sequence) => {
+  const nonce = iv.slice();
+  const view = new DataView(nonce.buffer);
+  const high = Math.floor(sequence / UINT32_RANGE);
+  const low = sequence % UINT32_RANGE;
+  view.setUint32(4, (view.getUint32(4) ^ high) >>> 0);
+  view.setUint32(8, (view.getUint32(8) ^ low) >>> 0);
+  return nonce;
+};
+
+// Associated data of a chunk binds its stream id
+const chunkAad = (id) => {
+  const framed = frameFields([id]);
+  const aad = new Uint8Array(CHUNK_LABEL.length + framed.length);
+  aad.set(CHUNK_LABEL, 0);
+  aad.set(framed, CHUNK_LABEL.length);
+  return aad;
+};
+
+// Sealed text record: exactly a type and the base64url data
+const isSealedPacket = (packet) => {
+  const keys = Object.keys(packet);
+  const hasFields = SEALED_FIELDS.every((key) => Object.hasOwn(packet, key));
+  return keys.length === 2 && hasFields && typeof packet.data === 'string';
+};
+
+// Offset of the kind byte of a chunk on the wire: right after its id
+const kindOffset = (bytes) => 1 + bytes[0];
+
+// Kind byte of a chunk on the wire, -1 for a chunk without one
+const chunkKind = (bytes) => {
+  const offset = kindOffset(bytes);
+  return offset < bytes.length ? bytes[offset] : -1;
+};
+
+// Chunk of a host to a plain chunk on the wire
+const wirePlainChunk = (bytes) => {
+  const offset = kindOffset(bytes);
+  const wire = new Uint8Array(bytes.length + 1);
+  wire.set(bytes.subarray(0, offset), 0);
+  wire[offset] = PLAIN_CHUNK;
+  wire.set(bytes.subarray(offset), offset + 1);
+  return wire;
+};
+
+// Plain chunk on the wire to the chunk a host reads
+const hostPlainChunk = (bytes) => {
+  const offset = kindOffset(bytes);
+  const chunk = new Uint8Array(bytes.length - 1);
+  chunk.set(bytes.subarray(0, offset), 0);
+  chunk.set(bytes.subarray(offset + 1), offset);
+  return chunk;
+};
+
+// AES-256-GCM records of one established session: one strict sequence per
+// direction, shared by text and binary records. A number is taken when a
+// record is sealed or opened, so records are sealed in the order they are
+// written and opened in the order they arrive
+class RecordLayer {
+  #send = null;
+  #receive = null;
+  #sent = 0;
+  #received = 0;
+  #limit = RECORD_LIMIT;
+
+  constructor(traffic, limit = RECORD_LIMIT) {
+    this.#send = traffic.send;
+    this.#receive = traffic.receive;
+    this.#limit = limit;
+  }
+
+  // The key of this direction sealed all the records it may
+  get exhausted() {
+    return this.#sent >= this.#limit;
+  }
+
+  #sealNonce() {
+    if (this.#sent >= this.#limit) throw limitReached();
+    return recordNonce(this.#send.iv, this.#sent++);
+  }
+
+  // A record past the limit was never sealed by an honest peer
+  #openNonce() {
+    if (this.#received >= this.#limit) throw recordFailure();
+    return recordNonce(this.#receive.iv, this.#received++);
+  }
+
+  async #encrypt(iv, aad, plaintext) {
+    const params = { name: 'AES-GCM', iv, additionalData: aad };
+    const { key } = this.#send;
+    const sealed = await globalThis.crypto.subtle.encrypt(
+      params,
+      key,
+      plaintext,
+    );
+    return new Uint8Array(sealed);
+  }
+
+  async #decrypt(iv, aad, sealed) {
+    const params = { name: 'AES-GCM', iv, additionalData: aad };
+    const { key } = this.#receive;
+    try {
+      const subtle = globalThis.crypto.subtle;
+      const plaintext = await subtle.decrypt(params, key, sealed);
+      return new Uint8Array(plaintext);
+    } catch {
+      throw recordFailure();
+    }
+  }
+
+  // Packet text to the text of a sealed record
+  async sealText(text) {
+    const iv = this.#sealNonce();
+    const plaintext = TEXT_ENCODER.encode(text);
+    const sealed = await this.#encrypt(iv, TEXT_AAD, plaintext);
+    const data = encodeBase64url(sealed);
+    return JSON.stringify({ type: 'sealed', data });
+  }
+
+  // Data of a sealed text record to the packet text it carries
+  async openText(data) {
+    const iv = this.#openNonce();
+    const sealed = decodeBase64url(data);
+    if (!sealed || sealed.length < RECORD_TAG_BYTES) throw recordFailure();
+    const plaintext = await this.#decrypt(iv, TEXT_AAD, sealed);
+    try {
+      return RECORD_DECODER.decode(plaintext);
+    } catch {
+      throw recordFailure();
+    }
+  }
+
+  // Chunk payload to a chunk whose payload is a sealed record; the stream
+  // id stays in the clear and is bound by the associated data
+  async sealChunk(id, payload) {
+    const iv = this.#sealNonce();
+    const sealed = await this.#encrypt(iv, chunkAad(id), payload);
+    const record = new Uint8Array(sealed.length + 1);
+    record[0] = SEALED_CHUNK;
+    record.set(sealed, 1);
+    return chunkEncode(id, record);
+  }
+
+  // Sealed chunk payload to the plain chunk it carries
+  async openChunk(id, payload) {
+    const iv = this.#openNonce();
+    const sealed = payload.subarray(1);
+    const plaintext = await this.#decrypt(iv, chunkAad(id), sealed);
+    return chunkEncode(id, plaintext);
+  }
+}
+
+// link.js
+
+// Few packets wait while the peer cannot be established yet: an honest
+// initiator sends nothing while the responder answers, and a responder
+// little while the initiator confirms. Once its confirm arrives the
+// initiator has keys and sends whatever the application writes, so the
+// responder completes under the limits of a session
+const PRE_SESSION_PACKETS = 1024;
+const PRE_SESSION_BYTES = 4 * 1024 * 1024;
+// Once the peer can be established: bytes waiting for delivery, each item
+// counted with an overhead, so many small records are bounded too
+const MAX_WAITING_BYTES = 256 * 1024 * 1024;
+const INBOUND_OVERHEAD_BYTES = 256;
+// Records being opened or opened and not delivered yet; the rest wait
+// unopened, so one connection does not take every crypto thread and its
+// plaintext waits in a bounded window
+const OPENING_RECORDS = 256;
+const OPENING_BYTES = 8 * 1024 * 1024;
+// Reading of a transport that can stop it pauses while this much waits
+// and resumes once less than the lower mark does
+const PAUSE_BYTES = 16 * 1024 * 1024;
+const RESUME_BYTES = 4 * 1024 * 1024;
+// Inbound protected streams remembered after the host let them go
+const ENDED_STREAMS = 1024;
+// Inbound protected streams a connection tracks before the host lets them
+// go; past it the oldest ended one is only remembered, and a peer with
+// more streams still open closes the connection with alert limit
+const READER_STREAMS = 4096;
+// Plain inbound streams a connection knows; past it the oldest is
+// forgotten, and its chunks only wait for what is ahead of them
+const PLAIN_STREAMS = 65536;
+// Bytes queued for sealing above which a writer is asked to wait
+const OUTBOX_HIGH_WATER_BYTES = 1024 * 1024;
+const SESSION_REQUIRED = {
+  message: 'Endpoint session required',
+  code: 'EPROTECTION',
+};
+// First record of a responder: it completed the handshake and holds the
+// traffic keys. Only then an initiator reports the session established
+const CONFIRMED_TYPE = 'metacom:confirmed';
+const CONFIRMED_TEXT = JSON.stringify({ type: CONFIRMED_TYPE });
+const NOT_PACKETS = HANDSHAKE_TYPES.concat(['sealed', CONFIRMED_TYPE]);
+const CLOSING_STATUSES = ['end', 'terminate'];
+
+const sizeOf = (data) => {
+  if (typeof data === 'string') return data.length;
+  return data?.byteLength ?? data?.size ?? 0;
+};
+
+// Packet waiting in the outbound queue, sealing once there are keys
+// Unsealed: arrived unsealed over a network, refused rather than sealed
+const createQueued = (data, seal, fail) => {
+  const text = typeof data === 'string';
+  return { data, text, seal, fail, sealing: null, unsealed: false };
+};
+
+// Latest ENDED_STREAMS ids, oldest forgotten first
+const rememberBounded = (ids, id) => {
+  ids.add(id);
+  if (ids.size <= ENDED_STREAMS) return;
+  const [oldest] = ids;
+  ids.delete(oldest);
+};
+
+// Inbound data in arrival order: kind once classified (packet, chunk,
+// unsealed, malformed, text or chunk record), the state of a record's
+// opening
+const createInbound = (data) => ({
+  data,
+  size: sizeOf(data),
+  packet: undefined,
+  kind: '',
+  id: '',
+  state: '',
+  value: null,
+  wire: false,
+});
+
+const isPlainNetwork = (hop) => hop.network && hop.encryption === 'none';
+
+const createWaiter = () => {
+  const waiter = { promise: null, resolve: null, reject: null };
+  waiter.promise = new Promise((resolve, reject) => {
+    waiter.resolve = resolve;
+    waiter.reject = reject;
+  });
+  waiter.promise.catch(() => {});
+  return waiter;
+};
+
+// Binary message as bytes, null for a Blob that is read first
+const binaryBytes = (data) => {
+  if (data instanceof Uint8Array) return data;
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  return null;
+};
+
+// Binary that can not be viewed synchronously
+const isBlob = (data) => typeof data !== 'string' && !binaryBytes(data);
+
+// A host's chunk as a link writes it unsealed: its kind byte says plain
+const plainWire = (data) => wirePlainChunk(binaryBytes(data));
+
+const unsealedDropped = () =>
+  new MetacomError({ message: 'Unsealed packet dropped', code: 'EPROTECTION' });
+
+const isClosing = (packet) => CLOSING_STATUSES.includes(packet.status);
+
+// Endpoint session of one connection and everything that waits on it: the
+// order of inbound packets behind a handshake step or a record being
+// opened, the order of outbound packets behind a record being sealed,
+// which traffic is protected and what arrives unsealed for it, refusal of
+// traffic a required session does not cover yet, the timeout, alerts and
+// failures. The channel is the host side: write, deliver (data, packet,
+// sealed), close, hops, audience, change, established (held traffic is
+// released), fail (also told of dropped packets), duplex for links that
+// carry one exchange, drain where a close may drop what was written
+// last, like an alert, and optional pause and resume of reading where the
+// transport can stop it
+class ProtectedLink {
+  #policy = null;
+  #role = '';
+  #channel = null;
+  #session = null;
+  #current = null;
+  #state = 'off';
+  #code = '';
+  #expected = '';
+  #local = false;
+  #busy = false;
+  // Shut: what arrives while the transport drains is not handled
+  #closing = false;
+  #peerReady = false;
+  #waiting = [];
+  #waitingBytes = 0;
+  #paused = false;
+  // Chunks of a session carry a kind byte in each direction from the
+  // handshake message that proves the other end speaks it: the accept
+  // from a responder, the confirm from an initiator. Before it, and on a
+  // link without a session, a chunk is plain and has none
+  #kindsInbound = false;
+  #kindsOutbound = false;
+  // The message that starts the kind byte inbound: the accept to a hello
+  // this side sent, the confirm to its accept, whatever comes of them
+  #kindsFrom = '';
+  // Waiting items classified in arrival order, text records among them
+  // still to be delivered
+  #assigned = 0;
+  #opening = 0;
+  #openingBytes = 0;
+  #timer = null;
+  #waiter = null;
+  #recordLimit = RECORD_LIMIT;
+  #readerLimit = READER_STREAMS;
+  #plainLimit = PLAIN_STREAMS;
+  // Inbound protected streams in the table, oldest first
+  #readers = new Set();
+  #records = null;
+  #sealing = '';
+  #generation = 0;
+  #outbox = [];
+  #outboxBytes = 0;
+  #pumping = false;
+  #drainWaiters = new Waiters();
+  // Call ids this side sent sealed and waits replies for
+  #ownCalls = new Set();
+  // Call ids that arrived sealed and how many replies are owed to them
+  #peerCalls = new Map();
+  // Protected stream ids: open (init sealed) or expected (announced
+  // protected, init not yet seen), and whether this side writes it
+  #streams = new Map();
+  // Protected streams the host let go, the latest ENDED_STREAMS: what
+  // this side still writes for them goes sealed, what comes is a record
+  #ended = new Set();
+  // Plain inbound streams of a link that may get keys, from its open on:
+  // their chunks need not wait for a record ahead that might protect them
+  #tracksPlain = false;
+  #plainStreams = new Set();
+
+  // Record, reader and plain limits other than the defaults are for tests
+  constructor(policy, channel, options = {}) {
+    this.#policy = policy;
+    this.#role = policy.role;
+    this.#channel = channel;
+    if (options.recordLimit) this.#recordLimit = options.recordLimit;
+    if (options.readerLimit) this.#readerLimit = options.readerLimit;
+    if (options.plainLimit) this.#plainLimit = options.plainLimit;
+  }
+
+  get policy() {
+    return this.#policy;
+  }
+
+  // Values of the endpoint state for a description of the connection
+  get endpoint() {
+    const isEstablished = this.#state === 'established';
+    const result = isEstablished ? this.#session.result : null;
+    const role = this.#state === 'off' ? '' : this.#role;
+    return createEndpoint({
+      state: this.#state,
+      code: this.#code,
+      role,
+      sealing: result?.sealing ?? '',
+      peer: result?.peer ?? null,
+      audience: this.#session?.audience ?? '',
+      binding: this.#session?.binding ? 'dtls' : 'none',
+      id: result?.id ?? '',
+    });
+  }
+
+  // Channel binding of the established session, empty without one
+  get binding() {
+    const isEstablished = this.#state === 'established';
+    return isEstablished ? this.#session.binding : '';
+  }
+
+  // Bytes for the application under its label and context, derived from
+  // the exporter of the established session. Without one, once its
+  // teardown began (a stop comes before the close event) and when it ends
+  // before they are ready, EPROTECTION
+  async exportBinding(label, context) {
+    const input = readExport(label, context);
+    const endpointSession = this.#session;
+    if (!this.#isExporting(endpointSession)) {
+      throw sessionFailure('EPROTECTION');
+    }
+    const generation = this.#generation;
+    const { exporter } = endpointSession.result;
+    const bytes = await exportBytes(exporter, input);
+    const isSame = generation === this.#generation;
+    if (isSame && this.#isExporting(endpointSession)) return bytes;
+    bytes.fill(0);
+    throw sessionFailure('EPROTECTION');
+  }
+
+  // The session is established and still the current one, not stopped
+  #isExporting(endpointSession) {
+    const isEstablished = this.#state === 'established';
+    return isEstablished && this.#isCurrent(endpointSession);
+  }
+
+  // A required session holds all traffic of a network link until it is
+  // established, a failed one for good; a local link has no path to guard
+  get held() {
+    if (this.#state === 'failed') return true;
+    const isRequired = this.#policy.session === 'required';
+    return isRequired && !this.#local && this.#state !== 'established';
+  }
+
+  // Failed sessions do not reconnect on their own, only a new open() does
+  get halted() {
+    return this.#state === 'failed';
+  }
+
+  // No network behind the link: protected traffic needs no sealing
+  get local() {
+    return this.#local;
+  }
+
+  // Protected traffic can go now, sealed or on a local link, or once the
+  // running handshake gives keys
+  get protectable() {
+    if (this.#local || this.#records) return true;
+    return this.#state === 'pending';
+  }
+
+  // Whether a method or event name is in the selection of this side
+  selects(name) {
+    return selects(this.#policy, name);
+  }
+
+  // Whether a stream travels sealed on this link
+  protects(id) {
+    if (this.#local) return false;
+    return this.#streams.has(id) || this.#isAllSealed();
+  }
+
+  // The host let a stream go. A protected one is kept among the ended ids:
+  // what this side still writes for it, like its terminate, goes sealed,
+  // what still comes for it is a record, opened and dropped. Once even its
+  // id is forgotten a sealed chunk for it is still a record, never plain
+  release(id) {
+    this.#plainStreams.delete(id);
+    if (!this.#streams.delete(id)) return;
+    this.#readers.delete(id);
+    rememberBounded(this.#ended, id);
+  }
+
+  // Sizes of the tables of this connection
+  get tracked() {
+    const calls = this.#ownCalls.size + this.#peerCalls.size;
+    const streams = this.#streams.size;
+    const plain = this.#plainStreams.size;
+    return { calls, streams, ended: this.#ended.size, plain };
+  }
+
+  // A readable announced protected: its init and chunks must come sealed
+  expect(id) {
+    if (this.#local || this.#streams.has(id)) return;
+    this.#streams.set(id, { open: false, own: false });
+  }
+
+  // Plain refusal of a call that needed a session; under sealing all with
+  // keys it goes sealed like everything else
+  refuse(id) {
+    const packet = { type: 'callback', id, error: SESSION_REQUIRED };
+    if (!this.#records) return void this.#send(packet);
+    this.write(JSON.stringify(packet), { packet });
+  }
+
+  // Policy refusals known before any packet: an unencrypted network hop
+  // under required encryption, a required session a link cannot carry
+  refusal() {
+    const hops = this.#channel.hops();
+    const isNetwork = hops.some((hop) => hop.network);
+    const isPlain = hops.some(isPlainNetwork);
+    const { encryption, session: mode } = this.#policy;
+    if (encryption === 'required' && isPlain) {
+      return this.#refuse('off', 'EUNENCRYPTED');
+    }
+    const isInitiator = this.#role === 'initiator';
+    const isRequired = mode === 'required' && isInitiator && isNetwork;
+    if (isRequired && !this.#channel.duplex) {
+      return this.#refuse('unavailable', 'EPROTECTION');
+    }
+    return null;
+  }
+
+  #refuse(state, code) {
+    this.#state = state;
+    this.#code = code;
+    this.#channel.change();
+    return sessionFailure(code);
+  }
+
+  // The application opens again: past failures are forgotten, the same
+  // policy applies to the next connection
+  reset() {
+    this.#stop();
+    this.#discard();
+    this.#closing = false;
+    this.#session = null;
+    this.#state = 'off';
+    this.#code = '';
+  }
+
+  // Connection is open: an initiator that needs a session says hello
+  // first, a required responder starts counting. A link that carries one
+  // exchange per request has no session for selected traffic. A failed
+  // link stays failed until reset() by the application's open()
+  open() {
+    if (this.halted) return void this.#shut();
+    this.reset();
+    const hops = this.#channel.hops();
+    this.#local = !hops.some((hop) => hop.network);
+    this.#tracksPlain = !this.#local && this.#channel.duplex;
+    if (this.held) this.#waiter = createWaiter();
+    if (this.#local) return;
+    const policy = this.#policy;
+    const isRequired = policy.session === 'required';
+    const isSelected = hasSelection(policy);
+    if (!this.#channel.duplex) {
+      if (isSelected) this.#refuse('unavailable', 'EPROTECTION');
+      return;
+    }
+    if (this.#role === 'responder') {
+      if (isRequired) this.#arm();
+      return;
+    }
+    const isAuto = policy.session === 'auto' && isSelected;
+    if (isRequired || isAuto) this.#initiate(hops);
+  }
+
+  // Connection is closed, or is closing at the host's request: a running
+  // or established session ends with it, and nothing more is received
+  // until the next open() or reset()
+  close() {
+    const isActive = this.#isActive();
+    this.#closing = true;
+    this.#stop();
+    this.#discard();
+    if (!isActive) return;
+    this.#session = null;
+    this.#state = 'off';
+    this.#code = '';
+  }
+
+  // Resolves when traffic may flow, rejects when the session does not come
+  ready() {
+    if (!this.held) return Promise.resolve();
+    if (this.#waiter) return this.#waiter.promise;
+    return Promise.reject(sessionFailure(this.#code || 'EPROTECTION'));
+  }
+
+  // Whoever waits for the session learns why it did not come
+  #stop(error = new Error('Connection closed')) {
+    clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#current = null;
+    this.#expected = '';
+    this.#busy = false;
+    this.#peerReady = false;
+    this.#waiting = [];
+    this.#waitingBytes = 0;
+    this.#flow();
+    this.#assigned = 0;
+    this.#opening = 0;
+    this.#openingBytes = 0;
+    this.#settle(error);
+  }
+
+  // Keys, queues and tables belong to one connection: a record started for
+  // it is never written, opened or delivered after this
+  #discard() {
+    this.#generation++;
+    this.#records = null;
+    this.#sealing = '';
+    this.#outbox = [];
+    this.#outboxBytes = 0;
+    this.#pumping = false;
+    this.#ownCalls.clear();
+    this.#peerCalls.clear();
+    this.#streams.clear();
+    this.#ended.clear();
+    this.#readers.clear();
+    this.#plainStreams.clear();
+    this.#kindsInbound = false;
+    this.#kindsOutbound = false;
+    this.#kindsFrom = '';
+    this.#drainWaiters.release();
+  }
+
+  #settle(error) {
+    const waiter = this.#waiter;
+    this.#waiter = null;
+    if (!waiter) return;
+    if (error) waiter.reject(error);
+    else waiter.resolve();
+  }
+
+  // A session runs or holds keys; after unavailable or failed it is over
+  #isActive() {
+    return this.#state === 'pending' || this.#state === 'established';
+  }
+
+  // A responder answers one hello per connection, whatever comes after it
+  // is part of that session; an initiator ignores late handshake packets
+  // once its session ended
+  #isEngaged() {
+    if (this.#role === 'responder') return this.#session !== null;
+    return this.#isActive();
+  }
+
+  // A step that awaited may resume after its connection or session ended:
+  // only the session that is still current may write, expect or establish
+  #isCurrent(endpointSession) {
+    return endpointSession !== null && this.#current === endpointSession;
+  }
+
+  #arm() {
+    if (this.#timer) return;
+    const expire = () => this.#expire();
+    this.#timer = setTimeout(expire, this.#policy.timeout);
+  }
+
+  // A key the application is still judging when time is up is rejected
+  #expire() {
+    this.#timer = null;
+    if (this.#state === 'established') return;
+    if (this.#current?.verifying) return void this.#fail('EUNTRUSTED', true);
+    this.#unavailable(false);
+  }
+
+  #begin(endpointSession) {
+    this.#session = endpointSession;
+    this.#current = endpointSession;
+    this.#state = 'pending';
+    this.#code = '';
+    this.#arm();
+    this.#channel.change();
+  }
+
+  #initiate(hops) {
+    const endpointSession = new EndpointSession(this.#policy, 'initiator');
+    const binding = linkBinding(hops, 'initiator');
+    this.#begin(endpointSession);
+    if (binding === null) return void this.#fail('EHANDSHAKE', true);
+    const audience = this.#channel.audience();
+    this.#step(endpointSession, async () => {
+      const hello = await endpointSession.start(audience, binding);
+      if (!this.#isCurrent(endpointSession)) return;
+      this.#send(hello);
+      this.#kindsFrom = 'metacom:accept';
+      this.#expected = 'metacom:accept';
+    });
+  }
+
+  // One handshake step at a time, inbound packets wait behind it
+  async #step(endpointSession, action) {
+    this.#busy = true;
+    try {
+      await action();
+    } catch (error) {
+      if (this.#isCurrent(endpointSession)) this.#abort(error);
+    } finally {
+      if (this.#isCurrent(endpointSession)) {
+        this.#busy = false;
+        this.#drain();
+      }
+    }
+  }
+
+  #abort(error) {
+    const code = error?.code;
+    if (code === 'EPROTECTION') return void this.#unavailable(true);
+    const isKnown = Object.hasOwn(FAILURE_ALERTS, code);
+    this.#fail(isKnown ? code : 'EHANDSHAKE', true);
+  }
+
+  // Traffic keys of the session: the current generation's only. What
+  // waited for them is sealed in the order it was written, a responder's
+  // confirmation first of all
+  #keys(endpointSession) {
+    const { traffic, sealing } = endpointSession.result;
+    this.#records = new RecordLayer(traffic, this.#recordLimit);
+    this.#sealing = sealing;
+    if (this.#role === 'responder') {
+      const entry = createQueued(CONFIRMED_TEXT, true, null);
+      this.#outbox.unshift(entry);
+      this.#outboxBytes += CONFIRMED_TEXT.length;
+    }
+    if (this.#isAllSealed()) this.#sealAllQueued();
+    const outbox = this.#outbox;
+    for (let i = 0; i < outbox.length; i++) {
+      const entry = outbox[i];
+      if (!entry.seal || entry.sealing) continue;
+      if (!this.#startSealing(entry)) return;
+    }
+    this.#pump();
+  }
+
+  // Under sealing all a plain packet still queued goes sealed too, one
+  // that arrived unsealed over a network is refused instead
+  #sealAllQueued() {
+    const refused = [];
+    const kept = [];
+    for (let i = 0; i < this.#outbox.length; i++) {
+      const entry = this.#outbox[i];
+      if (entry.unsealed) refused.push(entry);
+      else kept.push(entry);
+      entry.seal = true;
+    }
+    if (refused.length === 0) return;
+    this.#outbox = kept;
+    this.#outboxBytes = kept.reduce((sum, item) => sum + sizeOf(item.data), 0);
+    const error = sessionFailure('EPROTECTION');
+    for (let i = 0; i < refused.length; i++) {
+      try {
+        refused[i].fail?.(error);
+      } catch {
+        // ignore: the host learns of the refusal, its handler may not throw
+      }
+    }
+  }
+
+  // Established releases held traffic once; a link that never held it
+  // already let it through when it opened
+  #establish(endpointSession) {
+    if (!this.#isCurrent(endpointSession)) return;
+    const wasHeld = this.held;
+    this.#state = 'established';
+    clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#settle(null);
+    this.#channel.change();
+    if (wasHeld) this.#channel.established();
+  }
+
+  // Failure is final for this connection: alert, close, no reconnect
+  #fail(code, isAlerted) {
+    const error = sessionFailure(code);
+    this.#stop(error);
+    this.#discard();
+    this.#state = 'failed';
+    this.#code = code;
+    if (isAlerted) this.#send(createAlert(FAILURE_ALERTS[code]));
+    this.#channel.change();
+    this.#channel.fail(error);
+    this.#shut();
+  }
+
+  // No session: selected traffic is refused, a required session closes.
+  // An initiator that already sealed records with keys its responder never
+  // confirmed closes too: nobody may open them on this connection
+  #unavailable(isAlerted) {
+    const isRequired = this.#policy.session === 'required';
+    const hadKeys = this.#records !== null;
+    const error = sessionFailure('EPROTECTION');
+    this.#stop(error);
+    this.#state = 'unavailable';
+    this.#code = 'EPROTECTION';
+    if (hadKeys) this.#discard();
+    else this.#refuseQueued(error);
+    if (isAlerted) this.#send(createAlert('unsupported'));
+    this.#channel.change();
+    this.#channel.fail(error);
+    if (isRequired || hadKeys) this.#shut();
+  }
+
+  #shut() {
+    this.#closing = true;
+    const close = () => this.#channel.close();
+    const drain = this.#channel.drain;
+    if (!drain) return void close();
+    drain().then(close, close);
+  }
+
+  // Handshake messages and alerts go before anything queued for sealing
+  #send(packet) {
+    try {
+      this.#channel.write(JSON.stringify(packet));
+    } catch {
+      // ignore: the connection is closing, its close ends the session
+    }
+  }
+
+  // Packet or chunk of the host. Protected traffic is sealed with the keys
+  // of the session, waits in order while the handshake runs, and is
+  // refused with EPROTECTION when no session can carry it; nothing
+  // protected is written plain to a network link. Options: packet (the
+  // parsed text), protect (a call, event or stream init the host itself
+  // protects; null for what arrived unsealed over a network, which is
+  // refused rather than sealed), fail (told when a queued packet can not
+  // be sealed after all). False asks the writer to wait for drain()
+  write(data, options = {}) {
+    const isText = typeof data === 'string';
+    if (!isText && !binaryBytes(data)) throw new TypeError('Chunk of bytes');
+    const isUnsealed = options.protect === null;
+    const seal = isText
+      ? this.#sealsText(data, options)
+      : this.#sealsChunk(data, options.protect === true);
+    if (seal && isUnsealed) throw sessionFailure('EPROTECTION');
+    if (seal && !this.protectable) throw sessionFailure('EPROTECTION');
+    // The tables of sealed calls end with the session, so a late reply to
+    // one looks plain here: a link that closes or is held writes nothing
+    if (!seal && this.#closing) return false;
+    if (!seal && this.held) throw sessionFailure('EPROTECTION');
+    if (isText) this.#releaseTerminated(data, options.packet);
+    if (!seal && this.#outbox.length === 0) {
+      return this.#channel.write(isText ? data : this.#wire(data));
+    }
+    const entry = createQueued(data, seal, options.fail ?? null);
+    entry.unsealed = isUnsealed;
+    this.#outbox.push(entry);
+    this.#outboxBytes += sizeOf(data);
+    if (seal && this.#records && !this.#startSealing(entry)) return false;
+    this.#pump();
+    return this.#outboxBytes < OUTBOX_HIGH_WATER_BYTES;
+  }
+
+  // A plain chunk of the host as this direction carries it
+  #wire(data) {
+    return this.#kindsOutbound ? plainWire(data) : data;
+  }
+
+  // This side terminates a stream of the peer, which sends no closing for
+  // it: the link lets it go as the host would, a protected one stays among
+  // the ended ids
+  #releaseTerminated(data, parsed) {
+    const isTracking = this.#streams.size > 0 || this.#plainStreams.size > 0;
+    if (!isTracking) return;
+    // A packet the host gave is read as is, text only after a cheap scan
+    const isUnparsed = !parsed;
+    if (isUnparsed && !data.includes('"terminate"')) return;
+    const packet = isUnparsed ? jsonParse(data) : parsed;
+    if (packet?.type !== 'stream' || packet.status !== 'terminate') return;
+    const { id } = packet;
+    const stream = this.#streams.get(id);
+    const isInbound = stream ? !stream.own : this.#plainStreams.has(id);
+    if (isInbound) this.release(id);
+  }
+
+  // What was written reached the transport and the transport drained
+  async drain() {
+    while (this.#outbox.length > 0) await this.#drainWaiters.wait();
+    const drain = this.#channel.drain;
+    if (drain) await drain();
+  }
+
+  #isAllSealed() {
+    return this.#policy.sealing === 'all' || this.#sealing === 'all';
+  }
+
+  // Traffic of a peer under sealing all arrives sealed once the peer sends
+  // records: a responder after its keys, an initiator's peer once confirmed
+  #isAllInbound() {
+    if (this.#sealing !== 'all') return false;
+    return this.#role === 'responder' || this.#state === 'established';
+  }
+
+  // Whether the host packet goes sealed; the tables learn what it starts
+  #sealsText(data, options) {
+    if (this.#local) return false;
+    const { protect = false } = options;
+    const isTracking = protect || this.#isTracking();
+    if (!isTracking) return false;
+    const packet = options.packet ?? jsonParse(data);
+    if (!packet) return false;
+    const seal = this.#isAllSealed() || this.#isProtected(packet, protect);
+    const isTracked = seal && protect !== null && this.protectable;
+    if (isTracked) this.#trackOwn(packet);
+    return seal;
+  }
+
+  #isTracking() {
+    if (this.#records || hasSelection(this.#policy)) return true;
+    const size = this.#ownCalls.size + this.#peerCalls.size;
+    return size + this.#streams.size + this.#ended.size > 0;
+  }
+
+  // A protected stream, live or let go
+  #knows(id) {
+    return this.#streams.has(id) || this.#ended.has(id);
+  }
+
+  #isProtected(packet, protect) {
+    if (protect) return true;
+    const { type, id } = packet;
+    const policy = this.#policy;
+    if (type === 'call') return selects(policy, packet.method);
+    if (type === 'event') return selects(policy, packet.name);
+    if (type === 'callback') {
+      return this.#peerCalls.has(id) || this.#knows(id);
+    }
+    if (type === 'cancel') return this.#ownCalls.has(id);
+    if (type === 'stream') return this.#knows(id);
+    return false;
+  }
+
+  // Tables after a sealed packet of this side
+  #trackOwn(packet) {
+    const { type, id } = packet;
+    if (type === 'call') return void this.#ownCalls.add(id);
+    if (type === 'cancel') return void this.#ownCalls.delete(id);
+    if (type === 'callback') return void this.#settlePeerCall(id);
+    if (type !== 'stream') return;
+    if (packet.status === undefined) {
+      return void this.#streams.set(id, { open: true, own: true });
+    }
+    const stream = this.#streams.get(id);
+    if (!stream?.own || !isClosing(packet)) return;
+    this.#streams.delete(id);
+    rememberBounded(this.#ended, id);
+  }
+
+  #settlePeerCall(id) {
+    const count = this.#peerCalls.get(id);
+    if (count === undefined) return;
+    if (count > 1) this.#peerCalls.set(id, count - 1);
+    else this.#peerCalls.delete(id);
+  }
+
+  // Tables after a packet of the peer that arrived sealed
+  #trackPeer(packet) {
+    const { type, id } = packet;
+    if (type === 'call') {
+      const count = this.#peerCalls.get(id) ?? 0;
+      return void this.#peerCalls.set(id, count + 1);
+    }
+    if (type === 'cancel') return void this.#settlePeerCall(id);
+    if (type === 'callback') return void this.#ownCalls.delete(id);
+    if (type !== 'stream') return;
+    if (packet.status === undefined) {
+      this.#streams.set(id, { open: true, own: false });
+      this.#readers.add(id);
+      return void this.#limitReaders();
+    }
+    const stream = this.#streams.get(id);
+    if (stream && !stream.own && isClosing(packet)) {
+      stream.open = false;
+      stream.ended = true;
+    }
+  }
+
+  // Ended streams make room first: no chunk of theirs is in flight
+  #limitReaders() {
+    if (this.#readers.size <= this.#readerLimit) return;
+    for (const id of this.#readers) {
+      if (!this.#streams.get(id)?.ended) continue;
+      this.#readers.delete(id);
+      this.#streams.delete(id);
+      rememberBounded(this.#ended, id);
+      return;
+    }
+    this.#overflow();
+  }
+
+  // Plain streams of the peer, known from the open of a link that may get
+  // keys, also one started before the hello or refused while a required
+  // session held it
+  #trackPlain(packet) {
+    if (packet?.type !== 'stream' || !this.#tracksPlain) return;
+    const { id } = packet;
+    const plain = this.#plainStreams;
+    if (isClosing(packet)) return void plain.delete(id);
+    if (packet.status !== undefined) return;
+    // Refused while held, a stream expected protected stays protected
+    if (this.#knows(id)) return;
+    plain.add(id);
+    if (plain.size <= this.#plainLimit) return;
+    const [oldest] = plain;
+    plain.delete(oldest);
+  }
+
+  // A chunk is sealed when its stream is protected; a chunk the host
+  // protects belongs to a stream whose init went sealed
+  #sealsChunk(data, protect) {
+    if (this.#local) return false;
+    if (this.#isAllSealed()) return true;
+    const isTracked = this.#streams.size > 0;
+    const bytes = isTracked || protect ? binaryBytes(data) : null;
+    const isSealed = bytes !== null && this.#streams.has(chunkDecode(bytes).id);
+    if (protect && !isSealed) throw sessionFailure('EPROTECTION');
+    return isSealed;
+  }
+
+  // Sealing starts in queue order, so sequence numbers follow the order in
+  // which records are written. A key at its record limit seals no more:
+  // the connection closes with alert limit and the next one has new keys
+  #startSealing(entry) {
+    const records = this.#records;
+    if (records.exhausted) {
+      this.#exhaust();
+      return false;
+    }
+    if (entry.text) {
+      entry.sealing = records.sealText(entry.data);
+    } else {
+      const { id, payload } = chunkDecode(binaryBytes(entry.data));
+      entry.sealing = records.sealChunk(id, payload);
+    }
+    entry.sealing.catch(() => {});
+    return true;
+  }
+
+  #exhaust() {
+    this.#stop();
+    this.#discard();
+    this.#send(createAlert('limit'));
+    this.#shut();
+  }
+
+  // One writer: packets leave in the order the host wrote them, each sealed
+  // one once its record is ready; a packet waits for keys at the head
+  async #pump() {
+    if (this.#pumping) return;
+    this.#pumping = true;
+    const generation = this.#generation;
+    const isCurrent = () => generation === this.#generation;
+    while (isCurrent() && this.#outbox.length > 0) {
+      const entry = this.#outbox[0];
+      if (entry.seal && !entry.sealing) break;
+      let { data } = entry;
+      if (!entry.text && !entry.sealing) data = this.#wire(data);
+      if (entry.sealing) {
+        try {
+          data = await entry.sealing;
+        } catch {
+          if (isCurrent()) this.#fail('ERECORD', true);
+          return;
+        }
+        if (!isCurrent() || this.#outbox[0] !== entry) return;
+      }
+      this.#outbox.shift();
+      this.#outboxBytes -= sizeOf(entry.data);
+      try {
+        this.#channel.write(data);
+      } catch {
+        // ignore: the connection is closing, its close ends the session
+      }
+    }
+    if (!isCurrent()) return;
+    this.#pumping = false;
+    if (this.#outbox.length === 0) this.#drainWaiters.release();
+  }
+
+  // No keys will come: protected packets still waiting fail, plain ones
+  // behind them go on
+  #refuseQueued(error) {
+    const refused = [];
+    const kept = [];
+    for (let i = 0; i < this.#outbox.length; i++) {
+      const entry = this.#outbox[i];
+      if (entry.seal) refused.push(entry);
+      else kept.push(entry);
+    }
+    if (refused.length === 0) return;
+    this.#outbox = kept;
+    this.#outboxBytes = kept.reduce((sum, item) => sum + sizeOf(item.data), 0);
+    this.#ownCalls.clear();
+    this.#streams.clear();
+    for (let i = 0; i < refused.length; i++) {
+      try {
+        refused[i].fail?.(error);
+      } catch {
+        // ignore: the host learns of the refusal, its handler may not throw
+      }
+    }
+    this.#pump();
+  }
+
+  // Inbound data waits in arrival order behind a handshake step, a Blob
+  // being read or a record being opened. A record takes its sequence
+  // number when it arrives and starts opening at once; what it carries is
+  // delivered in arrival order
+  receive(data) {
+    if (this.#closing) return;
+    const isIdle = !this.#busy && this.#waiting.length === 0;
+    const isDirect = !this.#records && !isBlob(data);
+    if (isIdle && isDirect) return void this.#handle(data);
+    const item = createInbound(data);
+    if (!this.#admit(item)) return void this.#overflow();
+    this.#waiting.push(item);
+    this.#drain();
+  }
+
+  // Reading stops while much waits, as far as the transport can stop it
+  #flow() {
+    const bytes = this.#waitingBytes;
+    if (!this.#paused && bytes > PAUSE_BYTES) {
+      this.#paused = true;
+      this.#channel.pause?.();
+    } else if (this.#paused && bytes < RESUME_BYTES) {
+      this.#paused = false;
+      this.#channel.resume?.();
+    }
+  }
+
+  // Few items wait before the peer can be established; after it the bound
+  // is in bytes, each item counted with an overhead
+  #admit(item) {
+    const isReady =
+      this.#peerReady || this.#state === 'established' || this.#records;
+    const count = this.#waiting.length + 1;
+    const bytes = this.#waitingBytes + item.size;
+    if (isReady) {
+      const charged = bytes + count * INBOUND_OVERHEAD_BYTES;
+      if (charged > MAX_WAITING_BYTES) return false;
+    } else if (count > PRE_SESSION_PACKETS || bytes > PRE_SESSION_BYTES) {
+      return false;
+    }
+    this.#waitingBytes = bytes;
+    return true;
+  }
+
+  #overflow() {
+    this.#stop();
+    this.#discard();
+    this.#send(createAlert('limit'));
+    this.#shut();
+  }
+
+  // Sequence numbers in arrival order, as far as what waits ahead allows:
+  // a chunk is a record only for a protected stream, and a record ahead
+  // may be the init that protects it
+  #assign() {
+    const waiting = this.#waiting;
+    while (this.#assigned < waiting.length) {
+      if (this.#opening >= OPENING_RECORDS) return;
+      if (this.#openingBytes >= OPENING_BYTES) return;
+      if (!this.#classify(waiting[this.#assigned])) return;
+      this.#assigned++;
+    }
+  }
+
+  // False leaves the item to the head, where nothing is ahead of it
+  #classify(item) {
+    const records = this.#records;
+    const { data } = item;
+    if (typeof data === 'string') {
+      item.packet = jsonParse(data);
+      const type = item.packet?.type;
+      if (HANDSHAKE_TYPES.includes(type)) return false;
+      if (type !== 'sealed') {
+        item.kind = 'packet';
+        return true;
+      }
+      if (!records || !isSealedPacket(item.packet)) return false;
+      this.#start(item, records.openText(item.packet.data), 'text');
+      return true;
+    }
+    const bytes = binaryBytes(data);
+    if (!bytes) return false;
+    const { id, payload } = chunkDecode(bytes);
+    item.id = id;
+    item.wire = this.#kindsInbound;
+    const kind = item.wire ? chunkKind(bytes) : PLAIN_CHUNK;
+    // A record before the keys fails at the head
+    if (kind === SEALED_CHUNK) {
+      if (!records) return false;
+      this.#start(item, records.openChunk(id, payload), 'record');
+      return true;
+    }
+    if (kind !== PLAIN_CHUNK) {
+      item.kind = 'malformed';
+      return true;
+    }
+    if (this.#protectsInbound(id)) {
+      item.kind = 'unsealed';
+      return true;
+    }
+    // A record ahead may start an unknown stream protected
+    const isKnown = this.#local || this.#plainStreams.has(id);
+    if (!isKnown && this.#assigned > 0) return false;
+    item.kind = 'chunk';
+    return true;
+  }
+
+  #start(item, opening, kind) {
+    const generation = this.#generation;
+    item.kind = kind;
+    this.#opening++;
+    this.#openingBytes += item.size;
+    const settle = (isOpened, value) => {
+      item.state = isOpened ? 'opened' : 'failed';
+      item.value = value;
+      if (generation === this.#generation) this.#drain();
+    };
+    opening.then(
+      (value) => settle(true, value),
+      () => settle(false, null),
+    );
+  }
+
+  // Binary of this stream must arrive sealed
+  #protectsInbound(id) {
+    if (this.#local) return false;
+    if (this.#isAllInbound() || this.#streams.has(id)) return true;
+    return this.#ended.has(id);
+  }
+
+  #drain() {
+    this.#assign();
+    this.#takeReady();
+    this.#flow();
+  }
+
+  // Head items whose turn came, in arrival order
+  #takeReady() {
+    while (!this.#busy && this.#waiting.length > 0) {
+      if (this.#closing || this.#state === 'failed') return;
+      const item = this.#waiting[0];
+      if (item.state === 'reading') return;
+      if (item.kind === '' && isBlob(item.data)) {
+        return void this.#readBlob(item);
+      }
+      const isRecord = item.kind === 'text' || item.kind === 'record';
+      if (isRecord && item.state === '') return;
+      this.#waiting.shift();
+      if (this.#assigned > 0) this.#assigned--;
+      this.#waitingBytes -= item.size;
+      this.#take(item);
+      this.#assign();
+    }
+  }
+
+  // The head item, in arrival order
+  #take(item) {
+    const { kind } = item;
+    if (kind === 'text' || kind === 'record') {
+      this.#opening--;
+      this.#openingBytes -= item.size;
+    }
+    if (kind === 'text') {
+      if (item.state === 'failed') return void this.#fail('ERECORD', true);
+      return void this.#opened(item.value);
+    }
+    if (kind === 'record') {
+      if (item.state === 'failed') return void this.#fail('ERECORD', true);
+      if (!this.#streams.has(item.id)) return;
+      return void this.#deliver(item.value, undefined, true);
+    }
+    if (kind === 'unsealed') return void this.#dropped(true);
+    if (kind === 'malformed') return void this.#fail('ERECORD', true);
+    if (kind === 'chunk') {
+      if (this.#protectsInbound(item.id)) return void this.#dropped(true);
+      const { data } = item;
+      const chunk = item.wire ? hostPlainChunk(binaryBytes(data)) : data;
+      return void this.#deliver(chunk, undefined, false);
+    }
+    this.#handle(item.data, item.packet);
+  }
+
+  #handle(data, parsed) {
+    if (this.#state === 'failed' || this.#closing) return;
+    if (typeof data !== 'string') return void this.#binary(data);
+    const packet = parsed === undefined ? jsonParse(data) : parsed;
+    const type = packet?.type;
+    if (HANDSHAKE_TYPES.includes(type)) {
+      return void this.#handshake(packet, data);
+    }
+    if (type === 'sealed') return void this.#sealed(packet);
+    if (this.held) {
+      this.#trackPlain(packet);
+      return void this.#refusePacket(packet);
+    }
+    if (this.#dropsPlain(packet)) return;
+    this.#trackPlain(packet);
+    this.#deliver(data, packet, false);
+  }
+
+  #deliver(data, packet, sealed) {
+    try {
+      this.#channel.deliver(data, packet, sealed);
+    } catch (error) {
+      this.#channel.fail(error);
+    }
+  }
+
+  // Held traffic: an initiator drops it, a responder answers calls, and
+  // every request of a link that carries one exchange, with EPROTECTION
+  #refusePacket(packet) {
+    if (this.#role === 'initiator') return;
+    const isCall = packet?.type === 'call';
+    if (!isCall && this.#channel.duplex) return;
+    const id = isId(packet?.id) ? packet.id : '';
+    this.#send({ type: 'callback', id, error: SESSION_REQUIRED });
+  }
+
+  // Plain packet the session says must have come sealed: a reply to a
+  // sealed call, a cancel or duplicate of one, an event of the selection,
+  // a packet of a protected stream, anything under sealing all. A plain
+  // init of a stream only expected protected reaches the host, which
+  // refuses it. Calls reach the host with their sealed flag
+  #dropsPlain(packet) {
+    if (this.#local) return false;
+    if (this.#isAllInbound()) return this.#dropped(true);
+    const type = packet?.type;
+    const id = packet?.id;
+    if (type === CONFIRMED_TYPE) return true;
+    if (type === 'call' || type === 'cancel') return this.#peerCalls.has(id);
+    if (type === 'callback') {
+      const isOwn = this.#ownCalls.has(id) || this.#streams.get(id)?.open;
+      return this.#dropped(isOwn === true);
+    }
+    if (type === 'event') {
+      return this.#dropped(selects(this.#policy, packet.name));
+    }
+    if (type !== 'stream') return false;
+    const stream = this.#streams.get(id);
+    if (!stream) return this.#dropped(this.#ended.has(id));
+    const isInit = packet.status === undefined;
+    const isStarted = stream.open || stream.ended === true;
+    if (isStarted || !isInit) return this.#dropped(true);
+    this.#streams.delete(id);
+    return false;
+  }
+
+  #dropped(isDropped) {
+    if (isDropped) this.#channel.fail(unsealedDropped());
+    return isDropped;
+  }
+
+  // A record with nothing ahead of it that did not start opening: no keys
+  // yet, or not a record
+  #sealed(packet) {
+    if (!this.#records) return void this.#fail('EHANDSHAKE', true);
+    if (!isSealedPacket(packet)) return void this.#fail('ERECORD', true);
+  }
+
+  // Binary with nothing ahead of it before the keys: a plain chunk, unless
+  // its stream is protected, or a record that can not be opened yet
+  #binary(data) {
+    const bytes = binaryBytes(data);
+    const isWire = this.#kindsInbound;
+    const kind = isWire ? chunkKind(bytes) : PLAIN_CHUNK;
+    if (kind === SEALED_CHUNK) return void this.#fail('EHANDSHAKE', true);
+    if (kind !== PLAIN_CHUNK) return void this.#fail('ERECORD', true);
+    const { id } = chunkDecode(bytes);
+    if (this.#protectsInbound(id)) return void this.#dropped(true);
+    this.#deliver(isWire ? hostPlainChunk(bytes) : data, undefined, false);
+  }
+
+  // A Blob at the head is read before its stream id is known: it keeps
+  // its place while what arrived after it waits, then its bytes replace
+  // it there, or it leaves if it can not be read
+  #readBlob(item) {
+    const generation = this.#generation;
+    item.state = 'reading';
+    const resume = (bytes) => {
+      if (generation !== this.#generation) return;
+      item.state = '';
+      if (bytes) {
+        this.#waitingBytes += bytes.byteLength - item.size;
+        item.data = bytes;
+        item.size = bytes.byteLength;
+      } else {
+        this.#waiting.shift();
+        this.#waitingBytes -= item.size;
+      }
+      this.#drain();
+    };
+    item.data.arrayBuffer().then(
+      (buffer) => resume(new Uint8Array(buffer)),
+      () => resume(null),
+    );
+  }
+
+  // Inner packet of a text record. An initiator's first one is the
+  // responder's confirmation, nothing else may be
+  #opened(text) {
+    const packet = jsonParse(text);
+    const type = packet?.type;
+    const isPacket = typeof type === 'string';
+    if (!isPacket) return void this.#fail('ERECORD', true);
+    const isWaiting = this.#role === 'initiator' && this.#state === 'pending';
+    if (type === CONFIRMED_TYPE || isWaiting) {
+      if (!isWaiting || type !== CONFIRMED_TYPE) {
+        return void this.#fail('EHANDSHAKE', true);
+      }
+      return void this.#establish(this.#current);
+    }
+    if (NOT_PACKETS.includes(type)) return void this.#fail('ERECORD', true);
+    this.#trackPeer(packet);
+    if (this.#closing) return;
+    this.#deliver(text, packet, true);
+  }
+
+  #handshake(packet, data) {
+    if (this.#state === 'failed') return;
+    const { type } = packet;
+    const isEngaged = this.#isEngaged();
+    const isOversized = data.length > MAX_HANDSHAKE_LENGTH;
+    const canFail = isEngaged || this.#role === 'responder';
+    if (isOversized && canFail) return void this.#fail('EHANDSHAKE', true);
+    if (isOversized) return;
+    if (type === 'metacom:alert') return void this.#alert(packet);
+    // The peer starts the kind byte as it sends this message, so this side
+    // does as it reads it, also late after a timeout
+    if (type === this.#kindsFrom) this.#kindsInbound = true;
+    const isExpected = this.#current !== null && type === this.#expected;
+    if (isExpected) {
+      const isAccept = type === 'metacom:accept';
+      return void (isAccept ? this.#accepted(packet) : this.#confirmed(packet));
+    }
+    const isHello = type === 'metacom:hello';
+    const isResponder = this.#role === 'responder';
+    if (isHello && !isEngaged && isResponder) return void this.#answer(packet);
+    // A confirm after the responder gave up: the initiator, waiting for the
+    // confirmation of its keys, learns it has no session from this alert
+    const isConfirm = type === 'metacom:confirm';
+    const isTimedOut = isResponder && this.#state === 'unavailable';
+    if (isConfirm && isTimedOut) {
+      return void this.#send(createAlert('unsupported'));
+    }
+    if (isEngaged) return void this.#fail('EHANDSHAKE', true);
+    if (isHello) this.#send(createAlert('unsupported'));
+  }
+
+  #answer(packet) {
+    const { session: mode, identity } = this.#policy;
+    const canAnswer = mode !== 'off' && identity !== null;
+    if (!canAnswer || !this.#channel.duplex) {
+      return void this.#send(createAlert('unsupported'));
+    }
+    const endpointSession = new EndpointSession(this.#policy, 'responder');
+    const binding = linkBinding(this.#channel.hops(), 'responder');
+    this.#begin(endpointSession);
+    if (binding === null) return void this.#fail('EHANDSHAKE', true);
+    this.#step(endpointSession, async () => {
+      const accept = await endpointSession.answer(packet, binding);
+      if (!this.#isCurrent(endpointSession)) return;
+      this.#send(accept);
+      this.#kindsOutbound = true;
+      this.#kindsFrom = 'metacom:confirm';
+      this.#expected = 'metacom:confirm';
+    });
+  }
+
+  // Initiator has keys once it confirms and may seal at once; the session
+  // is established when the responder's confirmation record opens
+  #accepted(packet) {
+    const endpointSession = this.#current;
+    this.#expected = '';
+    this.#step(endpointSession, async () => {
+      const confirm = await endpointSession.confirm(packet);
+      if (!this.#isCurrent(endpointSession)) return;
+      this.#send(confirm);
+      this.#kindsOutbound = true;
+      this.#keys(endpointSession);
+    });
+  }
+
+  // Records behind the confirm stay unopened until it is checked, and are
+  // dropped with the connection when it is not
+  #confirmed(packet) {
+    const endpointSession = this.#current;
+    this.#expected = '';
+    this.#peerReady = true;
+    this.#step(endpointSession, async () => {
+      await endpointSession.complete(packet);
+      if (!this.#isCurrent(endpointSession)) return;
+      this.#keys(endpointSession);
+      this.#establish(endpointSession);
+    });
+  }
+
+  // Alerts can only make this side stricter: unsupported is no session for
+  // an initiator, waiting for an answer or told its confirm came too late;
+  // limit is a normal close, the rest a failure
+  #alert(packet) {
+    if (!this.#isEngaged()) return;
+    const code = readAlert(packet);
+    if (code === null) return void this.#fail('EHANDSHAKE', false);
+    if (code === 'limit') {
+      this.#closing = true;
+      this.#stop();
+      this.#discard();
+      return void this.#channel.close();
+    }
+    const failureCode = ALERT_CODES[code];
+    const isInitiator = this.#role === 'initiator';
+    const isUnsupported = failureCode === 'EPROTECTION';
+    if (isUnsupported && isInitiator) return void this.#unavailable(false);
+    this.#fail(isUnsupported ? 'EHANDSHAKE' : failureCode, false);
   }
 }
 
@@ -219,6 +3438,16 @@ class RtcConnection extends Emitter {
     return this.#attempt?.pc ?? null;
   }
 
+  // Certificate fingerprints of both descriptions and the selected ICE route,
+  // known once the data channel is open. 'facts' follows a route change
+  get facts() {
+    const attempt = this.#attempt;
+    if (!attempt?.ready) return { fingerprints: null, route: 'unknown' };
+    const { localDescription, remoteDescription } = attempt.pc;
+    const fingerprints = sdpFingerprints(localDescription, remoteDescription);
+    return { fingerprints, route: attempt.route };
+  }
+
   async setTrack(slot, track) {
     this.#tracks.set(slot, track);
     const sender = this.#attempt?.senders.get(slot);
@@ -260,6 +3489,7 @@ class RtcConnection extends Emitter {
       remote: false,
       description: false,
       ready: false,
+      route: 'unknown',
       unsubscribe: null,
       timer: null,
       serial: Promise.resolve(),
@@ -485,6 +3715,7 @@ class RtcConnection extends Emitter {
       if (this.#attempt !== attempt || attempt.ready) return;
       attempt.ready = true;
       clearTimeout(attempt.timer);
+      this.#watchRoute(attempt);
       attempt.resolve(channel);
     };
     attempt.listen(channel, 'open', ready);
@@ -495,6 +3726,31 @@ class RtcConnection extends Emitter {
       this.#finish(attempt, new Error('RTC channel error'));
     });
     if (channel.readyState === 'open') ready();
+  }
+
+  // Selected pair is read from statistics, again when ICE changes it
+  #watchRoute(attempt) {
+    const refresh = () => {
+      this.#refreshRoute(attempt).catch(() =>
+        this.#setRoute(attempt, 'unknown'),
+      );
+    };
+    const iceTransport = attempt.pc.sctp?.transport?.iceTransport;
+    const change = 'selectedcandidatepairchange';
+    if (iceTransport) attempt.listen(iceTransport, change, refresh);
+    refresh();
+  }
+
+  async #refreshRoute(attempt) {
+    const stats = await attempt.pc.getStats();
+    this.#setRoute(attempt, routeFromStats(stats));
+  }
+
+  #setRoute(attempt, route) {
+    const isCurrent = this.#attempt === attempt;
+    if (!isCurrent || attempt.route === route) return;
+    attempt.route = route;
+    this.emit('facts');
   }
 
   #finish(attempt, error) {
@@ -820,8 +4076,20 @@ const HANDSHAKE_TIMEOUT_MS = 5 * 1000;
 const BUFFER_HIGH_WATER_BYTES = 1024 * 1024;
 const DRAIN_INTERVAL_MS = 10;
 
+// Origin of the URL the application opened, the audience of its session
+const urlOrigin = (url) => {
+  try {
+    const { origin } = new URL(url, globalThis.location?.href);
+    return origin === 'null' ? '' : origin;
+  } catch {
+    return '';
+  }
+};
+
 class ClientTransport extends Emitter {
   active = false;
+  // False for a link that carries one exchange per request, like HTTP
+  duplex = true;
 
   constructor(url) {
     super();
@@ -834,6 +4102,30 @@ class ClientTransport extends Emitter {
 
   send(packet) {
     this.write(JSON.stringify(packet));
+  }
+
+  // Tells the callee that nobody waits for the call any more, no reply
+  cancel(id) {
+    this.send({ type: 'cancel', id });
+  }
+
+  // Links this transport uses from this side outward, as far as it knows.
+  // A transport that does not override it is described as unknown
+  // eslint-disable-next-line class-methods-use-this
+  hops() {
+    return [unknownHop()];
+  }
+
+  // Endpoint a session of this connection is meant for
+  audience() {
+    return urlOrigin(this.url);
+  }
+
+  // Endpoint state when another context negotiates for this connection,
+  // like the worker of a tab; null when the connection negotiates itself
+  // eslint-disable-next-line class-methods-use-this
+  endpoint() {
+    return null;
   }
 
   // eslint-disable-next-line class-methods-use-this
@@ -852,7 +4144,12 @@ class ClientTransport extends Emitter {
 class ClientWsTransport extends ClientTransport {
   #socket = null;
   #opening = null;
+  #listeners = null;
+  #abandon = null;
+  #closeTimer = null;
 
+  // Every event is checked against the current socket: one that was let go,
+  // which a browser can not terminate, may still report late
   open() {
     if (this.active) return Promise.resolve();
     if (this.#opening) return this.#opening;
@@ -860,10 +4157,15 @@ class ClientWsTransport extends ClientTransport {
       const socket = new WebSocket(this.url);
       socket.binaryType = 'arraybuffer';
       this.#socket = socket;
+      const isCurrent = () => this.#socket === socket;
+      const onMessage = ({ data }) => {
+        if (isCurrent()) this.emit('message', data);
+      };
       const rejectOpen = () => {
-        if (!this.#opening) return;
+        if (!isCurrent() || !this.#opening) return;
         this.#opening = null;
-        this.#socket = null;
+        this.#abandon = null;
+        this.#release();
         reject(new Error('Connection closed'));
         // Node.js 22 reports a refused handshake with error and no close.
         // close() in that turn re-enters and overflows the stack.
@@ -873,33 +4175,73 @@ class ClientWsTransport extends ClientTransport {
         });
       };
       const onClose = (event) => {
+        if (!isCurrent()) return;
         if (this.#opening) return void rejectOpen();
-        this.#socket = null;
-        if (!this.active) return;
-        this.active = false;
-        this.emit('close', event);
+        this.#closed(event);
       };
       const onOpen = () => {
-        if (!this.#opening) return;
+        if (!isCurrent() || !this.#opening) return;
         this.active = true;
-        this.emit('open');
         this.#opening = null;
+        this.#abandon = null;
+        this.emit('open');
         resolve();
       };
-      socket.addEventListener('open', onOpen, { once: true });
-      socket.addEventListener('close', onClose, { once: true });
-      socket.addEventListener('error', rejectOpen, { once: true });
-      socket.addEventListener('message', ({ data }) => {
-        this.emit('message', data);
-      });
+      const listeners = {
+        open: onOpen,
+        close: onClose,
+        error: rejectOpen,
+        message: onMessage,
+      };
+      this.#listeners = listeners;
+      this.#abandon = rejectOpen;
+      for (const [type, listener] of Object.entries(listeners)) {
+        socket.addEventListener(type, listener);
+      }
     });
     this.#opening = opening;
     return opening;
   }
 
-  close() {
+  // The socket is gone, by its close event or by the close bound: it is let
+  // go and the close is reported once
+  #closed(event) {
+    clearTimeout(this.#closeTimer);
+    this.#closeTimer = null;
+    this.#release();
     if (!this.active) return;
-    this.#socket.close();
+    this.active = false;
+    this.emit('close', event);
+  }
+
+  // The socket is let go: it reaches this transport no more
+  #release() {
+    const socket = this.#socket;
+    const listeners = this.#listeners;
+    this.#socket = null;
+    this.#listeners = null;
+    if (!socket || !listeners) return;
+    for (const [type, listener] of Object.entries(listeners)) {
+      socket.removeEventListener(type, listener);
+    }
+  }
+
+  hops() {
+    return [urlHop('websocket', this.url, platformCertifies())];
+  }
+
+  // A connecting socket is dropped and its open rejects. An open one sends
+  // its close frame; a peer that does not answer within the bound, which
+  // Node.js does not time out, is let go then
+  close() {
+    if (this.#abandon) return void this.#abandon();
+    if (!this.active || this.#closeTimer) return;
+    const socket = this.#socket;
+    const expire = () => {
+      if (this.#socket === socket) this.#closed();
+    };
+    this.#closeTimer = setTimeout(expire, CLOSE_TIMEOUT_MS);
+    socket.close();
   }
 
   write(data) {
@@ -921,25 +4263,41 @@ class ClientWsTransport extends ClientTransport {
 }
 
 class ClientHttpTransport extends ClientTransport {
+  duplex = false;
+  #requests = new Map();
+
   async open() {
     if (this.active) return;
     this.active = true;
     this.emit('open');
   }
 
+  hops() {
+    return [urlHop('http', this.url, platformCertifies())];
+  }
+
   close() {
     if (!this.active) return;
     this.active = false;
+    for (const controller of this.#requests.values()) controller.abort();
+    this.#requests.clear();
     this.emit('close');
   }
 
+  // One call is one request: a cancel packet aborts the request of the call
   write(data) {
-    this.#post(data);
+    const request = jsonParse(data);
+    const id = request?.id ?? '';
+    if (request?.type === 'cancel') return void this.#requests.get(id)?.abort();
+    this.#post(id, data);
   }
 
-  async #post(data) {
+  async #post(id, data) {
     const headers = { 'Content-Type': 'application/json' };
-    const options = { method: 'POST', headers, body: data };
+    const controller = new AbortController();
+    const { signal } = controller;
+    const options = { method: 'POST', headers, body: data, signal };
+    this.#requests.set(id, controller);
     try {
       const response = await fetch(this.url, options);
       const type = response.headers.get('Content-Type') ?? '';
@@ -949,15 +4307,16 @@ class ClientHttpTransport extends ClientTransport {
       }
       const message = response.statusText || 'Invalid response';
       const code = response.ok ? 502 : response.status;
-      this.#reply(data, { message, code });
+      this.#reply(id, { message, code });
     } catch (error) {
-      this.#reply(data, { message: error.message, code: 503 });
+      if (signal.aborted) return;
+      this.#reply(id, { message: error.message, code: 503 });
+    } finally {
+      if (this.#requests.get(id) === controller) this.#requests.delete(id);
     }
   }
 
-  #reply(data, error) {
-    const request = jsonParse(data);
-    const id = request?.id ?? '';
+  #reply(id, error) {
     const packet = { type: 'callback', id, error };
     this.emit('message', JSON.stringify(packet));
   }
@@ -968,15 +4327,26 @@ class ClientRtcTransport extends ClientTransport {
   #endpoint = null;
   #opening = null;
   #cycle = 0;
+  #peerId = '';
 
   constructor(url) {
     super(url);
     this.#connection.on('close', (error) => this.#release(error));
+    this.#connection.on('facts', () => this.emit('protection'));
+  }
+
+  hops() {
+    return [webrtcHop(this.#peerId, this.#connection.facts)];
+  }
+
+  audience() {
+    return `rtc:${this.#peerId}`;
   }
 
   open(options = {}) {
     if (this.active) return Promise.resolve();
     if (this.#opening) return this.#opening;
+    this.#peerId = options.rtc?.peerId ?? this.#peerId;
     const cycle = ++this.#cycle;
     const connecting = this.#connection.open(options.rtc);
     this.#opening = this.#connect(connecting, options.rtc, cycle);
@@ -1049,6 +4419,7 @@ class ClientEventTransport extends ClientTransport {
   #worker = null;
   #container = null;
   #instance = '';
+  #upstream = null;
   #opening = null;
   #handshake = null;
   #pingTimer = null;
@@ -1146,15 +4517,22 @@ class ClientEventTransport extends ClientTransport {
     const { type } = data;
     if (type === 'metacom:ready') this.#accept(data);
     else if (type === 'metacom:pong') this.#alive(data.instance);
-    else if (type === 'metacom:status') this.#report(data.connected);
+    else if (type === 'metacom:status') this.#status(data);
   }
 
-  #accept({ instance, connected }) {
+  // Upstream of the worker is the rest of the path, it may change any time
+  #status({ connected, protection }) {
+    this.#upstream = readProtection(protection);
+    this.#report(connected);
+  }
+
+  #accept({ instance, connected, protection }) {
     const handshake = this.#handshake;
     if (!handshake) return;
     this.#handshake = null;
     clearTimeout(handshake.timer);
     this.#instance = instance;
+    this.#upstream = readProtection(protection);
     this.active = true;
     this.#unwatch = watchWorker(this.#container, this.#handlers);
     this.#pingTimer = startInterval(() => this.#ping(), this.#pingInterval);
@@ -1198,6 +4576,7 @@ class ClientEventTransport extends ClientTransport {
     this.#unwatch = null;
     if (this.#port) this.#port.close();
     this.#port = null;
+    this.#upstream = null;
     this.active = false;
   }
 
@@ -1225,6 +4604,18 @@ class ClientEventTransport extends ClientTransport {
     this.send({ type: 'metacom:stream', id });
   }
 
+  // Worker is local to the tab, hops behind it are those of its upstream.
+  // Without a valid description of it nothing is known about them
+  hops() {
+    const upstream = this.#upstream?.hops ?? [unknownHop()];
+    return [serviceWorkerHop()].concat(upstream);
+  }
+
+  // Session belongs to the upstream connection of the worker
+  endpoint() {
+    return this.#upstream?.endpoint ?? createEndpoint();
+  }
+
   online() {
     if (this.#worker) this.#worker.postMessage({ type: 'metacom:online' });
   }
@@ -1249,7 +4640,7 @@ const TRANSPORTS = {
 // rtc-bridge.js
 
 const RTC_BRIDGE_PROTOCOL = 'metacom:rtc-bridge';
-const RTC_BRIDGE_VERSION = 1;
+const RTC_BRIDGE_VERSION = 2;
 const RTC_BRIDGE_HANDSHAKE_MS = 15000;
 const RTC_BRIDGE_PING_MS = 1000;
 const RTC_BRIDGE_PONG_MS = 5000;
@@ -1362,6 +4753,8 @@ class RtcBridgeLink extends Emitter {
       this.#bytes -= this.#inflight.bytes;
       this.#inflight = null;
       this.#flush();
+    } else if (data.kind === 'facts') {
+      this.emit('facts', data.hop);
     } else if (data.kind === 'data') {
       const busy = this.#receiving;
       const outOfOrder = data.sequence !== this.#received + 1;
@@ -1412,6 +4805,17 @@ class ClientRtcBridgeTransport extends ClientTransport {
   #heartbeat = null;
   #lastPing = 0;
   #epoch = 0;
+  #owner = null;
+
+  // Owner tab is local, the network is its WebRTC hop
+  hops() {
+    const peerId = this.#options?.peerId ?? '';
+    return [bridgeHop(), this.#owner ?? webrtcHop(peerId)];
+  }
+
+  audience() {
+    return `rtc:${this.#options?.peerId ?? ''}`;
+  }
 
   open(options = {}) {
     if (this.active) return Promise.resolve();
@@ -1500,6 +4904,7 @@ class ClientRtcBridgeTransport extends ClientTransport {
     });
     this.#link = link;
     link.on('close', (error) => this.#release(error));
+    link.on('facts', (hop) => this.#facts(hop));
     const handshake = ({ data: message }) => {
       const isReady = isRtcBridgeMessage(message, generation);
       if (!isReady || message.kind !== 'ready') return;
@@ -1536,7 +4941,20 @@ class ClientRtcBridgeTransport extends ClientTransport {
     });
   }
 
+  // Only a WebRTC hop is accepted, the owner describes what it connects
+  // to; a WebRTC hop is always on a network, whatever the owner says
+  #facts(value) {
+    const isObject = typeof value === 'object' && value !== null;
+    const hop = isObject ? readHop({ ...value, network: true }) : null;
+    if (hop?.link !== 'webrtc') {
+      return void this.#release(new Error('Invalid RTC bridge facts'));
+    }
+    this.#owner = hop;
+    this.emit('protection');
+  }
+
   #release(error = new Error('RTC bridge closed')) {
+    this.#owner = null;
     this.#epoch++;
     const wasOpen = this.active || this.#pending !== null;
     this.active = false;
@@ -1675,10 +5093,18 @@ class MetacomRtcBridge {
     link.on('close', (error) => this.close(error));
     transport.on('message', (packet) => link.write(packet));
     transport.on('close', onDisconnect);
+    transport.on('protection', () => this.#announce());
     await transport.open({ rtc: this.#rtc });
     if (this.closed) return;
     const { peerId } = this.#rtc;
+    this.#announce();
     link.post('ready', { instance: this.#instance, peerId });
+  }
+
+  // Facts go before ready, so the worker has them when its connection opens
+  #announce() {
+    const hop = this.#transport.hops()[0];
+    this.#link?.post('facts', { hop });
   }
 
   #readyAck(data) {
@@ -1724,34 +5150,6 @@ class MetacomRtcBridge {
 }
 
 TRANSPORTS['rtc-bridge'] = ClientRtcBridgeTransport;
-
-// chunks-browser.js
-
-const ID_LENGTH_BYTES = 1;
-const MAX_ID_LENGTH = 255;
-const TEXT_DECODER = new TextDecoder();
-
-const chunkEncode = (id, payload) => {
-  const idBuffer = TEXT_ENCODER.encode(id);
-  const idLength = idBuffer.length;
-  if (idLength > MAX_ID_LENGTH) {
-    const limit = `maximum of ${MAX_ID_LENGTH} characters`;
-    throw new Error(`ID length ${idLength} exceeds ${limit}`);
-  }
-  const chunk = new Uint8Array(ID_LENGTH_BYTES + idLength + payload.length);
-  chunk[0] = idLength;
-  chunk.set(idBuffer, ID_LENGTH_BYTES);
-  chunk.set(payload, ID_LENGTH_BYTES + idLength);
-  return chunk;
-};
-
-const chunkDecode = (chunk) => {
-  const idLength = chunk[0];
-  const idBuffer = chunk.subarray(ID_LENGTH_BYTES, ID_LENGTH_BYTES + idLength);
-  const id = TEXT_DECODER.decode(idBuffer);
-  const payload = chunk.subarray(ID_LENGTH_BYTES + idLength);
-  return { id, payload };
-};
 
 // streams.js
 
@@ -2109,17 +5507,28 @@ const selectTransport = (url, options) => {
   return url.startsWith('http') ? 'http' : 'ws';
 };
 
+// A transport that tells the other end of readables it expects, so a
+// router behind it can route their streams
+const announces = (transport) =>
+  transport.announce !== ClientTransport.prototype.announce;
+
+const isRefusal = (error) => error?.code === 'EPROTECTION';
+
+// Queue entry with zero expiry never expires
+const isLive = (entry, now) => entry.expires === 0 || entry.expires > now;
+
+const readStreamProtect = (options) => {
+  const { protect = false } = options ?? {};
+  if (typeof protect !== 'boolean') {
+    throw new TypeError('Stream protect must be a boolean');
+  }
+  return protect;
+};
+
 const readBlob = async (blob) => {
   const arrayBuffer = await blob.arrayBuffer();
   return new Uint8Array(arrayBuffer);
 };
-
-class MetacomError extends Error {
-  constructor({ message, code }) {
-    super(message);
-    this.code = code;
-  }
-}
 
 class Metacom extends Emitter {
   static connections = new Set();
@@ -2127,11 +5536,13 @@ class Metacom extends Emitter {
   static transport = TRANSPORTS;
   static #shared = new WeakMap();
 
+  // A failed session waits for the application to open it again
   static online() {
     Metacom.isOnline = true;
     for (const connection of Metacom.connections) {
       connection.#transport.online();
-      if (!connection.active) {
+      const isIdle = !connection.active && !connection.#link.halted;
+      if (isIdle) {
         connection.open().catch((error) => connection.#report(error));
       }
     }
@@ -2168,9 +5579,25 @@ class Metacom extends Emitter {
   #reconnectTimer = null;
   #proxy = null;
   #options = {};
+  #protection = null;
+  #link = null;
+  #protected = new Set();
+  // Readables whose init arrived unsealed
+  #unsealed = new WeakSet();
+  // Close the application asked for that the transport has not reported
+  #closing = null;
+  // Calls of close(): an open() one overtakes rejects
+  #closes = 0;
 
+  // Open and usable: a required endpoint session is established
   get active() {
-    return this.#transport.active;
+    const isClosing = this.#closing !== null;
+    return this.#transport.active && !this.#link.held && !isClosing;
+  }
+
+  // Facts about the path of this connection, replaced when they change
+  get protection() {
+    return this.#protection;
   }
 
   constructor(url, transport, options = {}) {
@@ -2183,7 +5610,33 @@ class Metacom extends Emitter {
     this.url = url;
     this.#transport = transport;
     this.#options = options;
+    this.#link = this.#createLink(options.protection);
+    this.#protection = describeProtection(transport.hops());
     this.#bindTransport();
+  }
+
+  // Connection that another context negotiates for has no policy of its own
+  #createLink(protection) {
+    const transport = this.#transport;
+    const isRelayed = transport.endpoint() !== null;
+    if (isRelayed && protection !== undefined) {
+      throw new TypeError('Protection policy belongs to the upstream');
+    }
+    const policy = createPolicy(protection, 'initiator');
+    return new ProtectedLink(policy, {
+      duplex: transport.duplex,
+      write: (text) => transport.write(text),
+      deliver: (data, packet, sealed) => this.#dispatch(data, packet, sealed),
+      close: () => transport.close(),
+      drain: () => transport.drain(),
+      pause: () => transport.pause?.(),
+      resume: () => transport.resume?.(),
+      hops: () => transport.hops(),
+      audience: () => transport.audience(),
+      change: () => this.#describe(false),
+      established: () => this.#release(),
+      fail: (error) => this.#report(error),
+    });
   }
 
   // Shared transport, like tab connection to worker, gets one Metacom
@@ -2213,36 +5666,65 @@ class Metacom extends Emitter {
   #bindTransport() {
     const report = (error) => this.#report(error);
 
+    // Session hello goes first, a required session holds everything else
     this.#transport.on('open', () => {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;
-      this.emit('open');
-      this.#resume().catch(report);
+      this.#describe(true);
+      this.#link.open();
+      if (!this.#link.held) this.#release();
     });
 
     this.#transport.on('close', () => {
+      this.#link.close();
+      this.#rejectCalls(true);
       this.#terminateStreams();
+      this.#describe(true);
       this.emit('close');
       this.#scheduleReconnect();
     });
 
     this.#transport.on('error', report);
 
-    this.#transport.on('status', (status) => {
-      this.emit('status', status);
-      if (status.connected) this.#refresh().catch(report);
+    this.#transport.on('protection', () => this.#describe(false));
+
+    this.#transport.on('status', ({ connected }) => {
+      this.#describe(false);
+      this.emit('status', { connected, protection: this.#protection });
+      if (connected) this.#refresh().catch(report);
     });
 
-    this.#transport.on('message', (data) => {
-      if (typeof data !== 'string') {
-        return void this.#handleBinary(data).catch(report);
-      }
-      try {
-        this.#handlePacket(data);
-      } catch (error) {
-        report(error);
-      }
-    });
+    this.#transport.on('message', (data) => this.#link.receive(data));
+  }
+
+  #release() {
+    this.emit('open');
+    this.#resume().catch((error) => this.#report(error));
+  }
+
+  #dispatch(data, packet, sealed) {
+    const report = (error) => this.#report(error);
+    if (typeof data !== 'string') {
+      return void this.#handleBinary(data, sealed).catch(report);
+    }
+    try {
+      this.#handlePacket(data, packet, sealed);
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  // Opening and closing are always announced, other changes only when real
+  #describe(isForced) {
+    const relayed = this.#transport.endpoint();
+    const endpoint = relayed ?? this.#link.endpoint;
+    const binding = relayed ? undefined : this.#link.binding;
+    const hops = this.#transport.hops();
+    const protection = describeProtection(hops, endpoint, binding);
+    const isChanged = !sameProtection(this.#protection, protection);
+    if (!isChanged && !isForced) return;
+    this.#protection = protection;
+    this.emit('protection', protection);
   }
 
   // Server forgets streams on disconnect, expected ones wait for a call
@@ -2255,12 +5737,22 @@ class Metacom extends Emitter {
     }
   }
 
+  // Written calls are lost with the connection, queued ones wait for it
+  #rejectCalls(onlySent) {
+    const error = resetReason();
+    for (const [id, call] of this.#calls) {
+      if (onlySent && !call.sent) continue;
+      takeCall(this.#calls, id).reject(error);
+    }
+  }
+
   #report(error) {
     emitError(this, error);
   }
 
+  // A failed session does not reconnect until the application opens it
   #scheduleReconnect() {
-    if (this.active) return;
+    if (this.#transport.active || this.#link.halted) return;
     if (!Metacom.connections.has(this)) return;
     if (this.#reconnectTimer) return;
     this.#reconnectTimer = setTimeout(() => {
@@ -2269,7 +5761,19 @@ class Metacom extends Emitter {
     }, this.#reconnectTimeout);
   }
 
+  // Applies the policy again: past failures are cleared, a refusal by
+  // policy is final for this URL and does not reconnect. close() meanwhile
+  // rejects it with 'Connection closed', as while the transport connects
   async open() {
+    const closes = this.#closes;
+    // A transport still closing would report open: wait, then connect anew
+    while (this.#closing) await this.#closing;
+    if (!this.#transport.active) this.#link.reset();
+    const refusal = this.#link.refusal();
+    if (refusal) throw refusal;
+    const checking = checkIdentity(this.#link.policy);
+    if (checking) await checking;
+    if (this.#closes !== closes) throw new Error('Connection closed');
     Metacom.connections.add(this);
     try {
       await this.#transport.open(this.#options);
@@ -2277,28 +5781,63 @@ class Metacom extends Emitter {
       this.#scheduleReconnect();
       throw error;
     }
+    await this.#link.ready();
   }
 
+  // The session ends here, before the transport reports its close: what
+  // arrives meanwhile is dropped and the description has no session
   close() {
+    this.#closes++;
     clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = null;
     this.#outbox = [];
     Metacom.connections.delete(this);
     this.#expected.clear();
+    this.#rejectCalls(false);
     this.#terminateStreams();
+    this.#link.close();
+    this.#describe(false);
+    if (this.#transport.active && !this.#closing) this.#awaitClose();
     this.#transport.close();
   }
 
+  // Settles when the transport reports the close, also within close()
+  #awaitClose() {
+    const closing = this.#transport.toPromise('close').then(() => {
+      if (this.#closing === closing) this.#closing = null;
+    });
+    this.#closing = closing;
+  }
+
+  // Bytes bound to the endpoint session of this connection (see the
+  // link). A connection another context negotiates for, like a tab behind
+  // the proxy, holds no session of its own: EPROTECTION
+  async exportBinding(label, context) {
+    const isRelayed = this.#transport.endpoint() !== null;
+    if (!isRelayed) return this.#link.exportBinding(label, context);
+    readExport(label, context);
+    throw sessionFailure('EPROTECTION');
+  }
+
+  // Nothing is written while a required session is not established; what
+  // the selection or a protected call or stream covers is sealed
   write(data) {
-    return this.#transport.write(data);
+    if (this.#link.held) throw new Error('Not connected');
+    return this.#link.write(data);
   }
 
   drain() {
-    return this.#transport.drain();
+    return this.#link.drain();
   }
 
-  send(data) {
-    this.#transport.send(data);
+  send(packet) {
+    this.#writePacket(packet);
+  }
+
+  #writePacket(packet, options = {}) {
+    if (this.#link.held) throw new Error('Not connected');
+    const data = JSON.stringify(packet);
+    return this.#link.write(data, { ...options, packet });
   }
 
   setProxy(proxy) {
@@ -2308,23 +5847,129 @@ class Metacom extends Emitter {
     this.#proxy = proxy;
   }
 
-  deliver(data, timeout = this.#callTimeout) {
+  // Timeout in ms, 0 keeps the packet queued until the connection is back.
+  // Queued entry carries the id of its call, `cancel(id)` withdraws it
+  deliver(data, timeout = this.#callTimeout, id = '') {
+    return this.#enqueue(data, timeout, id);
+  }
+
+  // Id belongs to a call of this connection that has no answer yet
+  pending(id) {
+    return this.#calls.has(id);
+  }
+
+  // Packet of the call waits in the queue: it was not written and it may
+  // still run after reconnect, for example when it came during restore
+  queued(id) {
+    return this.#outbox.some((entry) => entry.id === id);
+  }
+
+  // Callee is told to stop the call, a call still queued is withdrawn
+  // instead; a cancel of a sealed call is sealed
+  cancel(id) {
+    const outbox = this.#outbox;
+    const index = outbox.findIndex((entry) => entry.id === id);
+    if (index !== -1) return void outbox.splice(index, 1);
+    if (this.active) this.#writePacket({ type: 'cancel', id });
+  }
+
+  // Packet a router forwards for one of its ports: calls wait offline as
+  // deliver() does, a cancel withdraws or cancels, an announce of a
+  // protected readable makes its stream expected sealed. Protected is what
+  // the selection of this connection covers, what belongs to a sealed call
+  // or stream of it, and what the router marks protected. False when it
+  // can not be protected; a call that can not be queued or is refused
+  // later is answered to the router with a callback
+  relay(packet, data, protect = false, timeout = this.#callTimeout) {
+    if (packet === null) return this.#relayWrite(data, null, protect);
+    const { type, id } = packet;
+    if (type === 'call') return this.#relayCall(packet, data, protect, timeout);
+    if (type === 'cancel') {
+      this.cancel(id);
+      return true;
+    }
+    if (type === 'metacom:stream') {
+      if (protect) this.#link.expect(id);
+      return true;
+    }
+    return this.#relayWrite(data, packet, protect);
+  }
+
+  #relayCall(packet, data, protect, timeout) {
+    const { id } = packet;
+    try {
+      const isQueued = this.#enqueue(data, timeout, id, packet, protect);
+      if (!isQueued) this.#refuse(id, new MetacomError(SERVICE_UNAVAILABLE));
+      return true;
+    } catch (error) {
+      if (isRefusal(error)) return false;
+      this.#refuse(id, new MetacomError(SERVICE_UNAVAILABLE));
+      return true;
+    }
+  }
+
+  // A chunk of a protected stream goes only sealed or over a local link
+  #relayWrite(data, packet, protect) {
+    if (this.#link.held) throw new Error('Not connected');
+    try {
+      if (packet === null && protect) this.#checkChunk(data);
+      this.#link.write(data, { packet, protect });
+      return true;
+    } catch (error) {
+      if (isRefusal(error)) return false;
+      throw error;
+    }
+  }
+
+  #checkChunk(data) {
+    if (this.#link.local) return;
+    const { id } = chunkDecode(toByteView(data));
+    if (!this.#link.protects(id)) throw sessionFailure('EPROTECTION');
+  }
+
+  // A packet that will not be written after all is answered: the own call
+  // is rejected, a call of a router port gets the error as its callback
+  #refuse(id, error) {
+    if (this.#calls.has(id)) return void this.#fail(id, error);
+    const proxy = this.#proxy;
+    if (!proxy) return;
+    const { message, code } = error;
+    const packet = { type: 'callback', id, error: { message, code } };
+    proxy.packet(packet, JSON.stringify(packet), false);
+  }
+
+  #enqueue(data, timeout, id, packet = null, protect = false) {
     const isReady = this.active && !this.#restoring;
     const isDirect = isReady || this.#queueSize === 0;
     if (isDirect) {
-      this.#transport.write(data);
+      this.#writeQueued({ data, packet, protect, id });
       return true;
     }
     if (this.#outbox.length >= this.#queueSize) this.#compact();
     if (this.#outbox.length >= this.#queueSize) return false;
-    const expires = Date.now() + timeout;
-    this.#outbox.push({ data, expires });
+    const expires = timeout === 0 ? 0 : Date.now() + timeout;
+    this.#outbox.push({ data, packet, protect, expires, id });
     return true;
+  }
+
+  // Written now, or sealed once the session gives keys; refused when it
+  // never does
+  #writeQueued(entry) {
+    if (this.#link.held) throw new Error('Not connected');
+    const { data, packet, protect, id } = entry;
+    const fail = (error) => this.#refuse(id, error);
+    this.#link.write(data, { packet, protect, fail });
+    this.#markSent(id);
+  }
+
+  #markSent(id) {
+    const call = this.#calls.get(id);
+    if (call) call.sent = true;
   }
 
   #compact() {
     const now = Date.now();
-    this.#outbox = this.#outbox.filter((entry) => entry.expires > now);
+    this.#outbox = this.#outbox.filter((entry) => isLive(entry, now));
   }
 
   // Session is restored before queued packets reach the server
@@ -2345,9 +5990,19 @@ class Metacom extends Emitter {
     const now = Date.now();
     for (let i = 0; i < outbox.length; i++) {
       const entry = outbox[i];
-      if (entry.expires <= now) continue;
-      if (this.active) this.#transport.write(entry.data);
-      else this.#outbox.push(entry);
+      if (!isLive(entry, now)) continue;
+      if (!this.active) this.#outbox.push(entry);
+      else this.#flushEntry(entry);
+    }
+  }
+
+  // Queued packets are sealed at flush with the keys of the new session
+  #flushEntry(entry) {
+    try {
+      this.#writeQueued(entry);
+    } catch (error) {
+      if (!isRefusal(error)) throw error;
+      this.#refuse(entry.id, error);
     }
   }
 
@@ -2357,26 +6012,60 @@ class Metacom extends Emitter {
     throw new Error(`Stream ${id} is not initialized`);
   }
 
-  createStream(name, size) {
+  // A protected stream goes sealed, or EPROTECTION when no session can
+  // carry it; a tab marks it protected for the router of its worker
+  createStream(name, size, options = {}) {
     if (!isStreamMeta(name, size)) {
       throw new TypeError('Invalid stream metadata');
     }
+    const protect = readStreamProtect(options);
     const id = this.#generateId();
     if (this.#streams.has(id)) throw new Error('Stream id already in use');
     const onClose = (stream) => this.#removeStream(id, stream);
-    const writable = new MetaWritable(id, name, size, this, onClose);
+    const transport = this.#streamTransport(id, protect);
+    const writable = new MetaWritable(id, name, size, transport, onClose);
     this.#streams.set(id, writable);
+    if (protect) this.#protected.add(id);
     return writable;
   }
 
-  // Stream id is created by the receiver and passed to the server in args
-  createReadable() {
+  #isRelayed() {
+    return this.#transport.endpoint() !== null;
+  }
+
+  // Writes of one stream: its init carries the protection, the link seals
+  // the rest by its stream table, a chunk never goes plain when protected
+  #streamTransport(id, protect) {
+    const isRelayed = this.#isRelayed();
+    const send = (packet) => {
+      const isInit = packet.status === undefined;
+      if (!protect || !isInit) return void this.#writePacket(packet);
+      if (!isRelayed) return void this.#writePacket(packet, { protect });
+      this.#writePacket({ ...packet, protect: true });
+    };
+    const write = (chunk) => {
+      if (this.#link.held) throw new Error('Not connected');
+      const isLocal = isRelayed || this.#link.local;
+      const isSealed = isLocal || this.#link.protects(id);
+      if (protect && !isSealed) throw sessionFailure('EPROTECTION');
+      return this.#link.write(chunk);
+    };
+    const drain = () => this.drain();
+    return { send, write, drain };
+  }
+
+  // Stream id is created by the receiver and passed to the server in args;
+  // a protected one accepts only a sealed stream
+  createReadable(options = {}) {
+    const protect = readStreamProtect(options);
     const id = this.#generateId();
     if (this.#streams.has(id)) throw new Error('Stream id already in use');
     const readable = this.#openReadable(id, '', 0);
     this.#expected.add(id);
+    if (protect) this.#protected.add(id);
     try {
-      this.#transport.announce(id);
+      if (this.#link.held) throw new Error('Not connected');
+      this.#announce(id, protect);
     } catch (error) {
       this.#removeStream(id, readable);
       readable.abort(error);
@@ -2385,25 +6074,41 @@ class Metacom extends Emitter {
     return readable;
   }
 
+  // Routers learn of the readable, a tab's worker also of its protection
+  #announce(id, protect) {
+    const isRelayed = this.#isRelayed();
+    if (protect && !isRelayed) {
+      if (!this.#link.protectable) throw sessionFailure('EPROTECTION');
+      this.#link.expect(id);
+    }
+    if (!announces(this.#transport)) return;
+    const packet = { type: 'metacom:stream', id };
+    if (protect && isRelayed) packet.protect = true;
+    this.#writePacket(packet);
+  }
+
   #removeStream(id, stream) {
     if (this.#streams.get(id) !== stream) return;
     this.#expected.delete(id);
+    this.#protected.delete(id);
     this.#streams.delete(id);
+    this.#link.release(id);
   }
 
   #openReadable(id, name, size) {
     const cancel = (readable) => {
       this.#removeStream(id, readable);
-      if (this.active) this.send({ type: 'stream', id, status: 'terminate' });
+      const packet = { type: 'stream', id, status: 'terminate' };
+      if (this.active) this.#writePacket(packet);
     };
     const readable = new MetaReadable(id, name, size, { cancel });
     this.#streams.set(id, readable);
     return readable;
   }
 
-  createBlobUploader(blob) {
+  createBlobUploader(blob, options = {}) {
     const { name = 'blob', size } = blob;
-    const consumer = this.createStream(name, size);
+    const consumer = this.createStream(name, size, options);
     const { id } = consumer;
     const upload = async () => {
       try {
@@ -2420,15 +6125,15 @@ class Metacom extends Emitter {
     return { id, upload };
   }
 
-  // Synchronous for events and callbacks, only stream packets await
-  #handlePacket(data) {
-    const packet = jsonParse(data);
+  // Synchronous for events and callbacks, only stream packets await.
+  // A router gets each packet with whether it arrived sealed
+  #handlePacket(data, packet, sealed) {
     if (!packet) throw new Error('Invalid JSON packet');
     const { type, id } = packet;
     const proxy = this.#proxy;
     if (type === 'event') {
       this.#handleEvent(packet);
-      if (proxy) proxy.packet(packet, data);
+      if (proxy) proxy.packet(packet, data, sealed);
       return;
     }
     if (!id) throw new Error('Packet structure error');
@@ -2439,13 +6144,14 @@ class Metacom extends Emitter {
         this.#removeStream(id, stream);
         return void stream.abort(new MetacomError(packet.error));
       }
-      if (proxy) return void proxy.packet(packet, data);
-      throw new Error(`Callback ${id} not found`);
+      // Reply to a call that was cancelled, timed out, or already answered
+      if (proxy) proxy.packet(packet, data, sealed);
+      return;
     }
     if (type !== 'stream') return;
     const isForeign = proxy !== null && !this.#streams.has(id);
-    if (isForeign) return void proxy.packet(packet, data);
-    this.#handleStream(packet).catch((error) => this.#report(error));
+    if (isForeign) return void proxy.packet(packet, data, sealed);
+    this.#handleStream(packet, sealed).catch((error) => this.#report(error));
   }
 
   #handleEvent(packet) {
@@ -2465,22 +6171,29 @@ class Metacom extends Emitter {
     pending.resolve(result);
   }
 
-  async #handleStream(packet) {
+  async #handleStream(packet, sealed) {
     const { id, name, size, status } = packet;
     const stream = this.#streams.get(id);
     if (status === undefined) {
       if (!isStreamMeta(name, size)) {
         throw new TypeError('Invalid stream metadata');
       }
+      if (this.#isUnsealedInit(id, sealed)) return void this.#refuseStream(id);
       if (this.#expected.delete(id)) {
         stream.name = name;
         stream.size = size;
+        if (!sealed) this.#unsealed.add(stream);
         return;
       }
-      if (stream) {
+      // A party on the path may start a plain stream with the id of a sealed
+      // one: the sealed one takes its place, readers of the plain one fail
+      const isForged = sealed && this.#unsealed.has(stream);
+      if (stream && !isForged) {
         throw new Error(`Stream ${name} is already initialized`);
       }
-      this.#openReadable(id, name, size);
+      const readable = this.#openReadable(id, name, size);
+      if (!sealed) this.#unsealed.add(readable);
+      if (isForged) stream.abort(sessionFailure('EPROTECTION'));
       return;
     }
     if (!stream) throw new Error(`Stream ${id} is not initialized`);
@@ -2494,14 +6207,29 @@ class Metacom extends Emitter {
     }
   }
 
-  async #handleBinary(input) {
+  // A protected readable refuses a stream that did not arrive sealed and
+  // tells the sender to stop it
+  #isUnsealedInit(id, sealed) {
+    if (sealed || !this.#protected.has(id)) return false;
+    return !this.#isRelayed() && !this.#link.local;
+  }
+
+  #refuseStream(id) {
+    const stream = this.#streams.get(id);
+    this.#removeStream(id, stream);
+    stream.abort(sessionFailure('EPROTECTION'));
+    const packet = { type: 'stream', id, status: 'terminate' };
+    if (this.active) this.#writePacket(packet);
+  }
+
+  async #handleBinary(input, sealed) {
     let byteView = toByteView(input);
     if (!byteView) byteView = await readBlob(input);
     const { id, payload } = chunkDecode(byteView);
     const stream = this.#streams.get(id);
     if (!stream) {
       if (!this.#proxy) throw new Error(`Stream ${id} is not initialized`);
-      return void this.#proxy.binary(id, byteView);
+      return void this.#proxy.binary(id, byteView, sealed);
     }
     if (!(stream instanceof MetaReadable)) {
       throw new Error(`Stream ${id} is not readable`);
@@ -2544,19 +6272,25 @@ class Metacom extends Emitter {
         const methodName = methodNames[j];
         if (Object.hasOwn(methods, methodName)) continue;
         const method = `${unit}/${methodName}`;
-        methods[methodName] = async (args = {}) => this.#request(method, args);
+        methods[methodName] = async (args = {}, options = {}) =>
+          this.#request(method, args, options);
       }
       this.api[unit] = methods;
     }
   }
 
-  #request(method, args) {
+  // A call the selection protects is sealed, waits for the session while
+  // it is negotiated, or fails with EPROTECTION before anything is written
+  #request(method, args, options = {}) {
+    const settings = parseCallOptions(options, this.#callTimeout);
+    settings.signal?.throwIfAborted();
     const id = this.#generateId();
     const packet = { type: 'call', id, method, args };
+    if (options?.timeout !== undefined) packet.timeout = options.timeout;
     const data = JSON.stringify(packet);
-    const promise = expectCall(this.#calls, id, this.#callTimeout);
+    const promise = expectCall(this.#calls, id, settings, this.#cancelCall);
     try {
-      const isAccepted = this.#post(data);
+      const isAccepted = this.#post(id, data, settings.timeout, packet);
       if (!isAccepted) this.#fail(id, new MetacomError(SERVICE_UNAVAILABLE));
     } catch (error) {
       this.#fail(id, error);
@@ -2564,16 +6298,25 @@ class Metacom extends Emitter {
     return promise;
   }
 
-  #fail(id, error) {
-    takeCall(this.#calls, id).reject(error);
-  }
-
   // Own calls skip the queue while the session is being restored
-  #post(data) {
-    if (!this.active) return this.deliver(data);
-    this.#transport.write(data);
+  #post(id, data, timeout, packet) {
+    if (!this.active) return this.#enqueue(data, timeout, id, packet);
+    this.#writeQueued({ data, packet, protect: false, id });
     return true;
   }
+
+  #fail(id, error) {
+    takeCall(this.#calls, id)?.reject(error);
+  }
+
+  // The call is already rejected, nobody waits for it any more
+  #cancelCall = (id) => {
+    try {
+      this.cancel(id);
+    } catch (error) {
+      this.#report(error);
+    }
+  };
 }
 
 Metacom.initialize();
@@ -2589,6 +6332,17 @@ const UPSTREAM_REPLACED = {
   code: 503,
 };
 const FINAL_STATUSES = ['end', 'terminate'];
+// Streams of one port routed through the upstream at once, below what the
+// upstream's connection bounds, so one port can not exhaust them
+const PORT_STREAMS = 1024;
+// Finished uploads a port keeps routes for, to pass server errors; past it
+// the oldest is let go
+const FINISHED_ROUTES = 1024;
+const TOO_MANY_STREAMS = { message: 'Too many streams', code: 429 };
+const PROTECTION_REQUIRED = {
+  message: 'Endpoint session required',
+  code: 'EPROTECTION',
+};
 
 // Router without upstream delivers nothing and keeps uploads local
 const NO_UPSTREAM = {
@@ -2598,6 +6352,12 @@ const NO_UPSTREAM = {
   send: () => {},
   write: () => {},
   deliver: () => false,
+  relay: () => {
+    throw new Error('Not connected');
+  },
+  cancel: () => {},
+  queued: () => false,
+  pending: () => false,
 };
 
 const sendError = (port, id, error) => {
@@ -2615,6 +6375,96 @@ const encodeCallback = (id, result) => {
   return JSON.stringify(packet);
 };
 
+// Only a real MessagePort is known to have no network behind it
+const isMessagePort = (port) => {
+  const { MessagePort } = globalThis;
+  return typeof MessagePort === 'function' && port instanceof MessagePort;
+};
+
+// A stream past the share of its port: the port lets it go at once
+const refuseStream = (port, id) => {
+  sendError(port, id, TOO_MANY_STREAMS);
+  port.release?.(id);
+};
+
+// Routes by stream id: a port with a session learns when one is let go,
+// and routes that may go through an upstream are counted by port
+class RouteTable extends Map {
+  #counts = new Map();
+  #finished = new Map();
+
+  set(id, route) {
+    const previous = this.get(id);
+    this.uncount(previous);
+    this.#unfinish(id, previous);
+    super.set(id, route);
+    const isUpstream = route.upstream && route.upstream !== NO_UPSTREAM;
+    if (isUpstream && !route.local) {
+      const { port } = route;
+      route.counted = true;
+      this.#counts.set(port, this.upstreamRoutes(port) + 1);
+    }
+    return this;
+  }
+
+  delete(id) {
+    const route = this.get(id);
+    const isDeleted = super.delete(id);
+    if (!isDeleted) return false;
+    this.uncount(route);
+    this.#unfinish(id, route);
+    route.port.release?.(id);
+    return true;
+  }
+
+  clear() {
+    super.clear();
+    this.#counts.clear();
+    this.#finished.clear();
+  }
+
+  // A finished upload keeps its route only to pass server errors: it
+  // takes no more chunks, does not count toward its port's share, and is
+  // let go once its port has more finished than the bound
+  finish(id, route) {
+    route.finished = true;
+    this.uncount(route);
+    const { port } = route;
+    const ids = this.#finished.get(port) ?? new Set();
+    this.#finished.set(port, ids);
+    ids.add(id);
+    if (ids.size <= FINISHED_ROUTES) return;
+    const [oldest] = ids;
+    this.delete(oldest);
+  }
+
+  #unfinish(id, route) {
+    if (!route?.finished) return;
+    const ids = this.#finished.get(route.port);
+    if (!ids?.delete(id)) return;
+    if (ids.size === 0) this.#finished.delete(route.port);
+  }
+
+  upstreamRoutes(port) {
+    return this.#counts.get(port) ?? 0;
+  }
+
+  // A new stream of a port past its share is refused
+  isFull(port) {
+    return this.upstreamRoutes(port) >= PORT_STREAMS;
+  }
+
+  // A route a local handler took, or of a finished upload, does not count
+  uncount(route) {
+    if (!route?.counted) return;
+    route.counted = false;
+    const count = this.upstreamRoutes(route.port) - 1;
+    if (count > 0) this.#counts.set(route.port, count);
+    else this.#counts.delete(route.port);
+  }
+}
+
+// A protected route carries its stream sealed or not at all
 const createRoute = (port, upload, expires, upstream = null) => ({
   port,
   upload,
@@ -2625,13 +6475,96 @@ const createRoute = (port, upload, expires, upstream = null) => ({
   readable: null,
   writable: null,
   local: false,
+  counted: false,
+  finished: false,
   forwarded: false,
+  sealed: false,
+  protect: false,
 });
 
+const isProtectionRefusal = (error) => error?.code === 'EPROTECTION';
+
+// A port with no network behind it carries protected traffic as is: a
+// MessagePort, or a port that describes a local link
+const isLocalPort = (port) => {
+  if (isMessagePort(port)) return true;
+  const hops = port.hops?.();
+  return (
+    Array.isArray(hops) && hops.length > 0 && !hops.some((hop) => hop.network)
+  );
+};
+
+// A route's init arrived sealed only when the port's session says so; a
+// tab, and only a tab, may also ask for its stream to be protected
+const protectRoute = (route, port, packet, sealed) => {
+  route.sealed = sealed === true;
+  const isAsked = isLocalPort(port) && packet.protect === true;
+  route.protect = route.sealed || isAsked;
+};
+
+// Protection never decreases on the way to a port: a local port carries
+// the packet as is, a port with a session seals it, any other refuses it
+const postTo = (port, data, protect = false) => {
+  if (!protect || isLocalPort(port)) {
+    port.postMessage(data);
+    return true;
+  }
+  if (typeof port.protect !== 'function') return false;
+  try {
+    port.protect(data);
+    return true;
+  } catch (error) {
+    if (isProtectionRefusal(error)) return false;
+    throw error;
+  }
+};
+
+const postSkipping = (port, data) => {
+  try {
+    port.postMessage(data);
+  } catch (error) {
+    if (!isProtectionRefusal(error)) throw error;
+  }
+};
+
+// How the upstream protects a packet of a port: true seals it or refuses,
+// false lets the upstream's selection decide (a local port), null refuses
+// what the upstream would seal, as it arrived unsealed over a network
+const relayProtection = (port, protect) => {
+  if (protect) return true;
+  return isLocalPort(port) ? false : null;
+};
+
+// Whether a call to a port must have arrived sealed: protected by its
+// registration or by the selection of the port's session
+const needsSeal = (port, method, entry, sealed) => {
+  if (sealed || isLocalPort(port)) return false;
+  return entry?.protect === true || port.selects?.(method) === true;
+};
+
+const readRegisterProtect = (options = {}) => {
+  const { protect = false } = options;
+  if (typeof protect !== 'boolean') {
+    throw new TypeError('Register protect must be a boolean');
+  }
+  return protect;
+};
+
+// A given upstream already has its own protection policy
 const createUpstream = (options) => {
   const { url, upstream, queueSize = PROXY_QUEUE_SIZE } = options;
+  if (upstream && options.protection !== undefined) {
+    throw new TypeError('Protection policy belongs to the upstream');
+  }
   if (!url && !upstream) return NO_UPSTREAM;
   return upstream ?? Metacom.create(url, { ...options, queueSize });
+};
+
+// Upstream refused by its policy waits for the application to open it
+const isHalted = (upstream) => {
+  const endpoint = upstream.protection?.endpoint;
+  if (!endpoint) return false;
+  return endpoint.state === 'failed' || endpoint.code === 'EUNENCRYPTED';
 };
 
 // Attached port seen by handlers, like server Client: events to this port,
@@ -2654,44 +6587,75 @@ class RouterClient extends Emitter {
     return Promise.resolve();
   }
 
+  // A port that knows its link, like an RTC session, describes it with its
+  // endpoint session, a tab port is local, any other port is not known to be
+  get protection() {
+    const port = this.#port;
+    const hops = port.hops?.();
+    const fallback = isMessagePort(port) ? PORT_PROTECTION : UNKNOWN_PROTECTION;
+    if (!hops) return fallback;
+    return describeProtection(hops, port.endpoint?.(), port.binding?.());
+  }
+
   getStream(id) {
     return this.#router.getStream(this.#port, id);
   }
 
-  createStream(name, size, id) {
-    return this.#router.createStream(this.#port, name, size, id);
+  createStream(name, size, id, options) {
+    return this.#router.createStream(this.#port, name, size, id, options);
   }
 }
 
 class ProxyContext {
   #port = null;
   #ports = null;
+  #router = null;
+  #sealed = false;
 
-  constructor(server, port, ports) {
+  constructor(server, port, ports, signal, sealed = false, router = null) {
     const { client } = ports.get(port);
     this.server = server;
     this.client = client;
+    this.signal = signal;
     this.peerId = client.id;
     this.#port = port;
     this.#ports = ports;
+    this.#router = router;
+    this.#sealed = sealed;
   }
 
+  get protection() {
+    return this.client.protection;
+  }
+
+  // The call arrived sealed in the session of its port
+  get sealed() {
+    return this.#sealed;
+  }
+
+  // A sealed call reads only a stream that arrived sealed
   getStream(id) {
-    return this.client.getStream(id);
+    const stream = this.client.getStream(id);
+    const isSealed = this.#router?.isSealedStream(id) === true;
+    if (this.#sealed && !isSealed) throw sessionFailure('EPROTECTION');
+    return stream;
   }
 
+  // A stream of a sealed call is sealed too
   createStream(name, size, id) {
-    return this.client.createStream(name, size, id);
+    const protect = this.#sealed;
+    return this.client.createStream(name, size, id, { protect });
   }
 
   emit(name, data) {
     this.client.emit(name, data);
   }
 
+  // Ports that can not carry an event of their selection are skipped
   broadcast(name, data) {
     const packet = encodeEvent(name, data);
     for (const port of this.#ports.keys()) {
-      if (port !== this.#port) port.postMessage(packet);
+      if (port !== this.#port) postSkipping(port, packet);
     }
   }
 }
@@ -2704,7 +6668,8 @@ class MetacomRouter extends Emitter {
   #ports = new Map();
   #peers = new Map();
   #calls = new Map();
-  #streams = new Map();
+  #invocations = new Map();
+  #streams = new RouteTable();
   #units = new Map();
   #interfaces = new Map();
   #upstream = NO_UPSTREAM;
@@ -2743,11 +6708,11 @@ class MetacomRouter extends Emitter {
   #listen(server) {
     const current = () => this.#upstream === server;
     const proxy = {
-      packet: (packet, data) => {
-        if (current()) this.#route(packet, data);
+      packet: (packet, data, sealed = false) => {
+        if (current()) this.#route(packet, data, sealed);
       },
-      binary: (id, data) => {
-        if (current()) this.#routeBinary(id, data);
+      binary: (id, data, sealed = false) => {
+        if (current()) this.#routeBinary(id, data, sealed);
       },
     };
     const open = () => {
@@ -2756,15 +6721,21 @@ class MetacomRouter extends Emitter {
     const close = () => {
       if (!current()) return;
       this.#abortStreams();
+      this.#failSentCalls();
       this.#publishUpstream(false, false);
     };
     const error = (reason) => {
       if (current()) this.#escalate(reason);
     };
+    const protection = (value) => {
+      if (!current()) return;
+      this.emit('protection', value).catch((reason) => this.#escalate(reason));
+    };
     const unlisten = () => {
       server.off('open', open);
       server.off('close', close);
       server.off('error', error);
+      server.off('protection', protection);
       server.setProxy(null);
     };
     server.setProxy(proxy);
@@ -2772,6 +6743,7 @@ class MetacomRouter extends Emitter {
       server.on('open', open);
       server.on('close', close);
       server.on('error', error);
+      server.on('protection', protection);
     } catch (reason) {
       unlisten();
       throw reason;
@@ -2835,6 +6807,15 @@ class MetacomRouter extends Emitter {
     }
   }
 
+  // Server aborts the calls of a lost connection, queued ones still wait
+  #failSentCalls() {
+    for (const [id, { port, units }] of this.#calls) {
+      if (units || this.#upstream.queued(id)) continue;
+      this.#calls.delete(id);
+      sendError(port, id, SERVICE_UNAVAILABLE);
+    }
+  }
+
   #hasUpstream() {
     return this.#upstream !== NO_UPSTREAM;
   }
@@ -2857,8 +6838,9 @@ class MetacomRouter extends Emitter {
   }
 
   close() {
-    const ids = Array.from(this.#peers.keys());
-    for (let i = 0; i < ids.length; i++) this.detach(ids[i]);
+    // A port attached with an empty id is not in the peers map
+    const ports = Array.from(this.#ports.keys());
+    for (let i = 0; i < ports.length; i++) this.#removePort(ports[i]);
     clearInterval(this.#sweepTimer);
     this.#sweepTimer = null;
     this.#calls.clear();
@@ -2866,11 +6848,18 @@ class MetacomRouter extends Emitter {
     this.#upstream.close();
   }
 
-  // Local method shadows server method with the same name
-  register(unit, methods) {
-    registerUnit(this.#units, unit, methods);
+  // Local method shadows server method with the same name,
+  // returns function that removes the methods registered by this call.
+  // A protected method runs only for calls that arrived sealed, or from a
+  // local port
+  register(unit, methods, options = {}) {
+    requirePublicAccess(options);
+    const protect = readRegisterProtect(options);
+    const create = (handler) => ({ handler, protect });
+    return registerUnit(this.#units, unit, methods, create);
   }
 
+  // A port that can not carry an event of its selection is skipped
   broadcast(name, data) {
     this.#post(encodeEvent(name, data));
   }
@@ -2891,8 +6880,9 @@ class MetacomRouter extends Emitter {
     this.detach(id);
     const client = new RouterClient(id, port, this);
     const units = new Set();
-    const onMessage = ({ data }) => {
-      this.receive(port, data);
+    // Only a port with a session marks what arrived sealed
+    const onMessage = ({ data, sealed }) => {
+      this.receive(port, data, sealed === true);
     };
     const onClose = () => this.#removePort(port);
     const listeners = { onMessage, onClose };
@@ -2910,7 +6900,7 @@ class MetacomRouter extends Emitter {
     port.start();
     this.#startSweep();
     this.emit('connect', id);
-    if (this.#upstream.active) return;
+    if (this.#upstream.active || isHalted(this.#upstream)) return;
     this.open().catch((error) => this.#escalate(error));
   }
 
@@ -2926,8 +6916,14 @@ class MetacomRouter extends Emitter {
     this.#peers.delete(id);
     port.removeEventListener?.('message', listeners.onMessage);
     port.removeEventListener?.('close', listeners.onClose);
-    for (const entry of this.#calls) {
-      if (entry[1].port === port) this.#calls.delete(entry[0]);
+    const reason = resetReason('Peer disconnected');
+    for (const [callId, call] of this.#calls) {
+      if (call.port !== port) continue;
+      this.#calls.delete(callId);
+      this.#cancelUpstream(callId);
+    }
+    for (const invocation of this.#invocations.values()) {
+      if (invocation.port === port) invocation.controller.abort(reason);
     }
     for (const entry of this.#streams) {
       const streamId = entry[0];
@@ -2944,6 +6940,15 @@ class MetacomRouter extends Emitter {
     port.close();
     client.emit('close').catch((error) => this.#escalate(error));
     this.emit('disconnect', id);
+  }
+
+  // Server stops the call, a call still queued upstream is withdrawn
+  #cancelUpstream(id) {
+    try {
+      this.#upstream.cancel(id);
+    } catch (error) {
+      this.#escalate(error);
+    }
   }
 
   #terminateUpstream(id) {
@@ -2963,8 +6968,10 @@ class MetacomRouter extends Emitter {
 
   #sweep() {
     const now = Date.now();
-    for (const entry of this.#calls) {
-      if (entry[1].expires <= now) this.#calls.delete(entry[0]);
+    for (const [id, { expires, units }] of this.#calls) {
+      if (expires === 0 || expires > now) continue;
+      this.#calls.delete(id);
+      if (!units) this.#cancelUpstream(id);
     }
     for (const entry of this.#streams) {
       const [id, stream] = entry;
@@ -2993,57 +7000,105 @@ class MetacomRouter extends Emitter {
   }
 
   #post(data) {
-    for (const port of this.#ports.keys()) port.postMessage(data);
+    for (const port of this.#ports.keys()) postSkipping(port, data);
   }
 
-  #publish(name, data) {
+  // An event that arrived sealed reaches only ports that keep it sealed
+  #publish(name, data, sealed) {
     if (typeof name !== 'string') return;
     const { unit } = parseMethod(name);
     for (const entry of this.#ports) {
-      if (entry[1].units.has(unit)) entry[0].postMessage(data);
+      if (!entry[1].units.has(unit)) continue;
+      if (sealed) postTo(entry[0], data, true);
+      else postSkipping(entry[0], data);
     }
   }
 
-  receive(port, data) {
+  // Data of a port, sealed when it arrived in the port's session
+  receive(port, data, sealed = false) {
     if (!this.#ports.has(port)) return;
-    if (typeof data === 'string') return void this.#receivePacket(port, data);
-    if (ArrayBuffer.isView(data)) this.#forwardChunk(port, data);
+    if (typeof data === 'string') {
+      return void this.#receivePacket(port, data, sealed);
+    }
+    if (ArrayBuffer.isView(data)) this.#forwardChunk(port, data, sealed);
   }
 
-  #receivePacket(port, data) {
+  #receivePacket(port, data, sealed) {
     const packet = jsonParse(data);
     if (!packet) return void sendError(port, '', BAD_REQUEST);
     const { type, id } = packet;
     if (!isId(id)) return void sendError(port, '', BAD_REQUEST);
-    if (type === 'call') return void this.#dispatchCall(port, packet, data);
-    if (type === 'stream') return void this.#forwardStream(port, packet, data);
-    if (type === 'metacom:stream') return void this.#expectStream(port, id);
+    if (type === 'call') {
+      return void this.#dispatchCall(port, packet, data, sealed);
+    }
+    if (type === 'cancel') return void this.#cancel(port, id);
+    if (type === 'stream') {
+      return void this.#forwardStream(port, packet, data, sealed);
+    }
+    if (type === 'metacom:stream') {
+      const protect = isLocalPort(port) && packet.protect === true;
+      return void this.#expectStream(port, id, protect);
+    }
     sendError(port, id, BAD_REQUEST);
   }
 
-  #dispatchCall(port, packet, data) {
-    const { id, method } = packet;
-    if (typeof method !== 'string') {
+  // Cancel stops the call of the same port only, other ids are ignored
+  #cancel(port, id) {
+    const invocation = this.#invocations.get(id);
+    if (invocation?.port === port) {
+      return void invocation.controller.abort(cancelReason());
+    }
+    if (this.#calls.get(id)?.port !== port) return;
+    this.#calls.delete(id);
+    this.#cancelUpstream(id);
+  }
+
+  // A call that had to arrive sealed and did not is never run or
+  // forwarded; one that did is forwarded protected
+  #dispatchCall(port, packet, data, sealed) {
+    const { id, method, timeout } = packet;
+    const isValid = timeout === undefined || isTimeout(timeout);
+    if (typeof method !== 'string' || !isValid) {
       return void sendError(port, id, BAD_REQUEST);
     }
     const { unit, name } = parseMethod(method);
+    const entry = this.#units.get(unit)?.get(name);
+    if (needsSeal(port, method, entry, sealed)) {
+      return void sendError(port, id, PROTECTION_REQUIRED);
+    }
     const isIntrospect = unit === 'system' && name === 'introspect';
-    if (isIntrospect) return void this.#introspect(port, packet, data);
-    const handler = this.#units.get(unit)?.get(name);
-    if (handler) return void this.#invoke(port, packet, handler);
-    this.#forwardCall(port, id, data, null);
+    if (isIntrospect) return void this.#introspect(port, packet, data, sealed);
+    if (entry) return void this.#invoke(port, packet, entry.handler, sealed);
+    this.#forwardCall(port, packet, data, null, sealed);
   }
 
-  async #invoke(port, packet, handler) {
+  async #invoke(port, packet, handler, sealed) {
     const { id, args } = packet;
-    const context = new ProxyContext(this.server, port, this.#ports);
+    if (this.#isActive(id)) return void sendError(port, id, DUPLICATE_CALL);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const invocation = { port, controller };
+    this.#invocations.set(id, invocation);
+    const server = this.server;
+    const ports = this.#ports;
+    const context = new ProxyContext(server, port, ports, signal, sealed, this);
     try {
       const result = await handler(args, context);
+      if (signal.aborted) return;
       if (this.#ports.has(port)) port.postMessage(encodeCallback(id, result));
     } catch (error) {
-      const code = typeof error.code === 'number' ? error.code : 500;
+      if (signal.aborted) return;
+      const isKnown =
+        typeof error.code === 'number' || isProtectionRefusal(error);
+      const code = isKnown ? error.code : 500;
       this.#replyError(port, id, error.message, code);
+    } finally {
+      this.#invocations.delete(id);
     }
+  }
+
+  #isActive(id) {
+    return this.#calls.has(id) || this.#invocations.has(id);
   }
 
   #replyError(port, id, message, code) {
@@ -3051,7 +7106,7 @@ class MetacomRouter extends Emitter {
   }
 
   // Offline tab gets local and cached methods, the rest after reconnect
-  #introspect(port, packet, data) {
+  #introspect(port, packet, data, sealed) {
     const { id, args } = packet;
     const units = Array.isArray(args) ? args : [];
     const loaded = this.#ports.get(port).units;
@@ -3060,7 +7115,9 @@ class MetacomRouter extends Emitter {
       this.#localIntrospection && units.every((unit) => this.#units.has(unit));
     const isReachable = this.#upstream.active || this.#connecting;
     if (allLocal) return void this.#sendInterface(port, id, units);
-    if (isReachable) return void this.#forwardCall(port, id, data, units);
+    if (isReachable) {
+      return void this.#forwardCall(port, packet, data, units, sealed);
+    }
     this.#sendInterface(port, id, units);
   }
 
@@ -3105,27 +7162,59 @@ class MetacomRouter extends Emitter {
     return encodeCallback(id, this.#describe(units));
   }
 
-  #forwardCall(port, id, data, units) {
-    if (this.#calls.has(id)) return void sendError(port, id, DUPLICATE_CALL);
-    const { callTimeout } = this.#ports.get(port);
-    const expires = Date.now() + callTimeout;
+  // Call packet timeout (ms) overrides the route lifetime of the port,
+  // 0 keeps the route until the reply, a cancel, or the port is gone.
+  // The id space of the upstream is shared with its own calls, for example
+  // `context.server` ones: the server would answer 409 to either of them.
+  // The upstream seals what its selection covers and what arrived sealed,
+  // or the call is answered EPROTECTION
+  #forwardCall(port, packet, data, units, sealed) {
+    const { id, timeout } = packet;
+    const isTaken = this.#isActive(id) || this.#upstream.pending(id);
+    if (isTaken) return void sendError(port, id, DUPLICATE_CALL);
+    const lifetime = timeout ?? this.#ports.get(port).callTimeout;
+    const expires = lifetime === 0 ? 0 : Date.now() + lifetime;
     this.#calls.set(id, { port, expires, units });
-    if (this.#deliver(data, callTimeout)) return;
+    const protect = relayProtection(port, sealed);
+    const relayed = this.#relayCall(packet, data, protect, lifetime);
+    if (relayed === true) return;
+    if (this.#calls.get(id)?.port !== port) return;
     this.#calls.delete(id);
-    sendError(port, id, SERVICE_UNAVAILABLE);
+    const error = relayed === false ? PROTECTION_REQUIRED : SERVICE_UNAVAILABLE;
+    sendError(port, id, error);
   }
 
   // Upstream without a queue throws while disconnected
-  #deliver(data, timeout) {
+  #relayCall(packet, data, protect, timeout) {
     try {
-      return this.#upstream.deliver(data, timeout);
+      return this.#upstream.relay(packet, data, protect, timeout);
     } catch {
-      return false;
+      return null;
     }
   }
 
-  // Finished upload keeps its route for a while to pass server errors
-  #forwardStream(port, packet, data) {
+  // Stream packet or chunk to the upstream with the protection of its
+  // route; false when the upstream can not protect it
+  #relay(packet, data, protect) {
+    return this.#upstream.relay(packet, data, protect);
+  }
+
+  // A stream the upstream can not protect is refused and terminated there
+  #refuseUpload(port, id, stream) {
+    if (this.#streams.get(id) === stream) this.#streams.delete(id);
+    sendError(port, id, PROTECTION_REQUIRED);
+    if (stream.forwarded) this.#terminateUpstream(id);
+  }
+
+  // Whether a stream of a port arrived with a sealed init
+  isSealedStream(id) {
+    return this.#streams.get(id)?.sealed === true;
+  }
+
+  // Finished upload keeps its route for a while to pass server errors. A
+  // stream whose init arrived sealed, or that a tab marked protected, is
+  // protected on the upstream too
+  #forwardStream(port, packet, data, sealed) {
     const { id, status } = packet;
     const existing = this.#streams.get(id);
     if (existing && existing.port !== port) {
@@ -3137,7 +7226,9 @@ class MetacomRouter extends Emitter {
       if (existing.forwarded) this.#terminateUpstream(id);
       return;
     }
-    if (this.#localStreams) return void this.#localStream(port, packet, data);
+    if (this.#localStreams) {
+      return void this.#localStream(port, packet, data, sealed);
+    }
     if (!this.#upstream.active) {
       this.#streams.delete(id);
       return void sendError(port, id, SERVICE_UNAVAILABLE);
@@ -3145,15 +7236,28 @@ class MetacomRouter extends Emitter {
     const isInit = status === undefined;
     const invalidInit =
       isInit && (existing || !isStreamMeta(packet.name, packet.size));
-    const invalidEnd =
-      !isInit && (!existing?.upload || !FINAL_STATUSES.includes(status));
+    const isOpen = existing?.upload === true && !existing.finished;
+    const invalidEnd = !isInit && (!isOpen || !FINAL_STATUSES.includes(status));
     if (invalidInit || invalidEnd) return void sendError(port, id, BAD_REQUEST);
+    if (isInit && this.#streams.isFull(port)) {
+      return void refuseStream(port, id);
+    }
     const { callTimeout } = this.#ports.get(port);
     const expires = status === undefined ? 0 : Date.now() + callTimeout;
     const stream = createRoute(port, true, expires, this.#upstream);
     stream.forwarded = true;
+    if (isInit) {
+      protectRoute(stream, port, packet, sealed);
+    } else {
+      stream.sealed = existing.sealed;
+      stream.protect = existing.protect;
+    }
     this.#streams.set(id, stream);
-    this.#upstream.write(data);
+    if (!isInit) this.#streams.finish(id, stream);
+    const protect = relayProtection(port, stream.protect);
+    if (!this.#relay(packet, data, protect)) {
+      this.#refuseUpload(port, id, stream);
+    }
   }
 
   getStream(port, id) {
@@ -3163,6 +7267,7 @@ class MetacomRouter extends Emitter {
       throw new Error('Local stream is not available');
     }
     stream.local = true;
+    this.#streams.uncount(stream);
     if (stream.readable) return stream.readable;
     const { name, size } = stream.packet;
     const cancel = () => {
@@ -3174,8 +7279,13 @@ class MetacomRouter extends Emitter {
     return stream.readable;
   }
 
-  createStream(port, name, size, id = generateUUID()) {
+  // A protected stream goes only sealed or to a local port
+  createStream(port, name, size, id = generateUUID(), options = {}) {
     if (!this.#ports.has(port)) throw new Error('Peer disconnected');
+    const { protect = false } = options;
+    if (typeof protect !== 'boolean') {
+      throw new TypeError('Stream protect must be a boolean');
+    }
     const existing = this.#streams.get(id);
     if (
       existing &&
@@ -3188,14 +7298,21 @@ class MetacomRouter extends Emitter {
     }
     const stream = createRoute(port, false, 0);
     stream.local = true;
+    stream.protect = protect;
     this.#streams.set(id, stream);
+    const isLocal = isLocalPort(port);
     const transport = {
       send: (packet) => {
         if (!this.#ports.has(port)) return;
-        port.postMessage(JSON.stringify(packet));
+        const isInit = packet.status === undefined;
+        const data = JSON.stringify(packet);
+        const isPosted = postTo(port, data, protect && isInit);
+        if (!isPosted) throw sessionFailure('EPROTECTION');
       },
       write: (data) => {
         if (!this.#ports.has(port)) throw new Error('Peer disconnected');
+        const isSealed = isLocal || port.protects?.(id) === true;
+        if (protect && !isSealed) throw sessionFailure('EPROTECTION');
         return port.postMessage(data);
       },
       drain: () => port.drain?.() ?? Promise.resolve(),
@@ -3212,7 +7329,7 @@ class MetacomRouter extends Emitter {
     }
   }
 
-  #localStream(port, packet, data) {
+  #localStream(port, packet, data, sealed) {
     const { id, name, size, status } = packet;
     let stream = this.#streams.get(id);
     if (stream && stream.port !== port) {
@@ -3222,14 +7339,19 @@ class MetacomRouter extends Emitter {
       if (stream || !isStreamMeta(name, size)) {
         return void sendError(port, id, BAD_REQUEST);
       }
+      if (this.#streams.isFull(port)) {
+        return void refuseStream(port, id);
+      }
       const expires = Date.now() + this.#callTimeout;
       stream = createRoute(port, true, expires, this.#upstream);
       stream.packet = packet;
       stream.init = data;
+      protectRoute(stream, port, packet, sealed);
       this.#streams.set(id, stream);
       return;
     }
-    if (!stream?.upload || !FINAL_STATUSES.includes(status)) {
+    const isOpen = stream?.upload === true && !stream.finished;
+    if (!isOpen || !FINAL_STATUSES.includes(status)) {
       return void sendError(port, id, BAD_REQUEST);
     }
     if (stream.local || !this.#hasUpstream()) {
@@ -3248,31 +7370,38 @@ class MetacomRouter extends Emitter {
         });
       return;
     }
-    if (!this.#forwardUpload(port, id, stream, data)) return;
+    if (!this.#forwardUpload(port, id, stream, data, packet)) return;
     stream.expires = Date.now() + this.#callTimeout;
+    this.#streams.finish(id, stream);
   }
 
-  // Upload not claimed by a local handler goes upstream, its init first
-  #forwardUpload(port, id, stream, data) {
+  // Upload not claimed by a local handler goes upstream, its init first,
+  // with the protection of its route
+  #forwardUpload(port, id, stream, data, packet = null) {
     if (stream.upstream !== this.#upstream) {
       this.#streams.delete(id);
       sendError(port, id, UPSTREAM_REPLACED);
       return false;
     }
     if (!this.#upstream.active) {
+      if (this.#streams.get(id) === stream) this.#streams.delete(id);
       sendError(port, id, SERVICE_UNAVAILABLE);
       return false;
     }
-    if (!stream.forwarded) this.#upstream.write(stream.init);
-    stream.forwarded = true;
-    this.#upstream.write(data);
-    return true;
+    const protect = relayProtection(port, stream.protect);
+    const isInitSent =
+      stream.forwarded || this.#relay(stream.packet, stream.init, protect);
+    stream.forwarded = isInitSent;
+    if (isInitSent && this.#relay(packet, data, protect)) return true;
+    this.#refuseUpload(port, id, stream);
+    return false;
   }
 
   #localChunk(port, data) {
     const { id, payload } = chunkDecode(data);
     const stream = this.#streams.get(id);
-    if (!stream?.upload || stream.port !== port) {
+    const isOpen = stream?.upload === true && !stream.finished;
+    if (!isOpen || stream.port !== port) {
       return void sendError(port, id, BAD_REQUEST);
     }
     stream.expires = 0;
@@ -3289,64 +7418,107 @@ class MetacomRouter extends Emitter {
     this.#forwardUpload(port, id, stream, data);
   }
 
-  #forwardChunk(port, data) {
+  #forwardChunk(port, data, sealed) {
     if (this.#localStreams) return void this.#localChunk(port, data);
     if (!this.#upstream.active) return;
     const { id } = chunkDecode(data);
     const stream = this.#streams.get(id);
-    if (stream?.port !== port || !stream.upload) {
+    const isOpen = stream?.upload === true && !stream.finished;
+    if (stream?.port !== port || !isOpen) {
       return void sendError(port, id, BAD_REQUEST);
     }
-    this.#upstream.write(data);
+    const protect = relayProtection(port, stream.protect || sealed);
+    if (!this.#relay(null, data, protect)) {
+      this.#refuseUpload(port, id, stream);
+    }
   }
 
-  // Tab creates download stream id before the call that fills the stream
-  #expectStream(port, id) {
+  // Tab creates download stream id before the call that fills the stream;
+  // one it marks protected accepts only a sealed stream from upstream
+  #expectStream(port, id, protect) {
     if (!isId(id)) return;
     if (this.#streams.has(id)) return;
+    if (this.#streams.isFull(port)) {
+      return void refuseStream(port, id);
+    }
     const { callTimeout } = this.#ports.get(port);
     const expires = Date.now() + 2 * callTimeout;
-    this.#streams.set(id, createRoute(port, false, expires, this.#upstream));
+    const route = createRoute(port, false, expires, this.#upstream);
+    route.protect = protect;
+    this.#streams.set(id, route);
+    if (!protect || !this.#hasUpstream()) return;
+    const packet = { type: 'metacom:stream', id };
+    this.#relay(packet, '', true);
   }
 
-  #route(packet, data) {
+  // Upstream packets go to their port with the protection they arrived
+  // with or that their route needs, or the route ends
+  #route(packet, data, sealed) {
     const { type, id } = packet;
-    if (type === 'event') return void this.#publish(packet.name, data);
-    if (type === 'callback') return void this.#routeCallback(packet, data);
+    if (type === 'event') return void this.#publish(packet.name, data, sealed);
+    if (type === 'callback') {
+      return void this.#routeCallback(packet, data, sealed);
+    }
     const stream = this.#streams.get(id);
     if (!stream || stream.local || stream.upstream !== this.#upstream) {
       if (packet.status === undefined) this.#terminateUpstream(id);
       return;
     }
-    if (packet.status === undefined) {
+    const isInit = packet.status === undefined;
+    if (isInit && stream.protect && !sealed && !this.#isLocalUpstream()) {
+      return void this.#refuseDownload(id, stream);
+    }
+    if (isInit) {
       stream.expires = 0;
       stream.forwarded = true;
+      stream.protect ||= sealed;
     } else {
       this.#streams.delete(id);
     }
-    stream.port.postMessage(data);
+    if (!postTo(stream.port, data, stream.protect)) {
+      this.#refuseDownload(id, stream);
+    }
+  }
+
+  #isLocalUpstream() {
+    return this.#upstream.protection?.selected === 'local';
+  }
+
+  // A protected download that arrived plain, or that its port can not
+  // keep sealed, is terminated on both sides
+  #refuseDownload(id, stream) {
+    if (this.#streams.get(id) === stream) this.#streams.delete(id);
+    sendError(stream.port, id, PROTECTION_REQUIRED);
+    this.#terminateUpstream(id);
   }
 
   // Server reports stream errors as callbacks with stream id
-  #routeCallback(packet, data) {
+  #routeCallback(packet, data, sealed) {
     const { id } = packet;
     const call = this.#calls.get(id);
     if (call) {
       this.#calls.delete(id);
       const { port, units } = call;
       const reply = units ? this.#mergeInterfaces(units, packet, data) : data;
-      return void port.postMessage(reply);
+      const isPosted = postTo(port, reply, sealed);
+      if (!isPosted) sendError(port, id, PROTECTION_REQUIRED);
+      return;
     }
     const stream = this.#streams.get(id);
     if (stream && !stream.local && stream.upstream === this.#upstream) {
       if (packet.error) this.#streams.delete(id);
-      stream.port.postMessage(data);
+      const protect = sealed || stream.protect;
+      if (!postTo(stream.port, data, protect)) {
+        sendError(stream.port, id, PROTECTION_REQUIRED);
+      }
     }
   }
 
-  #routeBinary(id, data) {
+  #routeBinary(id, data, sealed) {
     const stream = this.#streams.get(id);
-    if (stream?.forwarded && !stream.upload) stream.port.postMessage(data);
+    if (!stream?.forwarded || stream.upload) return;
+    const protect = sealed || stream.protect;
+    if (!postTo(stream.port, data, protect)) this.#refuseDownload(id, stream);
   }
 
   // Server forgets streams on reconnect, expected downloads stay routed
@@ -3365,6 +7537,7 @@ class MetacomRouter extends Emitter {
 // peer.js
 
 const PORT_NOT_FOUND = { message: 'Not Found', code: 404 };
+const PORT_DUPLICATE = { message: 'Duplicate call id', code: 409 };
 
 const encodeFailure = (error) => {
   const message = error?.message ?? `${error}`;
@@ -3396,6 +7569,11 @@ class PeerMode {
 
   // eslint-disable-next-line class-methods-use-this
   broadcast() {}
+
+  // eslint-disable-next-line class-methods-use-this
+  protection() {
+    return null;
+  }
 }
 
 // Symmetric link on one MessagePort: packets are posted as objects,
@@ -3406,14 +7584,19 @@ class PortLink extends PeerMode {
   #callTimeout;
   #units = new Map();
   #calls = new Map();
+  #serving = new Map();
   #subscribers = new Map();
   #sequence = 0;
   #closed = true;
   #onMessage = null;
   #onClose = null;
 
+  // Both ends of a port are local, there is no session to negotiate
   constructor(peer, options) {
     super();
+    if (options.protection !== undefined) {
+      throw new TypeError('A port link has no endpoint session');
+    }
     this.#peer = peer;
     this.#port = options.port;
     this.#callTimeout = options.callTimeout || CALL_TIMEOUT_MS;
@@ -3425,8 +7608,15 @@ class PortLink extends PeerMode {
     return !this.#closed;
   }
 
-  register(unit, methods) {
-    registerUnit(this.#units, unit, methods);
+  // The other end of a MessagePort is in this process or its page
+  // eslint-disable-next-line class-methods-use-this
+  protection() {
+    return PORT_PROTECTION;
+  }
+
+  register(unit, methods, options = {}) {
+    requirePublicAccess(options);
+    return registerUnit(this.#units, unit, methods);
   }
 
   async open() {
@@ -3437,12 +7627,13 @@ class PortLink extends PeerMode {
     this.#port.start?.();
   }
 
-  call(unit, name, args, options = {}) {
-    if (this.#closed) return Promise.reject(new Error('Link closed'));
+  async call(unit, name, args, options = {}) {
+    if (this.#closed) throw new Error('Link closed');
+    const settings = parseCallOptions(options, this.#callTimeout);
+    settings.signal?.throwIfAborted();
     const id = `${++this.#sequence}`;
     const method = `${unit}/${name}`;
-    const timeout = options.timeout || this.#callTimeout;
-    const promise = expectCall(this.#calls, id, timeout);
+    const promise = expectCall(this.#calls, id, settings, this.#cancelCall);
     try {
       this.#port.postMessage({ type: 'call', id, method, args });
     } catch (error) {
@@ -3450,6 +7641,16 @@ class PortLink extends PeerMode {
     }
     return promise;
   }
+
+  // The call is already rejected, the other end is told to stop it
+  #cancelCall = (id) => {
+    if (this.#closed) return;
+    try {
+      this.#port.postMessage({ type: 'cancel', id });
+    } catch (error) {
+      emitError(this.#peer, error);
+    }
+  };
 
   send(unit, event, data) {
     if (this.#closed) return;
@@ -3486,11 +7687,11 @@ class PortLink extends PeerMode {
     this.#closed = true;
     this.#port.removeEventListener('message', this.#onMessage);
     this.#port.removeEventListener('close', this.#onClose);
-    for (const pending of this.#calls.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Link closed'));
+    const reason = resetReason('Link closed');
+    for (const id of Array.from(this.#calls.keys())) {
+      takeCall(this.#calls, id).reject(reason);
     }
-    this.#calls.clear();
+    for (const controller of this.#serving.values()) controller.abort(reason);
     this.#subscribers.clear();
     this.#peer.emit('close');
   }
@@ -3503,8 +7704,14 @@ class PortLink extends PeerMode {
     if (this.#closed || typeof data !== 'object' || data === null) return;
     const { type } = data;
     if (type === 'call') this.#serve(data);
+    else if (type === 'cancel') this.#cancelServing(data.id);
     else if (type === 'callback') this.#settleCall(data);
     else if (type === 'event') this.#publish(data);
+  }
+
+  // Only the call of this link can be cancelled, unknown ids are ignored
+  #cancelServing(id) {
+    this.#serving.get(id)?.abort(cancelReason());
   }
 
   #settleCall(packet) {
@@ -3531,19 +7738,29 @@ class PortLink extends PeerMode {
   async #serve(packet) {
     const { id, method, args } = packet;
     const route = typeof method === 'string' ? parseMethod(method) : {};
-    const handler = this.#units.get(route.unit)?.get(route.name);
+    const handler = this.#units.get(route.unit)?.get(route.name)?.handler;
     if (!handler) {
       const notFound = { type: 'callback', id, error: PORT_NOT_FOUND };
       return void this.#reply(notFound);
     }
+    if (this.#serving.has(id)) {
+      const duplicate = { type: 'callback', id, error: PORT_DUPLICATE };
+      return void this.#reply(duplicate);
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.#serving.set(id, controller);
     try {
-      const context = { peer: this.#peer };
+      const context = { peer: this.#peer, signal };
       const result = await handler(args, context);
+      if (signal.aborted) return;
       const isFailure = result instanceof Error;
       if (isFailure) return void this.#reply(failurePacket(id, result));
       this.#reply({ type: 'callback', id, result });
     } catch (error) {
-      this.#reply(failurePacket(id, error));
+      if (!signal.aborted) this.#reply(failurePacket(id, error));
+    } finally {
+      this.#serving.delete(id);
     }
   }
 
@@ -3558,21 +7775,25 @@ class PortLink extends PeerMode {
   }
 }
 
-// Answering RTC peers attached to one router, like tabs to a proxy
+// Answering RTC peers attached to one router, like tabs to a proxy; each
+// peer link has its own responder session under one policy
 class RtcHost extends PeerMode {
   #peer;
   #options;
   #router;
+  #policy;
   #reconnectTimeout;
   #sessions = new Map();
   #closed = true;
 
   constructor(peer, options) {
     super();
+    const { protection, ...settings } = options;
     this.#peer = peer;
     this.#options = options;
+    this.#policy = createPolicy(protection, 'responder');
     this.#reconnectTimeout = options.reconnectTimeout ?? RECONNECT_TIMEOUT_MS;
-    this.#router = new MetacomRouter({ ...options, localStreams: true });
+    this.#router = new MetacomRouter({ ...settings, localStreams: true });
     this.#router.on('error', (error) => this.#report(error));
   }
 
@@ -3583,16 +7804,28 @@ class RtcHost extends PeerMode {
     return false;
   }
 
-  register(unit, methods) {
-    this.#router.register(unit, methods);
+  register(unit, methods, options) {
+    return this.#router.register(unit, methods, options);
   }
 
   broadcast(name, data) {
     this.#router.broadcast(name, data);
   }
 
+  // Description of the link to one RTC peer, null for a peer not listed
+  protection(peerId) {
+    const session = this.#sessions.get(peerId);
+    if (!session) return null;
+    const hops = session.transport.hops();
+    const { endpoint, binding } = session.link;
+    return describeProtection(hops, endpoint, binding);
+  }
+
+  // Opening again restarts peers whose session failed. Peers listen for
+  // offers at once, the identity is checked meanwhile and closes the host
+  // when its keys do not match
   async open() {
-    if (!this.#closed) return;
+    if (!this.#closed) return void this.#restart();
     const { rtc } = this.#options;
     const peers = Array.isArray(rtc) ? rtc : [rtc];
     const ids = new Set();
@@ -3603,47 +7836,108 @@ class RtcHost extends PeerMode {
       }
       ids.add(target.peerId);
     }
+    const checking = checkIdentity(this.#policy);
     this.#closed = false;
     for (let i = 0; i < peers.length; i++) {
       this.#connect(peers[i]).catch((error) => this.#report(error));
     }
+    if (!checking) return;
+    try {
+      await checking;
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
+  #restart() {
+    for (const session of this.#sessions.values()) {
+      const { transport, link, rtc } = session;
+      if (!link.halted || transport.active) continue;
+      clearTimeout(session.timer);
+      session.timer = null;
+      link.reset();
+      transport.open({ rtc }).catch((error) => this.#report(error));
+    }
+  }
+
+  // The router sees the peer only once its session lets traffic through
   async #connect(rtc) {
     const transport = new ClientRtcTransport(rtc.peerId);
-    const session = { transport, timer: null, rtc };
-    const messageListeners = new Set();
-    this.#sessions.set(rtc.peerId, session);
+    const listeners = new Set();
+    const session = { transport, link: null, timer: null, rtc };
+    const announce = () => {
+      const protection = this.protection(rtc.peerId);
+      this.#peer.emit('protection', { peerId: rtc.peerId, protection });
+    };
+    // The router writes through the link: what the session protects goes
+    // sealed, protect() seals or throws EPROTECTION
+    const write = (data, protect) => {
+      if (session.link.held) throw new Error('Not connected');
+      return session.link.write(data, { protect });
+    };
     const port = {
-      postMessage: (data) => transport.write(data),
-      drain: () => transport.drain(),
+      postMessage: (data) => write(data, false),
+      protect: (data) => write(data, true),
+      protects: (id) => session.link.protects(id),
+      release: (id) => session.link.release(id),
+      selects: (name) => session.link.selects(name),
+      hops: () => transport.hops(),
+      endpoint: () => session.link.endpoint,
+      binding: () => session.link.binding,
+      drain: () => session.link.drain(),
       addEventListener: (name, listener) => {
-        if (name !== 'message') return;
-        const onMessage = (data) => listener({ data });
-        messageListeners.add(onMessage);
-        transport.on('message', onMessage);
+        if (name === 'message') listeners.add(listener);
+      },
+      removeEventListener: (name, listener) => {
+        if (name === 'message') listeners.delete(listener);
       },
       start: () => {},
       close: () => {
-        for (const listener of messageListeners) {
-          transport.off('message', listener);
-        }
-        messageListeners.clear();
+        listeners.clear();
         transport.close();
       },
     };
+    const attach = () => {
+      this.#router.attach(port, { id: rtc.peerId });
+      this.#peer.emit('connect', rtc.peerId);
+    };
+    const link = new ProtectedLink(this.#policy, {
+      duplex: true,
+      write: (text) => transport.write(text),
+      deliver: (data, packet, sealed) => {
+        for (const listener of listeners) listener({ data, sealed });
+      },
+      close: () => transport.close(),
+      drain: () => transport.drain(),
+      hops: () => transport.hops(),
+      audience: () => '',
+      change: announce,
+      established: attach,
+      fail: (error) => this.#report(error),
+    });
+    session.link = link;
+    this.#sessions.set(rtc.peerId, session);
     const reconnect = () => {
       session.timer = null;
       transport.open({ rtc }).catch((error) => this.#report(error));
     };
+    transport.on('protection', announce);
+    transport.on('message', (data) => link.receive(data));
     transport.on('open', () => {
-      this.#router.attach(port, { id: rtc.peerId });
-      this.#peer.emit('connect', rtc.peerId);
+      link.open();
+      announce();
+      if (!link.held) attach();
     });
+    // A failed session does not reconnect until the application opens it
     transport.on('close', () => {
+      link.close();
       this.#router.detach(rtc.peerId);
       if (this.#closed || session.timer) return;
-      session.timer = setTimeout(reconnect, this.#reconnectTimeout);
+      if (!link.halted) {
+        session.timer = setTimeout(reconnect, this.#reconnectTimeout);
+      }
+      announce();
       this.#peer.emit('disconnect', rtc.peerId);
     });
     await transport.open({ rtc });
@@ -3678,8 +7972,8 @@ class MetacomPeer extends Emitter {
     return this.#mode.active;
   }
 
-  register(unit, methods) {
-    this.#mode.register(unit, methods);
+  register(unit, methods, options) {
+    return this.#mode.register(unit, methods, options);
   }
 
   call(unit, name, args, options) {
@@ -3700,6 +7994,11 @@ class MetacomPeer extends Emitter {
 
   broadcast(name, data) {
     this.#mode.broadcast(name, data);
+  }
+
+  // Facts about the link to a peer: the RTC peer by id, a port link ignores it
+  protection(peerId) {
+    return this.#mode.protection(peerId);
   }
 
   open() {
@@ -3768,6 +8067,7 @@ class MetacomProxy extends MetacomRouter {
     this.on('upstream', ({ server, connected, replaced }) => {
       if (server === this.server) this.#notify(connected, replaced);
     });
+    this.on('protection', () => this.#notify(this.active, true));
   }
 
   #control(event) {
@@ -3795,7 +8095,9 @@ class MetacomProxy extends MetacomRouter {
   attach(port, options = {}) {
     if (!port) return;
     const { instance, active: connected } = this;
-    port.postMessage({ type: 'metacom:ready', instance, connected });
+    const protection = this.server?.protection ?? null;
+    const ready = { type: 'metacom:ready', instance, connected, protection };
+    port.postMessage(ready);
     super.attach(port, options);
   }
 
@@ -3803,7 +8105,8 @@ class MetacomProxy extends MetacomRouter {
   #notify(connected, refresh = false) {
     if (!refresh && this.#connected === connected) return;
     this.#connected = connected;
-    const message = { type: 'metacom:status', connected };
+    const protection = this.server?.protection ?? null;
+    const message = { type: 'metacom:status', connected, protection };
     for (const id of this.#tabs) this.port(id)?.postMessage(message);
   }
 
@@ -3824,6 +8127,7 @@ class MetacomProxy extends MetacomRouter {
 export {
   CALL_TIMEOUT_MS,
   RECONNECT_TIMEOUT_MS,
+  CLOSE_TIMEOUT_MS,
   SERVICE_UNAVAILABLE,
   TEXT_ENCODER,
   startInterval,
@@ -3831,11 +8135,77 @@ export {
   encodeEvent,
   emitError,
   isId,
+  requirePublicAccess,
   registerUnit,
+  MetacomError,
+  cancelReason,
+  resetReason,
+  isTimeout,
+  parseCallOptions,
   expectCall,
   takeCall,
   watchWorker,
   Waiters,
+  chunkEncode,
+  chunkDecode,
+  PROTECTION_VERSION,
+  MAX_CREDENTIAL_BYTES,
+  isLoopback,
+  platformCertifies,
+  createHop,
+  urlHop,
+  socketHop,
+  portHop,
+  serviceWorkerHop,
+  unknownHop,
+  bridgeHop,
+  webrtcHop,
+  sdpFingerprints,
+  routeFromStats,
+  freezeJson,
+  jsonText,
+  createEndpoint,
+  linkBinding,
+  describeProtection,
+  PORT_PROTECTION,
+  UNKNOWN_PROTECTION,
+  sameProtection,
+  readHop,
+  readProtection,
+  MAX_AUDIENCE_LENGTH,
+  SIGNATURE_PARAMS,
+  keyFingerprint,
+  readIdentity,
+  createPolicy,
+  hasSelection,
+  selects,
+  checkIdentity,
+  trustedFingerprints,
+  HANDSHAKE_TYPES,
+  MAX_HANDSHAKE_LENGTH,
+  ALERT_CODES,
+  FAILURE_ALERTS,
+  sessionFailure,
+  encodeBase64url,
+  decodeBase64url,
+  frameFields,
+  deriveBytes,
+  readExport,
+  exportBytes,
+  signTranscript,
+  readAlert,
+  createAlert,
+  EndpointSession,
+  RECORD_LIMIT,
+  recordNonce,
+  isSealedPacket,
+  PLAIN_CHUNK,
+  SEALED_CHUNK,
+  chunkKind,
+  wirePlainChunk,
+  hostPlainChunk,
+  RecordLayer,
+  ProtectedLink,
   RtcConnection,
   retireRtcGeneration,
   RtcChannelEndpoint,
@@ -3847,13 +8217,10 @@ export {
   TRANSPORTS,
   ClientRtcBridgeTransport,
   MetacomRtcBridge,
-  chunkEncode,
-  chunkDecode,
   MetaReadable,
   MetaWritable,
   isStreamMeta,
   Metacom,
-  MetacomError,
   MetacomRouter,
   MetacomPeer,
   MetacomProxy,
