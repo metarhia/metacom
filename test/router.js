@@ -250,3 +250,40 @@ test('Router: replacing the upstream retires forwarded work', async (t) => {
   current.emit('message', JSON.stringify(reply));
   assert.deepEqual(JSON.parse(port.packets.at(-1)), reply);
 });
+
+test('Router: a port keeps routes of its last finished uploads', async (t) => {
+  Metacom.transport.routertest = RouterTransport;
+  const router = new MetacomRouter({ url: 'peer', transport: 'routertest' });
+  t.after(() => {
+    router.close();
+    delete Metacom.transport.routertest;
+  });
+  await router.open();
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const bound = 1024;
+  const count = bound + 10;
+  for (let i = 0; i < count; i++) {
+    const id = `u${i}`;
+    const init = { type: 'stream', id, name: 'file', size: 1 };
+    router.receive(port, JSON.stringify(init));
+    router.receive(port, chunkEncode(id, new Uint8Array([7])));
+    const end = { type: 'stream', id, status: 'end' };
+    router.receive(port, JSON.stringify(end));
+  }
+  const ends = RouterTransport.last.sent.filter(
+    (data) => typeof data === 'string' && data.includes('"end"'),
+  );
+  assert.equal(ends.length, count, 'every upload ended upstream');
+  const errorOf = (id) => {
+    const error = { message: 'Stream failed', code: 400 };
+    return JSON.stringify({ type: 'callback', id, error });
+  };
+  const before = port.packets.length;
+  for (let i = 0; i < count; i++) {
+    RouterTransport.last.emit('message', errorOf(`u${i}`));
+  }
+  const errors = port.packets.slice(before).map((data) => JSON.parse(data).id);
+  const kept = Array.from({ length: bound }, (_, i) => `u${count - bound + i}`);
+  assert.deepEqual(errors, kept);
+});

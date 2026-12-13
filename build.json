@@ -1,11 +1,16 @@
 {
   "order": [
     "utils.js",
+    "chunks-browser.js",
+    "protection.js",
+    "policy.js",
+    "session.js",
+    "records.js",
+    "link.js",
     "rtc.js",
     "rtc-channel.js",
     "client.js",
     "rtc-bridge.js",
-    "chunks-browser.js",
     "streams.js",
     "metacom.js",
     "router.js",

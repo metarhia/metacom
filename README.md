@@ -27,6 +27,43 @@ await metacom.load('example'); // Load `example` interface
 const result = api.example.methodName({ arg1, arg2 });
 ```
 
+### Cancelling calls
+
+Every call takes options as the second argument,
+`api.unit.method(args, { signal, timeout })`:
+
+```js
+const controller = new AbortController();
+const pending = api.storage.readRanges(args, {
+  signal: controller.signal,
+  timeout: 0, // no timer, the signal ends the call
+});
+controller.abort(); // `pending` rejects with `controller.signal.reason`
+```
+
+- `timeout` (ms) defaults to `callTimeout` (7 seconds). It must be an
+  integer from 0 to 2147483647 (the longest timer), else `TypeError`. `0` starts no timer and requires a
+  `signal`, so a call that may run for long always has an owner who can end it.
+- A signal that is already aborted rejects with its reason and sends nothing.
+  An abort later rejects with `signal.reason`, and the timer rejects with
+  `MetacomError { code: 'ETIMEOUT' }`. Both then send `{ type: 'cancel', id }`
+  for a call that was written, and drop a call that is still queued while the
+  connection is down. The cancel packet is never answered.
+- A closed transport rejects the calls it had written with
+  `{ code: 'ECONNRESET' }`; calls queued for reconnect wait for it, and a
+  `timeout: 0` call never expires in the queue. `metacom.close()` rejects all
+  pending calls with `ECONNRESET`.
+- A reply that arrives after the call was cancelled, timed out or answered is
+  dropped silently.
+- The call packet carries `timeout` only when the caller passed it. Servers
+  ignore it, routers read it (see the service worker proxy).
+- On HTTP a call is one request: aborting the call aborts its `fetch`, and the
+  server sees the response close.
+
+Cancellation is cooperative: it stops the handler's work if the handler
+watches `context.signal` and does not undo what was already committed, so the
+caller does not know the outcome of a call it cancelled.
+
 ## Server usage
 
 `Server` takes an application with `console` and options. Plain method units
@@ -71,6 +108,20 @@ the host can check.
 const unregister = server.register('chat', { send });
 unregister(); // `chat/send` answers 404 again
 ```
+
+Handler `context.signal` is an `AbortSignal` of the call. It aborts with
+`{ code: 'ECANCELED' }` when the caller sends a cancel packet and with
+`{ code: 'ECONNRESET' }` when the connection closes. A cancel is accepted only
+from the connection that made the call, so one client cannot stop the call of
+another, and a cancel for an unknown or already answered id is ignored. A call
+that is aborted is not answered, even if its handler returns later, and one
+that waits in `proc.enter()` is not invoked. A host that wraps handlers, for
+example with its own timeout, may replace `context.signal` with
+`AbortSignal.any([context.signal, own])`, never drop the original. A second
+active call with the same id on one connection is answered `409`.
+A cancel packet posted to the HTTP `/api` is answered `400`: a request is one
+call and has nothing to cancel.
+`client.createContext(signal)` is the host side of it.
 
 ## Listener
 
@@ -260,11 +311,15 @@ await peer.close();
 ```
 
 Served methods get `(args, context)`; `context.peer.send(unit, event, data)`
-sends an event back. A thrown or returned `Error` rejects the caller with the
+sends an event back and `context.signal` aborts with `{ code: 'ECANCELED' }`
+when the other end cancels the call, or `{ code: 'ECONNRESET' }` when the link
+closes; an aborted call is not answered. A thrown or returned `Error` rejects the caller with the
 same `message` and `code` (`500` when absent); an unknown unit or method gives
 `Not Found` (`404`). `callTimeout` defaults to 7 seconds and `{ timeout }`
-overrides it per call; a late reply is ignored. `close()` or a closed port
-rejects pending calls with `Link closed`, drops subscriptions, and emits
+overrides it per call; `{ signal }` and `timeout: 0` work as for `Metacom`
+calls, and an abort or the timer posts `{ type: 'cancel', id }` to the other
+end. A late reply is ignored. `close()` or a closed port rejects pending calls
+with `Link closed` (`{ code: 'ECONNRESET' }`), drops subscriptions, and emits
 `close` once.
 
 Host handlers receive a context with `peerId`, nullable upstream `server`,
@@ -378,6 +433,10 @@ acknowledged after downstream drain. Its fixed bounds are 16 MiB per packet,
 and owner RTC options support `handshakeTimeout`, `pingInterval`, and
 `pongTimeout`; bridge defaults are 15 seconds, 1 second, and 5 seconds.
 
+The owner reports its WebRTC hop to the worker (kind `facts`, bridge version
+2), so the worker connection and its tabs describe `rtc-bridge` followed by
+`webrtc`. Owner and worker must run the same bridge version.
+
 Owner closure, worker restart, or controller replacement releases the obsolete
 bridge. Attach a fresh owner handle and port after recovery. Browser lifecycle
 rules can terminate the worker; heartbeats do not guarantee persistence. Keep
@@ -448,6 +507,8 @@ metacom.on('status', ({ connected }) => {
 | Offline load  | Local methods at once, server methods added after reconnect  |
 | Heartbeat     | Tab pings worker, reconnects if worker is restarted          |
 | Closed tabs   | Worker drops their routes and terminates their uploads       |
+| Cancel        | A tab cancel stops that tab's call, here or on the server    |
+| Server lost   | Calls already sent get 503, queued calls wait for reconnect  |
 
 Proxy options, all optional:
 
@@ -469,11 +530,28 @@ Handler context:
 | `context.client`                | Calling tab, like server `Client`    |
 | `context.emit(name, data)`      | Event for the calling tab            |
 | `context.broadcast(name, data)` | Event for all other tabs             |
+| `context.signal`                | `AbortSignal` of the call            |
 
 `context.client` has `id`, `emit(name, data)`, `getStream(id)`,
 `createStream(name, size, id?)`, and emits `close` when the tab or peer is
 detached, so handlers written for a metacom server work in a worker and in
 a `MetacomPeer` host too: for example, keep subscribers and drop them on close.
+
+A tab cancel (`{ type: 'cancel', id }`) is accepted only from the port that made
+the call. For a method handled in the worker it aborts `context.signal` with
+`{ code: 'ECANCELED' }`; a call forwarded to the server is dropped from the
+route table and the cancel is delivered upstream, withdrawing the call if it
+still waits in the offline queue. A detached tab (closed or gone) aborts its
+local handlers with `{ code: 'ECONNRESET' }` and cancels its forwarded calls. An
+aborted call is not answered. When the connection to the server closes, calls
+that were already written are answered `503`, as the server aborted them.
+A call that is still queued, also one that came while `restore` ran, waits for
+the reconnect and can still be cancelled.
+The route of a call lives `callTimeout` ms (a tab may set its own); a call
+packet with `timeout` (an integer, 0 to 2147483647, else `400`) overrides it per
+call, and `timeout: 0` keeps the route
+until the reply, a cancel, or the tab is gone. A second active call with an
+id that is already in use, from any tab, is answered `409`.
 
 `proxy.broadcast(name, data)` sends an event to all tabs. Proxy emits
 `connect` and `disconnect` with tab id, and `error`.
@@ -481,6 +559,346 @@ a `MetacomPeer` host too: for example, keep subscribers and drop them on close.
 Tab options for `Metacom.connect(url, { worker })`: `callTimeout`,
 `generateId`, `pingInterval` (20000), `pongTimeout` (5000),
 `handshakeTimeout` (5000).
+
+## Protection of a connection
+
+Every connection describes the protection it actually has. The description
+holds facts, never a trust judgement, and is one frozen JSON-safe object that
+is replaced as a whole when a fact changes.
+
+```js
+const metacom = Metacom.create('wss://example.com/');
+metacom.protection; // the object below
+metacom.on('protection', (protection) => {}); // open, close, any change
+```
+
+```js
+{
+  version: 1,
+  hops: [{                       // from this side outward, as far as known
+    link: 'websocket',           // websocket, http, webrtc, service-worker,
+                                 // rtc-bridge, port, unknown
+    network: true,               // false: inside the process or the origin
+    encryption: 'tls',           // none, tls, dtls
+    authenticated: 'none',       // none, certificate, fingerprint, verified
+    name: 'example.com',         // URL host[:port], SNI, or RTC peer id
+    loopback: false,             // from the URL or socket address only
+    route: '',                   // WebRTC: direct, relay, unknown
+    fingerprints: null,          // WebRTC: { local, remote }, 'sha-256 AB:..'
+    remote: null,                // server side: { address, port }
+  }],
+  endpoint: { state: 'off', code: '', role: '', sealing: '', peer: null,
+  ordinary: 'hop',               // local, none, hop, endpoint
+  selected: 'refused',           // local, endpoint, refused
+  intermediaries: 'unknown',     // none, ciphertext, unknown
+}
+```
+
+- `ordinary` is the protection of unselected traffic: `local` when no hop is
+  on a network, `endpoint` when every network hop is DTLS `verified`, `none`
+  when any network hop is unencrypted, else `hop`. TLS to a server is hop
+  protection: the server and any intermediary that terminates TLS can read
+  it.
+- `selected` is the protection of traffic that asked for end-to-end
+  protection: `endpoint` once an endpoint session is established, `local`
+  when no hop is on a network, else `refused`.
+- `intermediaries` is `none` when no hop is on a network or every one is DTLS
+  `verified` and `direct`, `ciphertext` when the only difference is a TURN
+  relay on verified hops, else `unknown`: a TLS terminator, reverse proxy or
+  signaling attacker cannot be ruled out. A relay that reads plaintext is
+  never inferred; the application knows its own relays.
+- `authenticated: 'certificate'` means the platform validated the TLS
+  certificate for `name`. Browsers do, so a `wss:` or `https:` hop reports
+  it; in a browser it means the browser accepted the certificate, which
+  includes a certificate exception the user clicked through for that host.
+  The Node.js client has no access to the socket of its WebSocket or
+  `fetch`, so its TLS hops report `'none'`; a server hop never does, as no
+  client certificates are requested. `'fingerprint'` means the DTLS
+  certificate matches the fingerprint of the session description that
+  signaling delivered; `'verified'` means both fingerprints are bound into an
+  established endpoint session whose peer key was verified.
+- `loopback` is true for `localhost`, `*.localhost`, `127.0.0.0/8`, `::1` and
+  `::ffff:127.0.0.0/104`, taken from the URL the client opened or from the
+  accepted socket, never from anything the remote side says. It is the fact
+  an application needs to exempt a configured local server from a warning.
+- The description of a closed connection keeps what the URL says; WebRTC
+  fingerprints and route are known only while the channel is open.
+
+Where it is exposed:
+
+| Connection                          | Hops (outward)                                | API                                                                |
+| ----------------------------------- | --------------------------------------------- | ------------------------------------------------------------------ |
+| Client, WebSocket or HTTP           | `websocket` or `http` from the URL            | `metacom.protection`, `'protection'`                               |
+| Tab behind the service worker proxy | `service-worker`, then the upstream's hops    | same, and `status` `{ connected, protection }`                     |
+| WebRTC client                       | `webrtc`: DTLS, fingerprints, route           | `metacom.protection`                                               |
+| RTC bridge worker upstream          | `rtc-bridge`, then the owner's `webrtc`       | `metacom.protection` of the worker connection                      |
+| `MetacomPeer` over a port           | `port`                                        | `peer.protection()`                                                |
+| `MetacomPeer` RTC host              | per peer `webrtc`                             | `peer.protection(peerId)`, `'protection'` `{ peerId, protection }` |
+| Server, per client                  | `websocket` or `http` from the socket, `port` | `client.protection`, `context.protection`                          |
+| Router and proxy handlers           | `port` for tabs, the RTC link for RTC peers   | `context.protection`, `context.client.protection`                  |
+
+A router handler sees `port` only for a real `MessagePort`; a port that is
+neither one nor describes its own link is `unknown`.
+
+On the server a hop is `tls` when the socket is encrypted, whether this
+process or a `Listener` in front of it terminated TLS, and `name` is the SNI
+server name. `client.connection` is unchanged. The `protection` event name of
+a server `Client` is local like `close` and is never sent to the client.
+
+`MetacomProxy` sends the upstream's description in `metacom:ready` and
+`metacom:status`, and again whenever it changes or the upstream is replaced.
+`MetacomRouter` emits `'protection'` when the protection of its current
+upstream changes. A custom `ClientTransport` reports its links in `hops()`
+and emits `'protection'` when they change; a custom server transport does it
+in `hop()`. A link nothing is known about is a hop with `link: 'unknown'`
+(`network: true`, `encryption: 'none'`, no name): a transport that does not
+report its links, and a description with no hop at all, are never `local`,
+so they give `ordinary: 'none'` and `selected: 'refused'`.
+
+### Endpoint sessions
+
+An endpoint session authenticates the other end by its own key, whatever
+terminates TLS or relays the path. Each side gives a policy in `protection`:
+the client is the initiator, a `Server` or an RTC host `MetacomPeer` the
+responder. Keys are WebCrypto `CryptoKey`s, Ed25519 or ECDSA P-256.
+
+```js
+const { publicKey, privateKey } = await crypto.subtle.generateKey(
+  { name: 'Ed25519' },
+  false,
+  ['sign', 'verify'],
+);
+const server = new Server(application, {
+  ...options,
+  protection: {
+    session: 'auto', // answer clients that ask for a session
+    identity: { publicKey, privateKey, credential: { node: 'n1' } },
+  },
+});
+
+const metacom = await Metacom.connect('wss://example.com/', {
+  protection: {
+    session: 'required',
+    trusted: ['sha-256:5d41...'], // SHA-256 of the key's SPKI, or CryptoKeys
+  },
+});
+metacom.protection.endpoint;
+// { state: 'established', code: '', role: 'initiator', sealing: 'selected',
+//   peer: { fingerprint: 'sha-256:5d41...', algorithm: 'Ed25519',
+//           verified: true, credential: { node: 'n1' } },
+//   audience: 'wss://example.com', binding: 'none',
+```
+
+| Field        | Values                       | Meaning                                                                    |
+| ------------ | ---------------------------- | -------------------------------------------------------------------------- |
+| `encryption` | `optional`, `required`       | `required` refuses an unencrypted network hop with `EUNENCRYPTED`          |
+| `session`    | `off`, `auto`, `required`    | `required` holds all traffic until the session is established              |
+| `identity`   | key, function, `null`        | `{ publicKey, privateKey }` or `{ publicKey, sign }`, optional credential  |
+| `trusted`    | fingerprints or `CryptoKey`s | peer keys accepted; `'sha-256:<hex>'` is SHA-256 of the key's SPKI         |
+| `verify`     | `(peer) => boolean`          | judges a peer key after `trusted`; only `true` accepts                     |
+| `requireKey` | `boolean`                    | responder: the client must present a key that `trusted` or `verify` accept |
+| `names`      | array of strings             | responder: audiences it answers for, any when empty                        |
+| `timeout`    | milliseconds                 | handshake timeout, `10000` by default                                      |
+| `protect`    | names, `'*'`, function       | traffic sealed in the session, see [Sealed traffic](#sealed-traffic)       |
+
+- A policy is checked when it is given: an unknown field or value is a
+  `TypeError`. A required client session needs `trusted` or `verify`, a
+  required responder session an `identity`.
+- `identity.sign` lets the private key stay elsewhere, like another worker.
+  Metacom calls it only with `metacom/1 initiator` or `metacom/1 responder`
+  followed by a 32-byte transcript hash and checks the returned 64-byte
+  signature against `publicKey`; a hook that throws or signs anything else
+  fails the handshake. A function as `identity` is asked again at every
+  handshake; on a responder, one that returns `null` fails the handshake
+  with `EHANDSHAKE` rather than answering `unsupported`. A `privateKey` is
+  checked against its `publicKey` once, before the first connection:
+  `open()` and `listen()` reject a mismatched pair with `TypeError`. A
+  `Server` that a `Listener` serves never calls `listen()`, so it learns of
+  a mismatch only at a handshake, which fails with `EHANDSHAKE` because
+  every signature is checked against `publicKey`. A `credential` is JSON of
+  at most 64 KiB shown to the peer.
+- The audience is the origin the client opened, or `rtc:<peerId>`. A
+  responder with `names: []` answers for any audience, so the audience
+  check protects only when servers list their `names` or clients keep
+  `trusted` lists per origin.
+- `verify(peer)` receives a frozen object with `key`, `fingerprint`,
+  `algorithm`, `credential`, `audience`, `binding` and `role`. A key listed
+  in `trusted` still goes to `verify` when it is given; both must accept.
+- Under `session: 'required'` calls, events and streams wait until the
+  session is established, and `open()` resolves only then. A responder
+  answers a call that comes before with `EPROTECTION` and closes a link that
+  does not negotiate within `timeout`.
+- The client's session is `established` only once the first record of the
+  server opens with the new keys, which proves the server holds them; until
+  then it stays `pending`. Under `session: 'auto'` sealed traffic goes as
+  soon as the client has sent its last handshake message.
+- `endpoint.peer` names the key that completed the handshake, not the sender
+  of a given call: whoever terminates TLS or relays an unencrypted hop can
+  write unsealed packets on the connection after it. Authorize by `peer`
+  only calls with `context.sealed`, see below.
+- Over WebRTC the session binds both DTLS certificate fingerprints, so a
+  relay with certificates of its own fails it, and a verified session marks
+  the hop `verified`. A description without exactly one fingerprint cannot
+  be bound and fails the session with `EHANDSHAKE`.
+- HTTP carries no session: a required client session over it is refused
+  with `EPROTECTION`. A link inside the process or the origin needs none.
+- A tab behind `MetacomProxy` has no policy of its own; the worker
+  negotiates with `protection` in the proxy options and the tab sees its
+  `endpoint`. An RTC host takes `protection` for every peer and attaches a
+  peer to its handlers only once its session lets traffic through.
+
+| Code           | `endpoint.state` | Cause                                                       | Reconnects     |
+| -------------- | ---------------- | ----------------------------------------------------------- | -------------- |
+| `EPROTECTION`  | `unavailable`    | no session: the other side does not offer one, or timed out | yes            |
+| `EUNTRUSTED`   | `failed`         | a key or audience was not accepted                          | until `open()` |
+| `EHANDSHAKE`   | `failed`         | a handshake message was wrong, tampered with or replayed    | until `open()` |
+| `ERECORD`      | `failed`         | a record did not open, here or on the other side            | until `open()` |
+| `EUNENCRYPTED` | `off`            | `encryption: 'required'` and an unencrypted network hop     | until `open()` |
+
+A failed session closes the connection, is reported in `'error'` with its
+code, and is not retried, not even when the browser comes back online,
+until the application calls `open()`, which applies the policy again. An
+attacker on the path can always stop a connection; a failure never falls
+back to an unprotected one. `endpoint.id` is the same on both ends and may
+
+### Sealed traffic
+
+`protect` selects the traffic that is sealed in the endpoint session: names
+of units (`'gs'`) and of methods or events (`'chat/send'`), or `'*'` for all
+traffic. The selection of each side applies to what it sends and to what it
+accepts; a server or RTC host may give a function of `'unit/name'` that
+protects every name it does not answer exactly `false` for. The function
+must be synchronous, a promise it returns counts as protecting, and it is
+asked for every name, `system/introspect` included. A client with a
+selection starts a session under `session: 'auto'` and needs `trusted` or
+`verify`.
+
+```js
+const server = new Server(application, {
+  ...options,
+  protection: { session: 'auto', identity, protect: ['chat/send'] },
+});
+server.register('gs', methods, { access: 'public', protect: true });
+
+// in a handler
+const send = async ({ text }, context) => {
+  const { peer } = context.protection.endpoint;
+  if (!context.sealed || !peer) throw new Error('Sealed calls by key only');
+  return chat.post(peer.fingerprint, text);
+};
+
+const metacom = await Metacom.connect('wss://example.com/', {
+  protection: { trusted: ['sha-256:5d41...'], protect: ['gs', 'chat/send'] },
+});
+const upload = metacom.createStream('photo', size, { protect: true });
+const download = metacom.createReadable({ protect: true });
+```
+
+- A selected call goes sealed with its reply, cancel and errors; a selected
+  event, and a stream with `protect` (`createStream`, `createReadable`,
+  `createBlobUploader`), go sealed with every packet and chunk. A call
+  made while the session is negotiated waits for it, in order with the rest.
+  Nothing protected is ever written unsealed: without a session it fails
+  with `EPROTECTION` before anything is written, also when a call queued
+  offline is flushed into a connection without one.
+- `context.sealed` is true when the call arrived sealed in the session of
+  its connection, so `context.protection.endpoint.peer` made it: authorize
+  by that key only such calls. A stream from `context.createStream` is sealed
+  when its call was, and `context.getStream` in a sealed call throws
+  `EPROTECTION` for a stream whose init did not arrive sealed in the same
+  session (or that this side did not create protected); a request to
+  protect a stream is never taken as proof that it was. On a link inside the
+  process or the origin nothing is sealed and `sealed` is false.
+- `register(unit, methods, { protect: true })` on a `Server`, router, proxy
+  or RTC host, or a method in the server's selection, never runs for an
+  unsealed call over a network link: it is answered `EPROTECTION`. Over a
+  local port it runs. `client.emit` of a selected event without a session
+  throws `EPROTECTION`, and so does any event of a server that requires a
+  session before there is one.
+- Once a session breaks or ends, its connection writes nothing more in the
+  clear: a reply that comes late is dropped with the connection.
+- Closing is not sealed: a party on the path can withhold the last packets
+  and close, which looks like a normal close. A stream cut short fails on its
+  size; an application that must not miss the last events counts them.
+- `protect: '*'` seals every packet and chunk (`sealing: 'all'`), and a
+  session that seals all makes `ordinary` `endpoint`; a responder agrees to
+  it whatever its own selection.
+- An unsealed packet that should have been sealed is dropped: a reply,
+  cancel, event, chunk or `terminate` of a sealed call or protected stream,
+  anything under `'*'`. The client reports each drop in `'error'` with
+  `EPROTECTION`; the call or stream goes on. A protected stream stays
+  known until the host lets it go, also when it stops early, and the ids
+  of the last 1,024 such streams are kept after that: a plain packet or
+  chunk for them is dropped, and what this side still writes for them,
+  like a `terminate` after its reader stopped, goes sealed.
+- In a session every binary chunk says its kind: after its stream id the
+  payload starts with `0x00` for a plain chunk, followed by the host's
+  bytes, or `0x01` for a sealed record. Each direction starts it with the
+  handshake message that shows the other end speaks it, the responder's
+  accept and the initiator's confirm, on both ends whatever comes of the
+  session, also when it arrives after a timeout; before it, and on a connection
+  without a session, a chunk is the host's bytes as before, so a peer
+  without sessions keeps working. The kind is read, never guessed from
+  what the link remembers: a record is opened in its place in the
+  sequence, and dropped when its stream is let go or unknown; a plain
+  chunk of a protected stream is dropped as unsealed; any other kind fails
+  the session with `ERECORD`. A plain chunk is plain whatever its bytes.
+  A sealed record that does not open (replayed on this or another
+  connection, reordered, cut out, from a parallel session, or tampered
+  with) fails the session with `ERECORD` and closes the connection, so a
+  protected stream it cut is aborted.
+- Stream ids must stay random (`createReadable` and `createStream` make
+  them): a plain init of a readable expected protected aborts it, so a
+  guessed id lets the path end a stream, never read or replace it.
+- A connection tracks at most 4,096 inbound protected streams the host has
+  not let go; past it the oldest ended one is only remembered among the
+  ended ids, and a peer with more streams still open is closed with alert
+  `limit`. A connection remembers at most 65,536 plain streams of the
+  peer, only so that their chunks need not wait for a record ahead that
+  might protect them; past it the oldest is forgotten, and its chunks stay
+  plain.
+- Records take their sequence numbers as they arrive and are delivered in
+  order. At most 256 of them, or 8 MiB, are being opened or wait opened for
+  delivery; the rest wait unopened. At most 256 MiB, counting 256 bytes for
+  each record, waits, past it the connection closes with alert `limit`. The
+  bound counts data as it arrived: the plaintext of the opened records, up
+  to 8 MiB more, is not counted. Where the transport can stop reading, as
+  the WebSocket server transport does, reading pauses while more than
+  16 MiB waits and resumes below 4 MiB, so a client uploading faster than
+  the server opens waits for `drain`. The server's heartbeat takes a
+  paused connection for alive and pings it again once reading resumes. A
+  browser, the WebSocket of Node.js, a WebRTC channel and a service worker
+  port can not stop reading: there the bound and the close remain.
+- Records are AES-256-GCM with keys of the current session only, one key
+  per direction, and a nonce from a strict sequence number. A key seals at
+  most 2^24 records; at the limit the connection closes and the next one
+  negotiates new keys.
+- A tab behind `MetacomProxy` marks its protected streams for the worker,
+  and the worker's upstream seals what its own selection covers; the mark
+  counts only from a local port. A router routes at most 1,024 streams of
+  one port, a tab or an RTC peer, through its upstream at once, uploads
+  and expected downloads, protected and plain; a new one past it is
+  refused with code 429 while the upstream and the other ports go on. An
+  upload stops counting once its end goes upstream; its route then only
+  passes server errors, takes no more chunks, and is kept for the last
+  1,024 finished uploads of its port. A link lets go a
+  stream of the peer that its own side terminates, so a download the
+  router terminates, for an id no port announced or that its port
+  cancelled, keeps no room in the upstream's tables. So one port can not
+  use up the stream bounds of the shared upstream: the RTC peers of one
+  host do not share a trust domain. Tabs of one origin
+  do, and several of them together can still open more than 4,096
+  protected streams and close the worker's upstream with alert `limit`
+  for every tab. A router keeps protection on the way:
+  what arrived sealed from an RTC peer goes sealed upstream, what arrived sealed
+  from upstream goes to a tab or sealed to an RTC peer; a port that can not
+  keep it is refused or, for events, skipped. What an RTC peer sent
+  unsealed is never sealed on the next hop: a call or stream the upstream
+  would seal, by its selection or under sealing all, is refused with
+  `EPROTECTION` before it is forwarded. `metacom.relay(packet, data,
+protect)` is that forwarding step for a custom router: `true` seals or
+  refuses, `false` lets the connection's selection decide (a local port),
+  `null` refuses what the connection would seal (unsealed network input).
 
 ## Helpers
 

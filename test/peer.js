@@ -137,3 +137,66 @@ test('Peer: isolated clients and upstream forwarding', async (t) => {
   clients[0].close();
   assert.equal(await clients[1].api.local.who(), 'two');
 });
+
+// Handler that records its call and waits until the call is aborted
+const watcher = () => {
+  const seen = { contexts: [], reasons: [] };
+  const run = async (args, context) => {
+    seen.contexts.push(context);
+    await new Promise((resolve) => {
+      context.signal.addEventListener('abort', resolve, { once: true });
+    });
+    seen.reasons.push(context.signal.reason);
+    return 'finished';
+  };
+  return { seen, run };
+};
+
+test('Peer: RTC caller cancel aborts the host handler', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const controller = new AbortController();
+  const call = client.api.test.run({}, { signal: controller.signal });
+  call.catch(() => {});
+  await delay(30);
+  assert.equal(seen.contexts[0].signal.aborted, false);
+  controller.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  await delay(30);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+});
+
+test('Peer: RTC caller close aborts the host handler', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const call = client.api.test.run();
+  await delay(30);
+  client.close();
+  await assert.rejects(call, { code: 'ECONNRESET' });
+  await delay(50);
+  assert.equal(seen.reasons[0].code, 'ECONNRESET');
+});

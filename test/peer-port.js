@@ -169,7 +169,7 @@ test('Port: close rejects pending calls from either end', async () => {
     right.on('close', () => closed.push('right'));
     const pending = [left.call('slow', 'run'), right.call('slow', 'run')];
     const rejections = pending.map((promise) =>
-      assert.rejects(promise, { message: 'Link closed' }),
+      assert.rejects(promise, { message: 'Link closed', code: 'ECONNRESET' }),
     );
     await wait(10);
     await pair[closer].close();
@@ -231,4 +231,162 @@ test('Port: worker_threads Worker as the other end', async () => {
   await peer.close();
   await worker.terminate();
   await exited;
+});
+
+test('Port: call options are validated', async () => {
+  const { left, right } = await openPair();
+  right.register('a', { b: () => 1 });
+  const invalid = [{ timeout: 0 }, { timeout: -1 }, { timeout: NaN }];
+  invalid.push({ timeout: '5' }, { signal: {} });
+  invalid.push({ timeout: 2 ** 31 }, { timeout: 1.5 });
+  for (const options of invalid) {
+    await assert.rejects(left.call('a', 'b', 0, options), TypeError);
+  }
+  const reason = new Error('before');
+  const signal = AbortSignal.abort(reason);
+  await assert.rejects(left.call('a', 'b', 0, { signal }), reason);
+  const controller = new AbortController();
+  const options = { timeout: 0, signal: controller.signal };
+  assert.equal(await left.call('a', 'b', 0, options), 1);
+  await left.close();
+  await right.close();
+});
+
+test('Port: abort rejects with the reason and signal timer code', async () => {
+  const { left, right } = await openPair();
+  right.register('slow', { run: () => wait(100) });
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  const call = left.call('slow', 'run', 0, options);
+  controller.abort(new Error('stop'));
+  await assert.rejects(call, { message: 'stop' });
+  const timed = left.call('slow', 'run', 0, { timeout: 10 });
+  await assert.rejects(timed, { code: 'ETIMEOUT' });
+  await left.close();
+  await right.close();
+});
+
+// Handler that records its call and waits until the call is aborted
+const watcher = () => {
+  const seen = { contexts: [], reasons: [] };
+  const run = async (args, context) => {
+    seen.contexts.push(context);
+    await new Promise((resolve) => {
+      context.signal.addEventListener('abort', resolve, { once: true });
+      if (args?.finish) setTimeout(resolve, args.finish);
+    });
+    seen.reasons.push(context.signal.reason);
+    return 'finished';
+  };
+  return { seen, run };
+};
+
+test('Port: cancel aborts the handler and sends no reply', async () => {
+  const { left, right } = await openPair();
+  const { seen, run } = watcher();
+  right.register('slow', { run });
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  const call = left.call('slow', 'run', {}, options);
+  await wait(20);
+  assert.equal(seen.contexts[0].signal.aborted, false);
+  assert.equal(seen.contexts[0].peer, right);
+  controller.abort(new Error('stop'));
+  await assert.rejects(call, { message: 'stop' });
+  await wait(20);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+  await left.close();
+  await right.close();
+});
+
+test('Port: timer cancels the call on the other end', async () => {
+  const { left, right } = await openPair();
+  const { seen, run } = watcher();
+  right.register('slow', { run });
+  const call = left.call('slow', 'run', {}, { timeout: 20 });
+  await assert.rejects(call, { code: 'ETIMEOUT' });
+  await wait(20);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+  await left.close();
+  await right.close();
+});
+
+test('Port: timeout 0 call is not cut by callTimeout', async () => {
+  const { left, right } = await openPair({ callTimeout: 20 });
+  const { seen, run } = watcher();
+  right.register('slow', { run });
+  const controller = new AbortController();
+  const options = { timeout: 0, signal: controller.signal };
+  const call = left.call('slow', 'run', { finish: 80 }, options);
+  assert.equal(await call, 'finished');
+  assert.equal(seen.reasons.length, 1);
+  assert.equal(seen.contexts[0].signal.aborted, false);
+  await left.close();
+  await right.close();
+});
+
+test('Port: late and unknown cancels change nothing', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const left = new MetacomPeer({ port: port1 });
+  const right = new MetacomPeer({ port: port2 });
+  await left.open();
+  await right.open();
+  const { seen, run } = watcher();
+  right.register('slow', { run });
+  const packets = [];
+  port1.on('message', (packet) => packets.push(packet));
+  const call = { type: 'call', id: 'x', method: 'slow/run', args: {} };
+  port1.postMessage({ ...call, args: { finish: 10 } });
+  await wait(60);
+  const count = packets.length;
+  port1.postMessage({ type: 'cancel', id: 'x' });
+  port1.postMessage({ type: 'cancel', id: 'unknown' });
+  await wait(30);
+  assert.equal(seen.contexts[0].signal.aborted, false);
+  assert.equal(packets.length, count);
+  assert.equal(packets.filter((packet) => packet.id === 'x').length, 1);
+  await left.close();
+  await right.close();
+});
+
+test('Port: duplicate active call id is answered 409', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const right = new MetacomPeer({ port: port2 });
+  await right.open();
+  const { seen, run } = watcher();
+  right.register('slow', { run });
+  const packets = [];
+  port1.on('message', (packet) => packets.push(packet));
+  const call = { type: 'call', id: 'x', method: 'slow/run', args: {} };
+  port1.postMessage(call);
+  port1.postMessage(call);
+  await wait(30);
+  assert.equal(seen.contexts.length, 1);
+  assert.equal(packets[0].error.code, 409);
+  port1.postMessage({ type: 'cancel', id: 'x' });
+  await wait(20);
+  assert.equal(packets.length, 1);
+  await right.close();
+  port1.close();
+});
+
+test('Port: close aborts the handlers of both ends', async () => {
+  for (const closer of ['left', 'right']) {
+    const pair = await openPair();
+    const { left, right } = pair;
+    const first = watcher();
+    const second = watcher();
+    left.register('slow', { run: first.run });
+    right.register('slow', { run: second.run });
+    const pending = [left.call('slow', 'run'), right.call('slow', 'run')];
+    const rejections = pending.map((call) =>
+      assert.rejects(call, { code: 'ECONNRESET' }),
+    );
+    await wait(20);
+    await pair[closer].close();
+    await Promise.all(rejections);
+    await wait(30);
+    assert.equal(first.seen.reasons[0].code, 'ECONNRESET');
+    assert.equal(second.seen.reasons[0].code, 'ECONNRESET');
+  }
 });

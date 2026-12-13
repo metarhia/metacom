@@ -299,10 +299,7 @@ test('MetacomProxy: rejects invalid packet from tab', async (t) => {
   tab.send({ type: 'unknown', id: 'id1' });
   await timers.setTimeout(DELIVERY_MS);
   assert.strictEqual(MockWebSocket.last.sent.length, sentBefore);
-  assert.deepStrictEqual(errors, [
-    'Packet structure error',
-    'Callback id1 not found',
-  ]);
+  assert.deepStrictEqual(errors, ['Packet structure error']);
 });
 
 test('MetacomProxy: reports connection status to tabs', async (t) => {
@@ -757,4 +754,96 @@ test('Metacom.create: callers share one Metacom over worker', () => {
   const second = Metacom.create(URL, { worker, callTimeout: 100 });
   ClientEventTransport.instance = null;
   assert.strictEqual(first, second);
+});
+
+// Server that never answers calls of the test unit, others as echo
+const silentServer = (socket, data) => {
+  const packet = JSON.parse(data);
+  if (packet.method === 'test/echo') return;
+  echoServer(socket, data);
+};
+
+const getPackets = (socket, type) => {
+  const packets = socket.sent.filter((data) => data.startsWith('{'));
+  return packets.map((data) => JSON.parse(data)).filter((p) => p.type === type);
+};
+
+test('MetacomProxy: tab abort cancels the call on the server', async (t) => {
+  const { connect } = await setup(t);
+  const tab = await connect('tab1');
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const controller = new AbortController();
+  const call = tab.api.test.echo({ order: 1 }, { signal: controller.signal });
+  await timers.setTimeout(DELIVERY_MS);
+  const [packet] = getCalls(MockWebSocket.last);
+  assert.equal(getPackets(MockWebSocket.last, 'cancel').length, 0);
+  controller.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  await timers.setTimeout(DELIVERY_MS);
+  const cancels = getPackets(MockWebSocket.last, 'cancel');
+  assert.deepStrictEqual(cancels, [{ type: 'cancel', id: packet.id }]);
+});
+
+test('MetacomProxy: another tab cannot cancel the call', async (t) => {
+  const { connect } = await setup(t);
+  const owner = await connect('tab1');
+  const other = await connect('tab2');
+  await owner.load('test');
+  MockWebSocket.respond = silentServer;
+  const call = owner.api.test.echo({ order: 1 });
+  call.catch(() => {});
+  await timers.setTimeout(DELIVERY_MS);
+  const [packet] = getCalls(MockWebSocket.last);
+  other.send({ type: 'cancel', id: packet.id });
+  await timers.setTimeout(DELIVERY_MS);
+  assert.equal(getPackets(MockWebSocket.last, 'cancel').length, 0);
+  const reply = { type: 'callback', id: packet.id, result: 'late' };
+  MockWebSocket.last.dispatchMessage(JSON.stringify(reply));
+  assert.strictEqual(await call, 'late');
+});
+
+test('MetacomProxy: timeout 0 call outlives the route lifetime', async (t) => {
+  const callTimeout = 40;
+  const { connect } = await setup(t, { callTimeout, sweepInterval: 10 });
+  const tab = await connect('tab1', { callTimeout });
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const controller = new AbortController();
+  const options = { timeout: 0, signal: controller.signal };
+  const call = tab.api.test.echo({ order: 1 }, options);
+  const short = tab.api.test.echo({ order: 2 });
+  await assert.rejects(short, { code: 'ETIMEOUT' });
+  await timers.setTimeout(callTimeout * 3);
+  const calls = getCalls(MockWebSocket.last);
+  assert.strictEqual(calls[0].timeout, 0);
+  const reply = { type: 'callback', id: calls[0].id, result: 'long' };
+  MockWebSocket.last.dispatchMessage(JSON.stringify(reply));
+  assert.strictEqual(await call, 'long');
+});
+
+test('MetacomProxy: upstream close answers sent calls 503', async (t) => {
+  const { connect } = await setup(t);
+  const tab = await connect('tab1');
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const call = tab.api.test.echo({ order: 1 });
+  await timers.setTimeout(DELIVERY_MS);
+  MockWebSocket.last.close();
+  await assert.rejects(call, { code: 503 });
+});
+
+test('MetacomProxy: a closed tab cancels its calls upstream', async (t) => {
+  const { connect } = await setup(t);
+  const tab = await connect('tab1');
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const call = tab.api.test.echo({ order: 1 });
+  call.catch(() => {});
+  await timers.setTimeout(DELIVERY_MS);
+  const [packet] = getCalls(MockWebSocket.last);
+  tab.close();
+  await timers.setTimeout(DELIVERY_MS);
+  const cancels = getPackets(MockWebSocket.last, 'cancel');
+  assert.deepStrictEqual(cancels, [{ type: 'cancel', id: packet.id }]);
 });

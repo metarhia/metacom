@@ -22,11 +22,20 @@ import {
 } from './metacom.js';
 import type {
   BlobUploader,
+  CallOptions,
   CallPacket,
+  CancelPacket,
+  EndpointIdentity,
+  EndpointKey,
   HostlessRegisterOptions,
   MetacomOptions,
+  MetacomPacket,
   Options,
   ParsedFrame,
+  PeerProtectionEvent,
+  Procedure,
+  Protection,
+  ProtectionPolicy,
   ProxyContext,
   ProxyHandler,
   Result,
@@ -109,10 +118,86 @@ type _StreamPacket = Assert<
   StreamPacket['type'] extends 'stream' ? true : false
 >;
 
+type _PacketErrorCode = Assert<
+  NonNullable<MetacomPacket['error']>['code'] extends number | string
+    ? string extends NonNullable<MetacomPacket['error']>['code']
+      ? true
+      : false
+    : false
+>;
+
+type _CancelPacket = Assert<
+  CancelPacket['type'] extends 'cancel' ? true : false
+>;
+
+type _ContextSignal = Assert<
+  Context['signal'] extends AbortSignal ? true : false
+>;
+
+type _CreateContext = Assert<
+  Client['createContext'] extends (signal?: AbortSignal) => Context
+    ? true
+    : false
+>;
+
+type _PeerCall = Assert<
+  MetacomPeer['call'] extends (
+    unit: string,
+    name: string,
+    args?: unknown,
+    options?: CallOptions,
+  ) => Promise<any>
+    ? true
+    : false
+>;
+
 type _CallPacket = Assert<CallPacket['type'] extends 'call' ? true : false>;
 
 type _TransportRegistry = Assert<
   TransportAdapter['capabilities'] extends TransportCapabilities ? true : false
+>;
+
+type _MetacomProtection = Assert<
+  Metacom['protection'] extends Protection ? true : false
+>;
+
+type _ClientProtection = Assert<
+  Client['protection'] extends Protection ? true : false
+>;
+
+type _ContextProtection = Assert<
+  Context['protection'] extends Protection | null ? true : false
+>;
+
+type _ProxyContextProtection = Assert<
+  ProxyContext['protection'] extends Protection ? true : false
+>;
+
+type _PeerProtection = Assert<
+  MetacomPeer['protection'] extends (peerId?: string) => Protection | null
+    ? true
+    : false
+>;
+
+type _ProtectionDerived = Assert<
+  Protection['ordinary'] extends 'local' | 'none' | 'hop' | 'endpoint'
+    ? true
+    : false
+>;
+
+type _PolicyVerify = Assert<
+  ProtectionPolicy['verify'] extends
+    ((peer: EndpointKey) => boolean | Promise<boolean>) | undefined
+    ? true
+    : false
+>;
+
+type _ProcedureContext = Assert<
+  Procedure['enter'] extends (context?: Context) => Promise<void>
+    ? Procedure['leave'] extends (context?: Context) => void
+      ? true
+      : false
+    : false
 >;
 
 // Runtime smoke imports (tree-shaking safe, never executed)
@@ -165,10 +250,83 @@ async function _usage(): Promise<void> {
   const uploader: BlobUploader = metacom.createBlobUploader(new Blob(['test']));
   await uploader.upload();
   await metacom.load('system');
+  metacom.on('protection', (protection) => {
+    const hop = protection.hops[0];
+    const isLocal = protection.ordinary === 'local' || hop.loopback;
+    void isLocal;
+  });
+  metacom.on('status', ({ connected, protection }) => {
+    void [connected, protection.endpoint.state];
+  });
   metacom.close();
+
+  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, [
+    'sign',
+    'verify',
+  ]);
+  const { publicKey, privateKey } = pair as CryptoKeyPair;
+  const identity: EndpointIdentity = { publicKey, privateKey };
+  const sign = (data: Uint8Array) =>
+    crypto.subtle.sign({ name: 'Ed25519' }, privateKey, data);
+  const remote: EndpointIdentity = { publicKey, sign, credential: { n: 1 } };
+  const strict = new Server(app, {
+    ...opts,
+    protection: { session: 'required', identity, requireKey: true },
+  });
+  void [strict, remote];
+  const secure = await Metacom.connect('wss://example.com', {
+    protection: {
+      encryption: 'required',
+      session: 'required',
+      trusted: ['sha-256:00'],
+      verify: async (peer) => peer.algorithm === 'Ed25519',
+      timeout: 5000,
+    },
+  });
+  const { endpoint } = secure.protection;
 }
 
 void _usage;
+
+type _ContextSealed = Assert<Context['sealed'] extends boolean ? true : false>;
+
+type _MetacomRelay = Assert<
+  Metacom['relay'] extends (
+    packet: MetacomPacket | null,
+    data: string | Uint8Array,
+    protect?: boolean,
+  ) => boolean
+    ? true
+    : false
+>;
+
+async function _protectionUsage(server: Server, metacom: Metacom) {
+  server.register(
+    'gs',
+    {
+      read: ({ id }: { id: string }, context) => {
+        if (!context.sealed) throw new Error('Sealed calls only');
+        const stream = context.getStream(id);
+        void stream;
+        return context.createStream('d', 1).id;
+      },
+    },
+    { access: 'public', protect: true },
+  );
+  const writable = metacom.createStream('u', 3, { protect: true });
+  const readable = metacom.createReadable({ protect: true });
+  const blob = metacom.createBlobUploader(new Blob(['x']), { protect: true });
+  void [writable.id, readable.id, blob.id];
+  const secure = await Metacom.connect('wss://example.com', {
+    protection: { trusted: ['sha-256:00'], protect: ['gs', 'chat/send'] },
+  });
+  const all = Metacom.create('ws://example.com', {
+    protection: { trusted: ['sha-256:00'], protect: '*' },
+  });
+  void [secure, all];
+}
+
+void _protectionUsage;
 
 async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
   const host = new MetacomPeer({
@@ -178,6 +336,7 @@ async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
       role: 'answerer',
       signaling,
     },
+    protection: { session: 'auto', identity: async () => null },
   });
   host.register('demo', {
     echo: (args, context) => {
@@ -189,6 +348,19 @@ async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
       stream.write(new Uint8Array([7]));
       stream.end();
     },
+  });
+  host.register(
+    'secure',
+    {
+      read: (args, context) => {
+        if (!context.sealed) throw new Error('Sealed calls only');
+        return context.createStream('bytes', 1).id;
+      },
+    },
+    { protect: true },
+  );
+  host.on('protection', (event: PeerProtectionEvent) => {
+    void event.protection.hops[0].fingerprints;
   });
   await host.open();
   const bridge = MetacomRtcBridge.attach(worker, {

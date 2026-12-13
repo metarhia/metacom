@@ -66,10 +66,10 @@ test('Client / calls', async (t) => {
     connection.on('message', async (raw) => {
       const packet = metautil.jsonParse(raw.toString()) || {};
       const { type, id, method } = packet;
+      if (type !== 'call') return;
       const route = method.split('/');
       const unit = route[0];
       const name = route[1];
-      if (type !== 'call') return;
       try {
         const result = await api[unit][name].handler();
         connection.send(JSON.stringify({ type: 'callback', id, result }));
@@ -186,25 +186,15 @@ test('Client / stale callback', async (t) => {
 
   t.after(() => void httpServer.close());
 
-  await t.test('throws on stale callback for unknown id', async () => {
+  await t.test('drops a late callback for an unknown id', async () => {
     const client = await Metacom.connect('ws://localhost:8010/');
-    const promise1 = new Promise((resolve) => {
-      client.once('error', (error) => {
-        assert.match(error.message, /Callback stale-id-not-in-calls not found/);
-        resolve(error);
-      });
-      client.on('error', () => {});
-    });
-    const promise2 = new Promise((resolve) => {
-      client.once('error', resolve);
-    });
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
     await client.load('test');
     const result = await client.api.test.test();
     assert.deepStrictEqual(result, { success: true });
-    const error = await promise1;
-    assert.match(error.message, /Callback stale-id-not-in-calls not found/);
-    const error2 = await promise2;
-    assert.match(error2.message, /Callback stale-id-not-in-calls not found/);
+    await timers.setTimeout(20);
+    assert.deepStrictEqual(errors, []);
     client.close();
   });
 });
@@ -412,10 +402,10 @@ test('Client / different ID generation strategies', async (t) => {
     connection.on('message', async (raw) => {
       const packet = metautil.jsonParse(raw.toString()) || {};
       const { type, id, method } = packet;
+      if (type !== 'call') return;
       const route = method.split('/');
       const unit = route[0];
       const name = route[1];
-      if (type !== 'call') return;
       try {
         const result = await api[unit][name].handler();
         connection.send(JSON.stringify({ type: 'callback', id, result }));
