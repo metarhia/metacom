@@ -50,6 +50,8 @@ const startServer = async (t, keys, session = 'auto') => {
   };
   const server = new Server({ console: logger }, settings);
   const state = { fenced: null, closing: null, connections: 0 };
+  state.described = '';
+  server.wsServer.on('connection', () => void state.connections++);
   server.register('test', {
     who: (args, context) => context.protection,
     bind: async ({ label, context: data }, context) => {
@@ -63,6 +65,23 @@ const startServer = async (t, keys, session = 'auto') => {
     sandboxed: async ({ label }, context) => {
       const data = vm.runInNewContext('new Uint8Array([1, 2, 3])');
       return hex(await context.exportBinding(label, data));
+    },
+    // Close, then ask again at once, after I/O and after a timer
+    closing: (args, context) => {
+      const during = codeOf(context.exportBinding(LABEL));
+      context.client.close();
+      state.described = context.protection.endpoint.state;
+      const inline = codeOf(context.exportBinding(LABEL));
+      const later = (schedule) =>
+        new Promise((resolve) => {
+          schedule(() => resolve(codeOf(context.exportBinding(LABEL))));
+        });
+      const asked = [during, inline, later(setImmediate)];
+      asked.push(later((fn) => setTimeout(fn, 0)));
+      Promise.all(asked).then((codes) => {
+        state.closing = codes;
+      });
+      return true;
     },
     fence: (args, context) => {
       const pending = codeOf(context.exportBinding(LABEL));
@@ -363,6 +382,122 @@ test('Binding: a session being torn down yields nothing', async (t) => {
   assert.equal((await closing.exportBinding(LABEL)).length, 32, 'reopened');
 });
 
+// close() stops the session before the transport reports the close
+test('Binding: a closed server client yields nothing', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const { port, state } = await startServer(t, keys);
+  const url = `ws://127.0.0.1:${port}/`;
+  const client = await connect(t, url, required(fingerprint));
+  client.api.test.closing().catch(noop);
+  await until(() => state.closing !== null);
+  const codes = ['EPROTECTION', 'EPROTECTION', 'EPROTECTION', 'EPROTECTION'];
+  assert.deepEqual(state.closing, codes, 'in flight, inline, I/O, timer');
+  assert.equal(state.described, 'off', 'no session right after close()');
+});
+
+test('Binding: a closed client describes no session', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const { port } = await startServer(t, keys);
+  const url = `ws://127.0.0.1:${port}/`;
+  const client = await connect(t, url, required(fingerprint));
+  const during = codeOf(client.exportBinding(LABEL));
+  client.close();
+  assert.equal(client.protection.endpoint.state, 'off');
+  assert.equal(client.active, false);
+  assert.equal(await during, 'EPROTECTION');
+  assert.equal(await codeOf(client.exportBinding(LABEL)), 'EPROTECTION');
+});
+
+// open() right after close() waits for the close and connects anew, in
+// every session mode: a new socket, a new session, a new binding
+test('Binding: close() then open() connects anew', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const { port, state } = await startServer(t, keys);
+  const url = `ws://127.0.0.1:${port}/`;
+  const policies = {
+    off: { session: 'off' },
+    auto: { session: 'auto', trusted: [fingerprint], protect: ['test'] },
+    required: required(fingerprint),
+  };
+  for (const [mode, protection] of Object.entries(policies)) {
+    const client = await connect(t, url, protection);
+    const hasSession = mode !== 'off';
+    const isEstablished = () =>
+      client.protection.endpoint.state === 'established';
+    if (hasSession) await until(isEstablished);
+    const old = hasSession ? hex(await client.exportBinding(LABEL)) : '';
+    const oldId = client.protection.endpoint.id;
+    const pending = codeOf(client.exportBinding(LABEL));
+    const before = state.connections;
+    client.close();
+    await client.open();
+    assert.equal(state.connections, before + 1, `${mode}: a new socket`);
+    assert.equal(client.active, true, mode);
+    assert.equal(await pending, 'EPROTECTION', `${mode}: old one in flight`);
+    if (hasSession) await until(isEstablished);
+    assert.equal(
+      await client.api.test.bind({ label: LABEL }).then(
+        (seen) => seen.context ?? seen.error,
+        (error) => error.code,
+      ),
+      hasSession ? hex(await client.exportBinding(LABEL)) : 'EPROTECTION',
+    );
+    if (!hasSession) {
+      assert.equal(client.protection.endpoint.state, 'off', mode);
+      continue;
+    }
+    const { endpoint } = client.protection;
+    assert.equal(endpoint.state, 'established', mode);
+    assert.notEqual(endpoint.id, oldId, `${mode}: a new session`);
+    assert.notEqual(hex(await client.exportBinding(LABEL)), old, mode);
+  }
+});
+
+test('Binding: close() then open() over HTTP and from a tab', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const { port } = await startServer(t, keys);
+  const http = Metacom.create(`http://127.0.0.1:${port}/api`);
+  t.after(() => http.close());
+  await http.open();
+  await http.load('test');
+  http.close();
+  await http.open();
+  assert.equal(http.active, true);
+  assert.equal((await http.api.test.who()).hops[0].link, 'http');
+
+  const url = `ws://127.0.0.1:${port}`;
+  const listeners = [];
+  globalThis.self = {
+    location: { protocol: 'http:', host: `127.0.0.1:${port}` },
+    addEventListener(type, listener) {
+      listeners.push({ type, listener });
+    },
+  };
+  const proxy = new MetacomProxy({ url, protection: required(fingerprint) });
+  t.after(() => {
+    proxy.close();
+    delete globalThis.self;
+  });
+  await proxy.open();
+  const postMessage = (data, ports = []) => {
+    const event = { data, ports, source: { id: 'tab' } };
+    for (const { listener } of listeners) listener(event);
+  };
+  const tab = new Metacom(url, new ClientEventTransport(url), {
+    worker: { postMessage },
+  });
+  t.after(() => tab.close());
+  await tab.open();
+  await tab.load('test');
+  tab.close();
+  await tab.open();
+  assert.equal(tab.active, true);
+  await until(() => tab.protection.endpoint.state === 'established');
+  const seen = await tab.api.test.who();
+  assert.equal(seen.endpoint.state, 'established');
+  assert.equal(await codeOf(tab.exportBinding(LABEL)), 'EPROTECTION');
+});
+
 test('Binding: descriptions and tabs never carry it', async (t) => {
   const { keys, fingerprint } = await createKeys();
   const { port } = await startServer(t, keys);
@@ -408,7 +543,12 @@ test('Binding: descriptions and tabs never carry it', async (t) => {
   const seen = await tab.api.test.who();
   assert.equal(seen.endpoint.state, 'established');
   const isState = (state) => (item) => item.endpoint.state === state;
+  const closed = new Promise((resolve) => {
+    upstream.once('close', resolve);
+  });
   upstream.close();
+  assert.ok(events.some(isState('off')), 'no session once closed');
+  await closed;
   await upstream.open();
   await until(() => events.some(isState('established')));
   const ready = posted.find((message) => message?.type === 'metacom:ready');

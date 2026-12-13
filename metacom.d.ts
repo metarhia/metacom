@@ -432,6 +432,8 @@ export class Metacom extends Emitter {
   // 32 bytes both ends of the established endpoint session derive for an
   // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
   // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  // EPROTECTION without a session of its own, from close() or the start of
+  // the session's teardown on, and when the session ends meanwhile
   exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
 
   constructor(
@@ -439,7 +441,11 @@ export class Metacom extends Emitter {
     transport: ClientTransport,
     options?: MetacomOptions,
   );
+  // After close(), waits for the transport to close (at most 1 s for a
+  // WebSocket peer that does not answer), then connects anew; rejects with
+  // 'Connection closed' when close() is called before it connects
   open(): Promise<void>;
+  // Ends the endpoint session at once, then closes the transport
   close(): void;
   load(...units: Array<string>): Promise<void>;
   getStream(id: string): MetaReadable;
@@ -881,6 +887,8 @@ export class Client extends Emitter {
   // 32 bytes both ends of the established endpoint session derive for an
   // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
   // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  // EPROTECTION without a session, from close() or the start of its
+  // teardown on, and when it ends meanwhile
   exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
   session: Session | null;
   streams: Map<string, MetaReadable | MetaWritable>;
@@ -918,6 +926,7 @@ export class Client extends Emitter {
   finalizeSession(): boolean;
   startSession(token: string, data?: object): boolean;
   restoreSession(token: string): boolean;
+  // Ends the endpoint session at once, then closes the transport
   close(): void;
   destroy(): void;
 }

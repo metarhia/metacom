@@ -764,6 +764,17 @@ attacker on the path can always stop a connection; a failure never falls
 back to an unprotected one. `endpoint.id` is the same on both ends and may
 be shown to users to compare.
 
+`close()`, on a client or on a server `Client`, ends the endpoint session at
+once: the description has no session from then on and nothing more is
+received, even while the transport is still closing. An `open()` right
+after `close()` waits until the transport has closed and then connects
+anew, with a new session; `active` is `false` in between. A WebSocket peer
+that does not answer the close frame within 1 second is let go then: the
+close is reported once, calls routed over it fail, and the old socket's late
+events reach no later connection. `close()` while the WebSocket connects, or
+while the client identity is checked, rejects the pending `open()` with
+`Connection closed`, whatever the session mode.
+
 ### Binding application data to the session
 
 The side that holds a connection's endpoint session can derive bytes that
@@ -789,6 +800,10 @@ const expected = await context.exportBinding('app/login', challengeBytes);
 - Without an established session it rejects with `EPROTECTION`: the
   session is off, pending, unavailable or failed, the link is HTTP or local,
   or the connection is a tab behind `MetacomProxy`, whose session belongs to
+  the worker. It also rejects from the moment the session's teardown
+  begins (`close()`, a limit or an overflow), before the transport reports
+  the close, and when the session ends while the bytes are derived, so they
+  never stand for a session that is gone.
 - The bytes are HKDF-SHA-256 from the session's exporter secret, with an
   empty salt and as info the 4-byte length-prefixed fields
   `'metacom/1 export'`, `label` and `context`. The exporter secret is a

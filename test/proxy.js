@@ -22,6 +22,12 @@ class MockWebSocket {
     else this.listeners.set(type, [listener]);
   }
 
+  removeEventListener(type, listener) {
+    const listeners = this.listeners.get(type) || [];
+    const index = listeners.indexOf(listener);
+    if (index !== -1) listeners.splice(index, 1);
+  }
+
   emit(type, payload) {
     const listeners = this.listeners.get(type) || [];
     for (const listener of listeners) listener(payload);
