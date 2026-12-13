@@ -7,6 +7,7 @@ const { createPolicy, keyFingerprint } = require('../lib/policy.js');
 const session = require('../lib/session.js');
 const { EndpointSession, signTranscript, frameFields } = session;
 const { encodeBase64url, decodeBase64url, deriveBytes } = session;
+const { readExport, exportBytes } = session;
 const { readAlert, createAlert, MAX_HANDSHAKE_LENGTH } = session;
 
 const { subtle } = globalThis.crypto;
@@ -112,6 +113,10 @@ test('Session: both sides agree and keys pair by direction', async () => {
   const right = responder.result;
   assert.equal(left.id, right.id);
   assert.equal(decodeBase64url(left.id).length, 16);
+  const input = readExport('test/label');
+  const leftBytes = await exportBytes(left.exporter, input);
+  assert.deepEqual(leftBytes, await exportBytes(right.exporter, input));
+  assert.equal(leftBytes.length, 32);
   assert.equal(left.sealing, 'selected');
   assert.equal(left.audience, 'wss://example.com');
   assert.equal(right.audience, 'wss://example.com');
@@ -136,6 +141,10 @@ test('Session: fresh shares give fresh sessions', async () => {
   const second = await setup({ serverKeys: first.server });
   await handshake(second);
   assert.notEqual(first.initiator.result.id, second.initiator.result.id);
+  const input = readExport('test/label');
+  const a = await exportBytes(first.initiator.result.exporter, input);
+  const b = await exportBytes(second.initiator.result.exporter, input);
+  assert.notDeepEqual(a, b);
 });
 
 test('Session: ECDSA P-256 identities on both sides', async () => {

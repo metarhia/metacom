@@ -65,6 +65,19 @@ const equalBytes = (actual, expected) => {
   throw new Error('Browser stream bytes differ');
 };
 
+const toHex = (bytes) =>
+  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+
+// The same label and context, derived here by the browser and on the
+// server from the two ends of one session
+const exchangeBinding = async (metacom) => {
+  const label = 'test/browser';
+  const data = new Uint8Array([1, 2, 3, 250]);
+  const own = toHex(await metacom.exportBinding(label, data));
+  const server = await metacom.api.test.bind({ label, data: toHex(data) });
+  return { own, server };
+};
+
 // A sealed call, then a protected upload and download, of unit `secure`
 const exerciseSealed = async (metacom) => {
   await metacom.load('secure');
@@ -163,6 +176,8 @@ globalThis.lab = {
       const own = JSON.parse(JSON.stringify(secure.protection));
       const sealed = await exerciseSealed(secure);
       const { active } = secure;
+      const binding = await exchangeBinding(secure);
+      return { reply, server, protection: own, active, sealed, binding };
     } finally {
       secure.close();
     }

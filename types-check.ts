@@ -284,11 +284,26 @@ async function _usage(): Promise<void> {
     },
   });
   const { endpoint } = secure.protection;
+  void [endpoint.id, endpoint.peer?.credential];
+  const challenge = new TextEncoder().encode('challenge');
+  const bound: Uint8Array = await secure.exportBinding('app/login', challenge);
+  void bound;
 }
 
 void _usage;
 
 type _ContextSealed = Assert<Context['sealed'] extends boolean ? true : false>;
+
+type ExportBinding = (
+  label: string,
+  context?: Uint8Array,
+) => Promise<Uint8Array>;
+type _ContextBinding = Assert<
+  Context['exportBinding'] extends ExportBinding ? true : false
+>;
+type _ClientBinding = Assert<
+  Client['exportBinding'] extends ExportBinding ? true : false
+>;
 
 type _MetacomRelay = Assert<
   Metacom['relay'] extends (

@@ -588,6 +588,7 @@ metacom.on('protection', (protection) => {}); // open, close, any change
     remote: null,                // server side: { address, port }
   }],
   endpoint: { state: 'off', code: '', role: '', sealing: '', peer: null,
+              audience: '', binding: 'none', id: '' },
   ordinary: 'hop',               // local, none, hop, endpoint
   selected: 'refused',           // local, endpoint, refused
   intermediaries: 'unknown',     // none, ciphertext, unknown
@@ -687,6 +688,7 @@ metacom.protection.endpoint;
 //   peer: { fingerprint: 'sha-256:5d41...', algorithm: 'Ed25519',
 //           verified: true, credential: { node: 'n1' } },
 //   audience: 'wss://example.com', binding: 'none',
+//   id: 'aF-lfJ9xHOBHMXG5Zo9Efw' }
 ```
 
 | Field        | Values                       | Meaning                                                                    |
@@ -760,6 +762,39 @@ code, and is not retried, not even when the browser comes back online,
 until the application calls `open()`, which applies the policy again. An
 attacker on the path can always stop a connection; a failure never falls
 back to an unprotected one. `endpoint.id` is the same on both ends and may
+be shown to users to compare.
+
+### Binding application data to the session
+
+The side that holds a connection's endpoint session can derive bytes that
+only the two ends of that session can compute, to bind application data,
+such as a signed login, to it:
+
+```js
+// Client, or a worker's upstream
+const bytes = await metacom.exportBinding('app/login', challengeBytes);
+
+// Server handler, for the connection of the call
+const expected = await context.exportBinding('app/login', challengeBytes);
+// context.client.exportBinding(label, context) is the same
+```
+
+- Both ends get the same 32 bytes for the same `label` and `context`.
+  Another label, another context or another session gives other bytes, so
+  a value relayed into a different session never matches there.
+- `label` is 1 to 64 visible ASCII characters, no spaces (0x21 to 0x7E);
+  the `metacom/` prefix is reserved. `context` is an optional `Uint8Array`
+  (or `Buffer`, from any realm) of at most 1024 bytes; an absent context is
+  the same as an empty one. Anything else rejects with a `TypeError`.
+- Without an established session it rejects with `EPROTECTION`: the
+  session is off, pending, unavailable or failed, the link is HTTP or local,
+  or the connection is a tab behind `MetacomProxy`, whose session belongs to
+- The bytes are HKDF-SHA-256 from the session's exporter secret, with an
+  empty salt and as info the 4-byte length-prefixed fields
+  `'metacom/1 export'`, `label` and `context`. The exporter secret is a
+  non-extractable key inside the session and appears in no description,
+  event or message to tabs. One label's bytes reveal nothing about another
+  label's, but treat them as secret if the application uses them as a key.
 
 ### Sealed traffic
 

@@ -429,6 +429,10 @@ export class Metacom extends Emitter {
   readonly active: boolean;
   // Facts about the path of this connection, also while it is closed
   readonly protection: Protection;
+  // 32 bytes both ends of the established endpoint session derive for an
+  // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
+  // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
 
   constructor(
     url: string,
@@ -874,6 +878,10 @@ export class Client extends Emitter {
   readonly connection: WebSocketPeerInfo | null;
   // Facts about the link of this client, fixed for the connection
   readonly protection: Protection;
+  // 32 bytes both ends of the established endpoint session derive for an
+  // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
+  // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
   session: Session | null;
   streams: Map<string, MetaReadable | MetaWritable>;
   calls: Map<string, AbortController>;
@@ -1027,6 +1035,8 @@ export class Context {
   // protection.endpoint.peer made it: the basis for authorization by key.
   // False on a local link, where protection.selected is 'local'
   readonly sealed: boolean;
+  // The client's exportBinding; EPROTECTION for a context without a client
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
   constructor(client: Client, signal?: AbortSignal, sealed?: boolean);
   // Sealed when the call was
   createStream(name: string, size: number, id?: string): MetaWritable;

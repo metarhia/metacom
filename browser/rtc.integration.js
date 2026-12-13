@@ -74,6 +74,13 @@ const startSecureServer = async (keys) => {
   server.register('test', {
     hello: ({ name }) => `Hello, ${name}`,
     who: (args, context) => context.protection,
+    bind: async ({ label, data }, context) => {
+      const bytes = await context.exportBinding(
+        label,
+        Buffer.from(data, 'hex'),
+      );
+      return Buffer.from(bytes).toString('hex');
+    },
   });
   server.register('secure', secureMethods, { protect: true });
   await server.listen();
@@ -577,6 +584,10 @@ test(
       assert.equal(result.server.endpoint.state, 'established');
       assert.equal(result.server.endpoint.role, 'responder');
       assert.equal(result.server.endpoint.id, endpoint.id);
+      assert.equal(Object.hasOwn(result.server.endpoint, 'exporter'), false);
+      assert.equal(Object.hasOwn(endpoint, 'exporter'), false);
+      assert.match(result.binding.own, /^[0-9a-f]{64}$/);
+      assert.equal(result.binding.own, result.binding.server);
       assert.deepEqual(result.sealed, expectedSealed);
     });
 

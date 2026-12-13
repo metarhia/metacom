@@ -211,6 +211,8 @@ test('Session: calls, cancel, events and streams run in it', async (t) => {
   assert.equal(seen.endpoint.role, 'responder');
   assert.equal(seen.endpoint.peer, null);
   assert.equal(seen.endpoint.id, endpoint.id);
+  assert.equal(Object.hasOwn(seen.endpoint, 'exporter'), false);
+  assert.equal(Object.hasOwn(endpoint, 'exporter'), false);
   assert.deepEqual(state.contexts[0].protection, seen);
 
   const controller = new AbortController();
@@ -346,6 +348,11 @@ const expectFailure = async (t, client, relay, state, code) => {
   assert.equal(endpoint.state, 'failed');
   assert.equal(endpoint.code, code);
   assert.equal(endpoint.peer, null);
+  assert.equal(Object.hasOwn(endpoint, 'exporter'), false);
+  await assert.rejects(
+    client.exportBinding('test/x'),
+    expectCode('EPROTECTION'),
+  );
   assert.equal(client.protection.selected, 'refused');
   await until(() => !relay.active);
   const count = state.connections;

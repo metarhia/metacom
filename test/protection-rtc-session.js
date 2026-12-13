@@ -107,6 +107,7 @@ test('RTC session: bound to both DTLS certificates', async (t) => {
   await client.load('test');
   const context = await client.api.test.who();
   assert.equal(context.endpoint.state, 'established');
+  assert.equal(Object.hasOwn(context.endpoint, 'exporter'), false);
 });
 
 test('RTC session: the host attaches a peer only after it', async (t) => {
