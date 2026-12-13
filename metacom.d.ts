@@ -308,6 +308,14 @@ export interface ProxyContext {
   createStream(name: string, size: number, id?: string): MetaWritable;
 }
 
+// Removes the methods of one register call that are still its own
+export type Unregister = () => void;
+
+// Router and peer have no sessions: any access but public is a TypeError
+export interface HostlessRegisterOptions {
+  access?: 'public';
+}
+
 export type ProxyHandler = (
   args: any,
   context: ProxyContext,
@@ -342,7 +350,11 @@ export class MetacomRouter extends Emitter {
   open(): Promise<void>;
   replaceUpstream(server: Metacom): void;
   close(): void;
-  register(unit: string, methods: Record<string, ProxyHandler>): void;
+  register(
+    unit: string,
+    methods: Record<string, ProxyHandler>,
+    options?: HostlessRegisterOptions,
+  ): Unregister;
   broadcast(name: string, data?: unknown): void;
   attach(
     port: MessagePort,
@@ -396,7 +408,8 @@ export class MetacomPeer extends Emitter {
   register(
     unit: string,
     methods: Record<string, ProxyHandler | PeerPortHandler>,
-  ): void;
+    options?: HostlessRegisterOptions,
+  ): Unregister;
   open(): Promise<void>;
   close(): void;
   broadcast(name: string, data?: unknown): void;
@@ -677,8 +690,8 @@ export class Server extends Emitter {
   register(
     unit: string,
     methods: Record<string, ServerHandler>,
+  ): Unregister;
     options?: { access?: string },
-  ): void;
   listen(): Promise<Server>;
   close(): Promise<void>;
   on(name: 'request', listener: (request: ServerRequest) => void): void;

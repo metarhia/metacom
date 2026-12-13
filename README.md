@@ -56,6 +56,22 @@ Registered units are `public` unless `access` is given; a method registered
 with a name the application also has shadows the application one.
 `isApiPath(url)` tells metacom paths from the rest.
 
+`register` on `Server`, `MetacomRouter` (so `MetacomProxy`), and `MetacomPeer`
+returns `unregister()`. It removes the methods of that call, only while the
+stored method is still its own, and drops an empty unit. A newer registration
+of the same name survives the removal of an older one, and calling it again
+does nothing. Introspection reads the same registry, so a removed method
+disappears from it. Calls already running keep their handler; stopping them is
+up to the service that owns the unit. Hosts without sessions (`MetacomRouter`,
+`MetacomProxy`, `MetacomPeer`) accept `access` `'public'` or none and throw a
+`TypeError` for any other value, so a method is never exposed more widely than
+the host can check.
+
+```js
+const unregister = server.register('chat', { send });
+unregister(); // `chat/send` answers 404 again
+```
+
 ## Listener
 
 `Listener` takes one port and tells protocols apart by the first bytes. TLS

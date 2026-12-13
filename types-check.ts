@@ -23,6 +23,7 @@ import {
 import type {
   BlobUploader,
   CallPacket,
+  HostlessRegisterOptions,
   MetacomOptions,
   Options,
   ParsedFrame,
@@ -33,6 +34,7 @@ import type {
   TransportAdapter,
   TransportCapabilities,
   RtcSignaling,
+  Unregister,
 } from './metacom.js';
 
 type Assert<T extends true> = T;
@@ -73,9 +75,18 @@ type _ProxyRegister = Assert<
   MetacomProxy['register'] extends (
     unit: string,
     methods: Record<string, ProxyHandler>,
-  ) => void
+    options?: HostlessRegisterOptions,
+  ) => Unregister
     ? true
     : false
+>;
+
+type _ServerRegister = Assert<
+  ReturnType<Server['register']> extends Unregister ? true : false
+>;
+
+type _PeerRegister = Assert<
+  ReturnType<MetacomPeer['register']> extends Unregister ? true : false
 >;
 
 type _ProxyContextServer = Assert<

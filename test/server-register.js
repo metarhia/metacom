@@ -1,5 +1,6 @@
 'use strict';
 
+const timers = require('node:timers/promises');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -105,4 +106,22 @@ test('Server: frozen event data is serialized once for clients', async (t) => {
   for (const client of subscribers) client.emit('feed/item', data);
   assert.deepEqual(await Promise.all(received), [{ value: 1 }, { value: 1 }]);
   assert.equal(reads, 1);
+});
+
+test('Server: HTTP client lives until the response is closed', async (t) => {
+  const { server, port } = await start(t);
+  const events = [];
+  server.register('slow', {
+    run: async (args, context) => {
+      context.client.on('close', () => events.push('close'));
+      await timers.setTimeout(100);
+      events.push('handled');
+      return 'done';
+    },
+  });
+  const url = `http://127.0.0.1:${port}/api/slow/run`;
+  const response = await fetch(url, { method: 'POST', body: '{}' });
+  const packet = await response.json();
+  assert.equal(packet.result, 'done');
+  assert.deepEqual(events, ['handled', 'close']);
 });
