@@ -1,113 +1,81 @@
 'use strict';
 
-// RTC peers of one host share its upstream but not a trust domain: one
-// peer's streams never take the upstream away from the others
+// Each tab has a stream quota on its worker's shared server connection.
 
 const { test } = require('node:test');
 const { randomUUID } = require('node:crypto');
 const assert = require('node:assert/strict');
 
 const { Metacom } = require('../lib/metacom.js');
-const { ClientRtcTransport } = require('../lib/client.js');
-const { chunkEncode, chunkDecode } = require('../lib/chunks-node.js');
-const { MetacomPeer } = require('../lib/peer.js');
+const { ProtectedLink } = require('../lib/link.js');
+const { ClientEventTransport } = require('../lib/client.js');
+const { chunkEncode } = require('../lib/chunks-node.js');
+const { MetacomProxy } = require('../lib/proxy.js');
 const { until } = require('./helpers/until.js');
 const sealed = require('./helpers/sealed.js');
-const rtc = require('./helpers/rtc.js');
-
-const { createKeys, startServer, responder, initiator, identityOf } = sealed;
-const { RtcMockPeer, rtcSignals } = rtc;
-
-globalThis.RTCPeerConnection = RtcMockPeer;
+const { createKeys, startServer, responder, initiator } = sealed;
 
 const PORT_STREAMS = 1024;
 const LONG_CALLS = { callTimeout: 60000 };
 // Starts with the byte that marks a sealed chunk
 const MARKED = new Uint8Array(64 * 1024).fill(1);
 
-const target = (signaling, localId, peerId, role) => ({
-  localId,
-  peerId,
-  role,
-  signaling,
-  handshakeTimeout: 2000,
-});
-
-// RTC host with peers honest and evil, its other units on a server
-const startHost = async (t, protect = ['secure'], others = []) => {
+const startWorker = async (t, protect = ['secure']) => {
   const { keys, fingerprint } = await createKeys();
   const server = await startServer(t, responder(keys));
   const url = `ws://127.0.0.1:${server.port}/`;
-  const upstream = Metacom.create(url, {
+  const previous = globalThis.self;
+  const scope = new EventTarget();
+  globalThis.self = scope;
+  t.after(() => {
+    globalThis.self = previous;
+  });
+  const worker = {
+    postMessage(data, ports = []) {
+      scope.dispatchEvent(new MessageEvent('message', { data, ports }));
+    },
+  };
+  const proxy = new MetacomProxy({
+    url,
+    localStreams: true,
     protection: initiator(fingerprint, { protect }),
     ...LONG_CALLS,
   });
-  t.after(() => upstream.close());
-  await upstream.open();
+  t.after(() => proxy.close());
+  await proxy.open();
+  const upstream = proxy.server;
   const state = () => upstream.protection.endpoint.state;
   await until(() => state() === 'established');
-  const hostKeys = await createKeys();
-  const signaling = rtcSignals();
-  const peers = ['honest', 'evil', ...others];
-  const host = new MetacomPeer({
-    rtc: peers.map((id) => target(signaling, 'host', id, 'answerer')),
-    protection: { session: 'auto', identity: identityOf(hostKeys.keys) },
-    upstream,
-  });
-  t.after(() => host.close());
-  await host.open();
-  const connect = async (id) => {
-    const policy = initiator(hostKeys.fingerprint, { protect: ['secure'] });
-    const client = Metacom.create(`rtc-${id}`, {
-      transport: 'webrtc',
-      rtc: target(signaling, id, 'host', 'offerer'),
-      protection: policy,
-      ...LONG_CALLS,
-    });
-    t.after(() => client.close());
-    await client.open();
-    await client.load('secure', 'open');
-    await until(() => client.protection.endpoint.state === 'established');
-    return client;
+  const connect = async () => {
+    const transport = new ClientEventTransport(url);
+    const tab = new Metacom(url, transport, { worker, ...LONG_CALLS });
+    t.after(() => tab.close());
+    await tab.open();
+    await tab.load('secure', 'open');
+    return tab;
   };
-  const honest = await connect('honest');
-  const evil = await connect('evil');
-  return { server, upstream, honest, evil, state, signaling };
+  const tab = await connect();
+  return { server, upstream, tab, connect, state, worker, url };
 };
 
-// Thousands of streams take long on a loaded machine
-const REFUSALS_MS = 120000;
-
-// Streams of a peer with a first chunk, so the host forwards them, never
-// ended, the refusals they got, and a wait for a number of refusals
-const openMany = (client, count, protect) => {
+// A first chunk forwards the stream to the server. Leave each upload open
+// until the port reaches its share or the upstream refuses the upload.
+const openMany = async (client, count, protect, expected, code) => {
   const refusals = [];
-  const waiters = new Set();
-  const onError = (error) => {
-    refusals.push(error.code);
-    for (const waiter of waiters) if (waiter()) waiters.delete(waiter);
-  };
   for (let i = 0; i < count; i++) {
     const writable = client.createStream('e', 2, { protect });
-    writable.on('error', onError);
+    writable.on('error', (error) => refusals.push([i, error.code]));
     writable.write(MARKED.subarray(0, 1));
   }
-  const refused = (expected) =>
-    new Promise((resolve, reject) => {
-      const check = () => {
-        if (refusals.length < expected) return false;
-        resolve();
-        return true;
-      };
-      if (check()) return;
-      waiters.add(check);
-      const fail = () => reject(new Error(`${refusals.length} refused`));
-      setTimeout(fail, REFUSALS_MS).unref();
-    });
-  return { refusals, refused };
+  await until(() => refusals.length >= expected);
+  assert.equal(refusals.length, expected);
+  for (const [index, failure] of refusals) {
+    assert.ok(index >= count - expected);
+    assert.equal(failure, code);
+  }
 };
 
-// The host forwards an upload from its first chunk on, the call follows
+// The worker forwards an upload from its first chunk on, the call follows
 const upload = async (client, protect) => {
   const count = 16;
   const writable = client.createStream('u', count * MARKED.length, {
@@ -123,66 +91,105 @@ const upload = async (client, protect) => {
   assert.equal(await counting, count * MARKED.length);
 };
 
-test('Ports: plain streams of one peer leave another its upload', async (t) => {
-  const { upstream, honest, evil, state } = await startHost(t);
-  const writable = honest.createStream('u', 2 * MARKED.length, {
-    protect: false,
-  });
+test('Ports: a full tab quota lets another tab finish uploading', async (t) => {
+  const { upstream, tab, connect, state } = await startWorker(t);
+  const other = await connect();
+  const writable = tab.createStream('u', 2 * MARKED.length);
   writable.write(MARKED);
-  const counting = honest.api.open.count({ id: writable.id });
-  const extra = 100;
-  const { refusals, refused } = openMany(evil, PORT_STREAMS + extra, false);
-  await refused(extra);
-  assert.ok(refusals.every((code) => code === 429));
+  const counting = tab.api.open.count({ id: writable.id });
+  await openMany(other, PORT_STREAMS + 1, false, 1, 429);
   writable.write(MARKED);
   writable.end();
   assert.equal(await counting, 2 * MARKED.length);
   assert.equal(state(), 'established');
   assert.equal(upstream.active, true);
-  await upload(honest, false);
+  await upload(tab, false);
 });
 
-test('Ports: protected streams of one peer keep the upstream', async (t) => {
-  const { upstream, honest, evil, state } = await startHost(t);
-  const count = 4097;
-  const { refusals, refused } = openMany(evil, count, true);
-  await refused(count - PORT_STREAMS);
-  assert.ok(refusals.every((code) => code === 429));
-  // What the host refused it let go: the peer's own connection stays
-  assert.equal(evil.active, true);
-  await upload(honest, true);
-  await upload(honest, false);
+test('Ports: protected streams have a quota per tab', async (t) => {
+  const { upstream, tab, connect, state } = await startWorker(t);
+  const other = await connect();
+  await openMany(other, PORT_STREAMS + 1, true, 1, 429);
+  assert.equal(other.active, true);
+  await upload(tab, true);
+  await upload(tab, false);
   assert.equal(state(), 'established');
   assert.equal(upstream.active, true);
-  assert.equal((await honest.api.secure.echo({})).sealed, true);
+  assert.equal((await tab.api.secure.echo({})).sealed, true);
+});
+
+test('Ports: cancelled downloads reserve no upstream records', async (t) => {
+  const { tab, connect, upstream } = await startWorker(t);
+  const other = await connect();
+  const expect = t.mock.method(ProtectedLink.prototype, 'expect');
+  for (let i = 0; i < 50; i++) {
+    const readable = tab.createReadable({ protect: true });
+    await readable.terminate();
+  }
+  await tab.api.secure.echo({});
+  tab.close();
+  assert.equal(expect.mock.callCount(), 0);
+  const readable = other.createReadable({ protect: true });
+  const id = readable.id;
+  await other.api.secure.download({ id, text: 'still connected' });
+  assert.equal(await (await readable.toBlob()).text(), 'still connected');
+  assert.equal(upstream.active, true);
+});
+
+test('Ports: a protected reservation refuses a plain download', async (t) => {
+  const { tab } = await startWorker(t);
+  const readable = tab.createReadable({ protect: true });
+  const refused = assert.rejects(readable.toBlob(), { code: 'EPROTECTION' });
+  await tab.api.open.download({ id: readable.id, text: 'plain' });
+  await refused;
+});
+
+test('Ports: closing one tab cancels only its calls', async (t) => {
+  const { server, tab, connect } = await startWorker(t);
+  const other = await connect();
+  const { state } = server;
+  const pending = tab.api.secure.wait();
+  await until(() => state.contexts.length === 1);
+  const controller = new AbortController();
+  const waiting = other.api.secure.wait({}, { signal: controller.signal });
+  await until(() => state.contexts.length === 2);
+  tab.close();
+  await assert.rejects(pending, { code: 'ECONNRESET' });
+  await until(() => state.aborted.length > 0);
+  assert.deepEqual(state.aborted, ['ECANCELED']);
+  assert.equal(state.contexts[0].signal.aborted, true);
+  assert.equal(state.contexts[1].signal.aborted, false);
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  await until(() => state.aborted.length === 2);
+  assert.equal((await other.api.secure.echo({})).sealed, true);
+  assert.equal(state.connections, 1);
 });
 
 test('Ports: uploads during an upstream outage leave no share', async (t) => {
-  const { upstream, honest, state } = await startHost(t);
+  const { upstream, tab, state } = await startWorker(t);
   upstream.close();
   await until(() => !upstream.active);
-  const { refusals, refused } = openMany(honest, PORT_STREAMS, false);
-  await refused(PORT_STREAMS);
-  assert.ok(refusals.every((code) => code === 503));
+  await openMany(tab, PORT_STREAMS, false, PORT_STREAMS, 503);
   await upstream.open();
   await until(() => state() === 'established');
-  await upload(honest, false);
-  await upload(honest, true);
+  await upload(tab, false);
+  await upload(tab, true);
 });
 
 test('Ports: finished uploads leave the share at once', async (t) => {
-  const { honest } = await startHost(t);
+  const { tab } = await startWorker(t);
   const chunk = MARKED.subarray(0, 1024);
   for (let i = 0; i < PORT_STREAMS + 76; i++) {
-    const writable = honest.createStream('u', chunk.length, { protect: false });
+    const writable = tab.createStream('u', chunk.length, { protect: false });
     writable.write(chunk);
-    const counting = honest.api.open.count({ id: writable.id });
+    const counting = tab.api.open.count({ id: writable.id });
     writable.end();
     assert.equal(await counting, chunk.length);
   }
 });
 
-// Downloads to ids no port announced, which the host terminates upstream
+// Downloads to ids no port announced, which the worker terminates upstream
 const sprayMethods = {
   run: ({ count }, context) => {
     for (let i = 0; i < count; i++) {
@@ -193,43 +200,46 @@ const sprayMethods = {
 };
 
 test('Ports: downloads no port announced leave the upstream', async (t) => {
-  const started = await startHost(t, ['secure', 'spray']);
-  const { server, upstream, honest, state } = started;
+  const started = await startWorker(t, ['secure', 'spray']);
+  const { server, upstream, tab, state } = started;
   server.server.register('spray', sprayMethods, { protect: true });
   await upstream.load('spray');
   assert.equal(await upstream.api.spray.run({ count: 4100 }), 4100);
-  const readable = honest.createReadable({ protect: true });
+  const readable = tab.createReadable({ protect: true });
   const text = 'after the spray';
-  await honest.api.secure.download({ id: readable.id, text });
+  await tab.api.secure.download({ id: readable.id, text });
   const blob = await readable.toBlob();
   assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), text);
   assert.equal(state(), 'established');
   assert.equal(upstream.active, true);
 });
 
-test('Ports: a chunk after the end of an upload stays put', async (t) => {
-  const started = await startHost(t, ['secure'], ['raw']);
-  const { upstream, state, signaling } = started;
-  const relayed = [];
-  const relay = upstream.relay.bind(upstream);
-  upstream.relay = (packet, data, protect) => {
-    if (packet === null) relayed.push(chunkDecode(data).id);
-    return relay(packet, data, protect);
-  };
-  const raw = new ClientRtcTransport('host');
+test('Ports: the worker refuses a chunk after an upload ends', async (t) => {
+  const { server, state, worker, url } = await startWorker(t);
+  const raw = new ClientEventTransport(url);
   t.after(() => raw.close());
-  const received = [];
-  raw.on('message', (data) => void received.push(JSON.parse(data)));
-  await raw.open({ rtc: target(signaling, 'raw', 'host', 'offerer') });
+  const replies = new Map();
+  raw.on('message', (data) => {
+    const packet = JSON.parse(data);
+    replies.set(packet.id, packet);
+  });
+  await raw.open({ worker });
   const id = randomUUID();
   const init = { type: 'stream', id, name: 'u', size: 5 };
   raw.write(JSON.stringify(init));
   raw.write(chunkEncode(id, Buffer.from('whole')));
   raw.write(JSON.stringify({ type: 'stream', id, status: 'end' }));
-  await until(() => relayed.length === 1);
   raw.write(chunkEncode(id, MARKED.subarray(0, 32)));
-  await until(() => received.some((packet) => packet.error?.code === 400));
-  assert.deepEqual(relayed, [id]);
+  const call = {
+    type: 'call',
+    id: 'read',
+    method: 'open/upload',
+    args: { id },
+  };
+  raw.write(JSON.stringify(call));
+  await until(() => replies.has(id) && replies.has('read'));
+  assert.equal(replies.get(id).error.code, 400);
+  assert.equal(replies.get('read').result, 'whole');
+  assert.deepEqual(server.logger.errors, []);
   assert.equal(state(), 'established');
-  assert.equal(upstream.active, true);
 });

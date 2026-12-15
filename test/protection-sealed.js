@@ -163,6 +163,25 @@ test('Sealed: events of the selection go sealed or not at all', async (t) => {
   serverClient.emit('open/changed', 'y');
 });
 
+test('Sealed: server streams pass backpressure', async (t) => {
+  const { client } = await setup(t);
+  await client.open();
+  await client.load('secure', 'open');
+  await until(() => client.protection.endpoint.state === 'established');
+  const size = 2 * 1024 * 1024;
+  const cases = [
+    ['open', false, false],
+    ['open', true, false],
+    ['secure', false, true],
+  ];
+  for (const [unit, own, protect] of cases) {
+    const readable = client.createReadable({ protect });
+    const reading = readable.toBlob();
+    await client.api[unit].bulk({ id: readable.id, size, own });
+    assert.equal((await reading).size, size, `${unit} own=${own}`);
+  }
+});
+
 test('Sealed: protected upload and download streams', async (t) => {
   const { client, relay } = await setup(t);
   await client.open();
@@ -235,6 +254,30 @@ test('Sealed: protected calls wait for the session to come', async (t) => {
   const result = await client.api.secure.echo({ early: true });
   assert.equal(result.sealed, true);
   assert.ok(relay.sent.some(isSealedText));
+});
+
+test('Sealed: abort and timeout withdraw calls waiting for keys', async (t) => {
+  const gate = Promise.withResolvers();
+  let paused = false;
+  const verify = () => (paused ? gate.promise : true);
+  const { client, state } = await setup(t, {}, { verify, timeout: 10000 });
+  await client.open();
+  await client.load('secure');
+  await until(() => client.protection.endpoint.state === 'established');
+  client.close();
+  paused = true;
+  await client.open();
+  const controller = new AbortController();
+  const { echo } = client.api.secure;
+  const aborted = echo({}, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(aborted, { name: 'AbortError' });
+  await assert.rejects(echo({}, { timeout: 20 }), { code: 'ETIMEOUT' });
+  assert.equal(client.protection.endpoint.state, 'pending');
+  gate.resolve(true);
+  const result = await echo({ kept: true });
+  assert.deepEqual(result, { args: { kept: true }, sealed: true });
+  assert.equal(state.contexts.length, 1);
 });
 
 test('Sealed: queued calls are sealed at flush', async (t) => {

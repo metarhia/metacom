@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const { Server, MetacomRouter, Metacom } = require('../metacom.js');
 const { ClientTransport } = require('../metacom.js');
 const { RtcTarget } = require('./helpers/rtc.js');
+const { portHop } = require('../lib/protection.js');
 
 class UpstreamTransport extends ClientTransport {
   static last = null;
@@ -36,7 +37,10 @@ class UpstreamTransport extends ClientTransport {
   }
 }
 
+const localHops = () => [portHop()];
+
 class Port extends RtcTarget {
+  hops = localHops;
   packets = [];
   closed = false;
   postMessage(data) {
@@ -261,6 +265,17 @@ test('Router: timeout 0 call outlives the route lifetime', async (t) => {
   assert.deepEqual(port.replies('short'), []);
   assert.equal(port.replies('long')[0].result, 2);
   assert.equal(port.replies('own')[0].result, 3);
+});
+
+test('Router: no queue rejects an offline call once', async (t) => {
+  const { router, attach, upstream } = await createRouter(t, { queueSize: 0 });
+  const tab = attach('tab');
+  upstream.close();
+  tab.call(router, 'offline', 'api/read', { timeout: 0 });
+  assert.equal(tab.replies('offline')[0].error.code, 503);
+  await upstream.open();
+  assert.equal(tab.replies('offline').length, 1);
+  assert.deepEqual(upstream.sent, []);
 });
 
 test('Router: upstream close answers sent calls with 503', async (t) => {

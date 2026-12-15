@@ -363,6 +363,20 @@ const loadOffline = async ({ client, transport }) => {
   transport.sent.length = 0;
 };
 
+test('Cancel: no queue rejects an offline call immediately', async (t) => {
+  const offline = await createOffline(t, { queueSize: 0 });
+  await loadOffline(offline);
+  const { client, transport } = offline;
+  transport.close();
+  const { signal } = new AbortController();
+  const call = client.api.unit.run({}, { signal, timeout: 0 });
+  assert.equal(client.pending('o2'), false);
+  assert.equal(client.queued('o2'), false);
+  await assert.rejects(call, { code: 503 });
+  await client.open();
+  assert.deepEqual(transport.sent, []);
+});
+
 test('Cancel: written call cancel sends one cancel packet', async (t) => {
   const offline = await createOffline(t);
   await loadOffline(offline);

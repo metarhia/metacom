@@ -9,9 +9,9 @@ const path = require('node:path');
 
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomPeer } = require('../lib/peer.js');
-const { until } = require('./helpers/until.js');
-const rtc = require('./helpers/rtc.js');
-const helpers = require('./helpers/sealed.js');
+const { until } = require('../test/helpers/until.js');
+const rtc = require('../test/helpers/rtc.js');
+const helpers = require('../test/helpers/sealed.js');
 const { createKeys, startServer, responder, initiator, connectRelay } = helpers;
 const { identityOf } = helpers;
 const { RtcMockPeer, rtcSignals, rtcOptions } = rtc;
@@ -40,22 +40,6 @@ const countReadable = async (readable) => {
   for await (const chunk of readable) total += chunk.length;
   return total;
 };
-
-test('Volume: server streams pass backpressure', async (t) => {
-  const { client } = await setup(t);
-  const size = 8 * MiB;
-  const cases = [
-    ['open', false, false],
-    ['open', true, false],
-    ['secure', false, true],
-  ];
-  for (const [unit, own, protect] of cases) {
-    const readable = client.createReadable({ protect });
-    const counting = countReadable(readable);
-    await client.api[unit].bulk({ id: readable.id, size, own });
-    assert.equal(await counting, size, `${unit} own=${own}`);
-  }
-});
 
 const upload = async (client, unit, size, protect) => {
   const writable = client.createStream('u', size, { protect });

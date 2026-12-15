@@ -47,8 +47,9 @@ controller.abort(); // `pending` rejects with `controller.signal.reason`
 - A signal that is already aborted rejects with its reason and sends nothing.
   An abort later rejects with `signal.reason`, and the timer rejects with
   `MetacomError { code: 'ETIMEOUT' }`. Both then send `{ type: 'cancel', id }`
-  for a call that was written, and drop a call that is still queued while the
-  connection is down. The cancel packet is never answered.
+  for a call already written or assigned a record number. A call still
+  waiting for a connection or for keys is withdrawn from the queue.
+  The cancel packet is never answered.
 - A closed transport rejects the calls it had written with
   `{ code: 'ECONNRESET' }`; calls queued for reconnect wait for it, and a
   `timeout: 0` call never expires in the queue. `metacom.close()` rejects all
@@ -286,9 +287,17 @@ configured peers; use `connect`/`disconnect` events and `active` to observe
 connections. Pass an array of RTC options to host several distinct peer IDs.
 Each peer has its own transport and routes; an absent peer retries without
 closing established connections. `host.close()` releases all its connections.
-An optional `upstream: Metacom` forwards unhandled methods and merges interface
-descriptions. The host owns that upstream connection's routing and lifetime;
-do not attach it to another router concurrently.
+An RTC host serves its registered methods directly. Unavailable methods
+return `503`. The constructor rejects `upstream` and top-level `url` options.
+Use a direct connection to the server for server RPC. Applications can
+still pass media tracks to another connection and send data to authorized
+peers through their own handlers.
+
+RTC handlers receive `context.peerId`, `context.client` and `context.signal`.
+`context.server` is `null`. Use `context.emit` to notify the caller and
+`context.broadcast` to notify the other peers. Read uploads with
+`context.getStream(id)`. For downloads, pass the caller's
+`createReadable().id` to `context.createStream(name, size, id)`.
 
 ### Peer over a MessagePort
 
@@ -321,13 +330,6 @@ calls, and an abort or the timer posts `{ type: 'cancel', id }` to the other
 end. A late reply is ignored. `close()` or a closed port rejects pending calls
 with `Link closed` (`{ code: 'ECONNRESET' }`), drops subscriptions, and emits
 `close` once.
-
-Host handlers receive a context with `peerId`, nullable upstream `server`,
-`client`, `emit(name, data)`, `broadcast(name, data)`, `getStream(id)`, and
-`createStream(name, size, id?)`. Use the caller's `createReadable().id` when
-creating a download. For local uploads, call `context.getStream(id)` before the
-first upload chunk; unclaimed uploads are forwarded when an upstream is present.
-Existing Metacom stream APIs and packet formats remain the same.
 
 The signaling adapter implements `send(message)` and
 `subscribe(listener) => unsubscribe`. Messages are plain objects containing
@@ -452,7 +454,10 @@ See [browser test instructions and verified environments](browser/README.md).
 
 Multiple tabs can share one server connection held by a service worker. A
 tab uses `Metacom` as usual, the worker forwards packets and routes replies
-to the tab that sent the call or created the stream.
+to the tab that sent the call or created the stream. A router with an
+upstream accepts local ports only. This includes a Node.js worker's
+`MessagePort`. The worker owns the network session. Ordinary and protected
+traffic share the connection, and local messages need no extra encryption.
 
 Service worker:
 
@@ -540,13 +545,15 @@ a `MetacomPeer` host too: for example, keep subscribers and drop them on close.
 A tab cancel (`{ type: 'cancel', id }`) is accepted only from the port that made
 the call. For a method handled in the worker it aborts `context.signal` with
 `{ code: 'ECANCELED' }`; a call forwarded to the server is dropped from the
-route table and the cancel is delivered upstream, withdrawing the call if it
-still waits in the offline queue. A detached tab (closed or gone) aborts its
+route table. Cancellation withdraws a call waiting offline or waiting for
+keys before a record number is assigned. Once committed to the wire, the
+call receives a separate cancellation packet. A detached tab aborts its
 local handlers with `{ code: 'ECONNRESET' }` and cancels its forwarded calls. An
 aborted call is not answered. When the connection to the server closes, calls
 that were already written are answered `503`, as the server aborted them.
 A call that is still queued, also one that came while `restore` ran, waits for
 the reconnect and can still be cancelled.
+With `queueSize: 0`, an offline call fails immediately with `503`.
 The route of a call lives `callTimeout` ms (a tab may set its own); a call
 packet with `timeout` (an integer, 0 to 2147483647, else `400`) overrides it per
 call, and `timeout: 0` keeps the route
@@ -923,32 +930,29 @@ const download = metacom.createReadable({ protect: true });
   per direction, and a nonce from a strict sequence number. A key seals at
   most 2^24 records; at the limit the connection closes and the next one
   negotiates new keys.
-- A tab behind `MetacomProxy` marks its protected streams for the worker,
-  and the worker's upstream seals what its own selection covers; the mark
-  counts only from a local port. A router routes at most 1,024 streams of
-  one port, a tab or an RTC peer, through its upstream at once, uploads
-  and expected downloads, protected and plain; a new one past it is
-  refused with code 429 while the upstream and the other ports go on. An
-  upload stops counting once its end goes upstream; its route then only
-  passes server errors, takes no more chunks, and is kept for the last
-  1,024 finished uploads of its port. A link lets go a
-  stream of the peer that its own side terminates, so a download the
-  router terminates, for an id no port announced or that its port
-  cancelled, keeps no room in the upstream's tables. So one port can not
-  use up the stream bounds of the shared upstream: the RTC peers of one
-  host do not share a trust domain. Tabs of one origin
-  do, and several of them together can still open more than 4,096
-  protected streams and close the worker's upstream with alert `limit`
-  for every tab. A router keeps protection on the way:
-  what arrived sealed from an RTC peer goes sealed upstream, what arrived sealed
-  from upstream goes to a tab or sealed to an RTC peer; a port that can not
-  keep it is refused or, for events, skipped. What an RTC peer sent
-  unsealed is never sealed on the next hop: a call or stream the upstream
-  would seal, by its selection or under sealing all, is refused with
-  `EPROTECTION` before it is forwarded. `metacom.relay(packet, data,
-protect)` is that forwarding step for a custom router: `true` seals or
-  refuses, `false` lets the connection's selection decide (a local port),
-  `null` refuses what the connection would seal (unsealed network input).
+- A tab marks its protected streams for the worker. The worker applies its
+  upstream selection and any explicit protection requested by the tab.
+  `metacom.relay(packet, data, protect, timeout)` accepts a boolean
+  `protect`. The default `false` follows the connection policy. Passing
+  `true` requires protection. The worker keeps the download ID and the
+  requesting port together until a stream arrives or the route ends.
+- A worker forwards at most 1,024 simultaneous streams per local port,
+  including uploads and expected downloads. Further requests receive
+  `429`. A finished upload stops counting immediately. Its route can still
+  carry a server error for the last 1,024 finished uploads per port.
+  Several tabs together can reach the shared connection limit of 4,096
+  open protected streams and cause a `limit` alert.
+- WebRTC secures each RTC connection. An application forwarding content
+  through a server can encrypt the content once for its recipients and
+  pass the ciphertext through unchanged. A session with the server alone
+  gives that server access to the session plaintext.
+
+## Release benchmarks
+
+Run `npm run bench` for chunk codecs, `npm run bench:rpc` for RPC latency
+and throughput, or `npm run bench:volume` for large transfers and load
+checks. These [manual benchmarks](benchmarks/README.md) run separately
+from tests and CI.
 
 ## Helpers
 

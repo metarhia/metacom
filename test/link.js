@@ -15,7 +15,7 @@ records.wirePlainChunk = (bytes) => {
 
 const { ProtectedLink } = require('../lib/link.js');
 const { createPolicy, keyFingerprint } = require('../lib/policy.js');
-const { urlHop } = require('../lib/protection.js');
+const { urlHop, unknownHop, portHop } = require('../lib/protection.js');
 const { chunkEncode, chunkDecode } = require('../lib/chunks-node.js');
 const { until } = require('./helpers/until.js');
 
@@ -41,6 +41,7 @@ const createSide = (name) => ({
   failures: [],
   states: [],
   released: 0,
+  writable: true,
   tap: (data) => data,
   drain: async () => {},
 });
@@ -71,7 +72,7 @@ const connect = (initiator, responder, options = {}) => {
       queueMicrotask(() => {
         if (!state.closed) other.link.receive(passed);
       });
-      return true;
+      return side.writable;
     },
     deliver: (data, packet, sealed) => {
       side.delivered.push({ data, packet, sealed });
@@ -227,6 +228,87 @@ test('Link: protected traffic waits for keys, then goes sealed', async () => {
       ['plain', false],
     ],
   );
+});
+
+test('Link: withdrawal unblocks the next packet', async () => {
+  const { client, server } = await setup();
+  client.link.write(call('first'), { id: 'first' });
+  client.link.write(call('next', 'open/run'), { id: 'next' });
+  const drained = client.link.drain();
+  assert.equal(client.link.withdraw('first'), true);
+  assert.equal(client.link.withdraw('first'), false);
+  assert.equal(client.link.tracked.calls, 0);
+  await drained;
+  await until(() => client.link.endpoint.state === 'established');
+  client.link.write(call('assigned'), { id: 'assigned' });
+  assert.equal(client.link.withdraw('assigned'), false);
+  await until(() => server.delivered.length === 2);
+  assert.deepEqual(
+    server.delivered.map(({ packet }) => packet.id),
+    ['next', 'assigned'],
+  );
+});
+
+test('Link: accepted records wait for drain without replay', async () => {
+  const { client, server } = await setup();
+  await until(() => client.link.endpoint.state === 'established');
+  const gate = Promise.withResolvers();
+  client.drain = () => gate.promise;
+  client.writable = false;
+  client.link.write(call('first'));
+  await until(() => server.delivered.length === 1);
+  const count = client.written.length;
+  client.link.write(call('plain', 'open/run'));
+  client.link.write(call('last'));
+  const drained = client.link.drain();
+  assert.equal(client.written.length, count);
+  client.writable = true;
+  gate.resolve();
+  await drained;
+  await until(() => server.delivered.length === 3);
+  const ids = server.delivered.map(({ packet }) => packet.id);
+  assert.deepEqual(ids, ['first', 'plain', 'last']);
+});
+
+test('Link: a stale drain cannot affect a reopened link', async () => {
+  const { client, server } = await setup({ session: 'off', protect: [] });
+  const gate = Promise.withResolvers();
+  client.drain = () => gate.promise;
+  client.writable = false;
+  assert.equal(client.link.write(call('first')), false);
+  client.link.write(call('discard'));
+  client.link.close();
+  client.link.open();
+  client.writable = true;
+  client.drain = async () => {};
+  gate.reject(new Error('Old connection closed'));
+  client.link.write(call('next'));
+  await until(() => server.delivered.length === 2);
+  const ids = server.delivered.map(({ packet }) => packet.id);
+  assert.deepEqual(ids, ['first', 'next']);
+  assert.deepEqual(client.failures, []);
+});
+
+test('Link: only explicit local hops allow local protection', () => {
+  const local = portHop();
+  const unknown = unknownHop();
+  const channel = { duplex: false, change: () => {} };
+  const strict = createPolicy({ encryption: 'required' }, 'initiator');
+  const selected = createPolicy(
+    { session: 'off', protect: ['secure'] },
+    'initiator',
+  );
+  for (const hops of [[], [unknown], [local, unknown], [local]]) {
+    const isLocal = hops.length === 1 && hops[0] === local;
+    const adapter = { ...channel, hops: () => hops, write: () => true };
+    const refusal = new ProtectedLink(strict, adapter).refusal();
+    assert.equal(refusal?.code, isLocal ? undefined : 'EUNENCRYPTED');
+    const link = new ProtectedLink(selected, adapter);
+    link.open();
+    assert.equal(link.local, isLocal);
+    if (isLocal) assert.equal(link.write(call('x')), true);
+    else assert.throws(() => link.write(call('x')), { code: 'EPROTECTION' });
+  }
 });
 
 test('Link: no session refuses protected traffic before writing', () => {

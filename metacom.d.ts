@@ -179,7 +179,7 @@ export type EndpointIdentity =
       publicKey: CryptoKey;
       privateKey?: undefined;
       sign: (
-        data: Uint8Array,
+        data: Uint8Array<ArrayBuffer>,
       ) =>
         ArrayBuffer | ArrayBufferView | Promise<ArrayBuffer | ArrayBufferView>;
       credential?: unknown;
@@ -462,15 +462,15 @@ export class Metacom extends Emitter {
   setProxy(proxy: PacketProxy | null): void;
   // Timeout in ms, 0 never expires; a queued packet carries the id of its call
   deliver(data: string, timeout?: number, id?: string): boolean;
-  // Packet a router forwards (null with a chunk): sealed when this
-  // connection's selection, a sealed call or stream of it, or protect covers
-  // it. protect null: it arrived unsealed over a network, refused rather
-  // than sealed. False when it can not be protected as asked; a call that
-  // can not be queued or is refused later is answered through the proxy
+  // Forward a trusted local port's packet (null for a binary chunk).
+  // The upstream seals selected traffic and packets of protected calls
+  // and streams. Set protect to require sealing for this packet as well.
+  // Returns false if protection is unavailable. Queue failures and later
+  // refusals of calls are reported to the proxy.
   relay(
     packet: MetacomPacket | null,
     data: string | Uint8Array,
-    protect?: boolean | null,
+    protect?: boolean,
     timeout?: number,
   ): boolean;
   // Tells the callee to stop the call, withdraws it if it is still queued
@@ -622,7 +622,6 @@ export class MetacomRouter extends Emitter {
 
 export interface PeerOptions {
   rtc: RtcOptions | RtcOptions[];
-  upstream?: Metacom;
   callTimeout?: number;
   reconnectTimeout?: number;
   // Responder policy for every RTC peer
@@ -693,7 +692,7 @@ export class MetacomPeer extends Emitter {
 
 export interface RtcBridgeRequest {
   protocol: 'metacom:rtc-bridge';
-  version: 1;
+  version: 2;
   generation: string;
   peerId: string;
   localId: string;

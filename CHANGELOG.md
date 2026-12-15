@@ -2,6 +2,18 @@
 
 ## [Unreleased][unreleased]
 
+- Breaking change for RTC hosts. `MetacomPeer` serves registered methods
+  locally and rejects `upstream` and top-level `url`.
+  Only local ports may share an upstream through `MetacomRouter`.
+  Direct peer RPC, media relay and the worker RTC bridge remain available.
+- Offline calls with no queue fail immediately. Calls waiting for keys
+  can be cancelled before the link assigns a record number. A worker owns
+  download reservations until the first stream packet arrives.
+- Queued writes respect transport backpressure. A rejected numbered record
+  fails the session immediately. Empty hop lists follow the same unknown
+  network policy as the public connection description.
+- Check the TypeScript usage examples and the RTC bridge version. Run
+  [release benchmarks](benchmarks/README.md) manually.
 - Every connection describes its protection as facts: `metacom.protection`,
   `client.protection`, `Context#protection`, `RouterClient#protection`,
   `ProxyContext#protection` and `peer.protection(peerId)` hold one frozen,
@@ -84,9 +96,8 @@
   `context.getStream` refuses an unsealed stream in a sealed call
 - `{ protect }` option for `createStream`, `createReadable`,
   `createBlobUploader` and `client.createStream`
-- `metacom.relay(packet, data, protect, timeout)` keeps protection along
-  routers; packet proxies receive a `sealed` flag; ports take
-  `release(id)`
+- `metacom.relay(packet, data, protect, timeout)` handles worker traffic
+  with a boolean protection flag. Packet proxies receive a `sealed` flag.
 - The client's endpoint session becomes `established` only after the
   server's first sealed record proves it holds the keys
 - Replayed, reordered, spliced or cut records fail with `ERECORD` and close
@@ -179,7 +190,7 @@
 - Add opt-in `webrtc` client transport `ClientRtcTransport` and browser
   exports
 - Add `MetacomRouter`: browser-safe routing extracted from `MetacomProxy`
-- Add `MetacomPeer` to host local and forwarded APIs over RTC in tabs
+- Add `MetacomPeer` to host local APIs over RTC in tabs
 - Add `MetacomRtcBridge` to route worker upstreams through authorized RTC
   owner tabs
 - Add browser integration tests and runnable WebRTC examples

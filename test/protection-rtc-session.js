@@ -132,6 +132,50 @@ test('RTC session: the host attaches a peer only after it', async (t) => {
   assert.equal(host.protection('caller').endpoint.state, 'unavailable');
 });
 
+test('RTC session: a refused record stops later calls', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const { host } = startHost(t, signaling, hostPolicy(keys));
+  const received = [];
+  const size = ({ text }) => {
+    received.push(text.length);
+    return text.length;
+  };
+  host.register('plain', { size });
+  host.register('secure', { size }, { protect: true });
+  const client = Metacom.create('rtc-host', {
+    transport: 'webrtc',
+    rtc: { ...rtcOptions(signaling), maxMessageBytes: 2049 },
+    protection: {
+      session: 'required',
+      trusted: [fingerprint],
+      protect: ['secure'],
+    },
+  });
+  t.after(() => client.close());
+  const errors = [];
+  client.on('error', (error) => void errors.push(error.code));
+  await host.open();
+  await client.open();
+  await client.load('plain', 'secure');
+  // With a UUID call id these seal to 2,049 and 2,050 bytes respectively.
+  const fits = { text: 'x'.repeat(1399) };
+  const over = { text: 'x'.repeat(1400) };
+  assert.equal(await client.api.plain.size(over), 1400);
+  assert.equal(await client.api.secure.size(fits), 1399);
+  await Promise.all([
+    assert.rejects(client.api.secure.size(over), expectCode('ECONNRESET')),
+    assert.rejects(client.api.secure.size(fits), expectCode('ECONNRESET')),
+  ]);
+  assert.deepEqual(errors, ['ERECORD']);
+  assert.equal(client.protection.endpoint.state, 'failed');
+  assert.deepEqual(received, [1400, 1399]);
+  await until(() => !host.active);
+  await host.open();
+  await client.open();
+  assert.equal(await client.api.secure.size(fits), 1399);
+});
+
 // Attacker answers the client and calls the host with certificates of
 // its own, relaying every packet between both data channels
 test('Stripping (e): WebRTC relay with its own certificates', async (t) => {

@@ -32,6 +32,7 @@ import type {
   MetacomPacket,
   Options,
   ParsedFrame,
+  PeerOptions,
   PeerProtectionEvent,
   Procedure,
   Protection,
@@ -39,6 +40,8 @@ import type {
   ProxyContext,
   ProxyHandler,
   Result,
+  RouterOptions,
+  RtcBridgeRequest,
   StreamPacket,
   TransportAdapter,
   TransportCapabilities,
@@ -96,6 +99,18 @@ type _ServerRegister = Assert<
 
 type _PeerRegister = Assert<
   ReturnType<MetacomPeer['register']> extends Unregister ? true : false
+>;
+
+type _PeerLocalOnly = Assert<
+  'upstream' extends keyof PeerOptions ? false : true
+>;
+
+type _RouterUpstream = Assert<
+  RouterOptions['upstream'] extends Metacom | undefined ? true : false
+>;
+
+type _RtcBridgeVersion = Assert<
+  RtcBridgeRequest['version'] extends 2 ? true : false
 >;
 
 type _ProxyContextServer = Assert<
@@ -266,9 +281,11 @@ async function _usage(): Promise<void> {
   ]);
   const { publicKey, privateKey } = pair as CryptoKeyPair;
   const identity: EndpointIdentity = { publicKey, privateKey };
-  const sign = (data: Uint8Array) =>
-    crypto.subtle.sign({ name: 'Ed25519' }, privateKey, data);
-  const remote: EndpointIdentity = { publicKey, sign, credential: { n: 1 } };
+  const remote: EndpointIdentity = {
+    publicKey,
+    sign: (data) => crypto.subtle.sign('Ed25519', privateKey, data),
+    credential: { n: 1 },
+  };
   const strict = new Server(app, {
     ...opts,
     protection: { session: 'required', identity, requireKey: true },
@@ -315,6 +332,10 @@ type _MetacomRelay = Assert<
     : false
 >;
 
+type _RelayProtection = Assert<
+  Parameters<Metacom['relay']>[2] extends boolean | undefined ? true : false
+>;
+
 async function _protectionUsage(server: Server, metacom: Metacom) {
   server.register(
     'gs',
@@ -354,11 +375,11 @@ async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
     protection: { session: 'auto', identity: async () => null },
   });
   host.register('demo', {
-    echo: (args, context) => {
+    echo: (args: unknown, context: ProxyContext) => {
       context.emit('demo/changed', args);
       return args;
     },
-    download: ({ id }, context) => {
+    download: ({ id }: { id: string }, context: ProxyContext) => {
       const stream = context.createStream('bytes', 1, id);
       stream.write(new Uint8Array([7]));
       stream.end();
@@ -367,7 +388,7 @@ async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
   host.register(
     'secure',
     {
-      read: (args, context) => {
+      read: (args: unknown, context: ProxyContext) => {
         if (!context.sealed) throw new Error('Sealed calls only');
         return context.createStream('bytes', 1).id;
       },

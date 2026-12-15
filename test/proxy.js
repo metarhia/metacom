@@ -5,6 +5,9 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 class MockWebSocket {
+  static OPEN = 1;
+  readyState = 0;
+  bufferedAmount = 0;
   static last = null;
   static autoOpen = true;
   static respond = null;
@@ -34,6 +37,7 @@ class MockWebSocket {
   }
 
   open() {
+    this.readyState = MockWebSocket.OPEN;
     this.emit('open');
   }
 
@@ -48,6 +52,7 @@ class MockWebSocket {
   }
 
   close() {
+    this.readyState = 3;
     this.emit('close');
   }
 }

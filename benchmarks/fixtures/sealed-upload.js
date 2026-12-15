@@ -3,8 +3,8 @@
 // Client in its own process: a protected upload at full speed to a server
 // whose crypto threads the test keeps busy
 
-const { connectRelay, initiator } = require('../helpers/sealed.js');
-const { until } = require('../helpers/until.js');
+const { connectRelay, initiator } = require('../../test/helpers/sealed.js');
+const { until } = require('../../test/helpers/until.js');
 
 const report = (message) =>
   void process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -31,7 +31,7 @@ const main = async (port, fingerprint, size) => {
   client.close();
 };
 
-// node --test also loads fixtures as test files, only a parent passes args
+// The volume benchmark supplies the upload parameters.
 const [port, fingerprint, size] = process.argv.slice(2);
 if (port) {
   main(Number(port), fingerprint, Number(size)).catch((error) => {
