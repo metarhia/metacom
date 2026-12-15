@@ -59,15 +59,19 @@ const createEntry = (handler) => ({ handler });
 // Returns remover: it takes out only entries that are still its own,
 // so a newer registration survives the removal of an older one
 const registerUnit = (units, unit, methods, create = createEntry) => {
-  const entries = units.get(unit) ?? new Map();
   const installed = new Map();
   const names = Object.keys(methods);
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
-    const entry = create(methods[name], name);
-    entries.set(name, entry);
-    installed.set(name, entry);
+    const handler = methods[name];
+    if (typeof handler !== 'function') {
+      throw new TypeError(`Method "${name}" must be a function`);
+    }
+    installed.set(name, create(handler, name));
   }
+  // A getter or factory may throw. Publish only the complete group.
+  const entries = units.get(unit) ?? new Map();
+  for (const [name, entry] of installed) entries.set(name, entry);
   units.set(unit, entries);
   return () => {
     for (const [name, entry] of installed) {

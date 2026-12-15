@@ -63,12 +63,45 @@ test('Server.register: registered method shadows application', async (t) => {
     'app/own': procedure(() => 'own'),
   };
   const getMethod = (unit, version, name) => methods[`${unit}/${name}`];
-  const { server, port } = await start(t, { console: logger, getMethod });
+  const introspect = () => assert.fail('explicit procedure must win');
+  const { server, port } = await start(t, {
+    console: logger,
+    getMethod,
+    introspect,
+  });
   server.register('app', { name: () => 'registered' });
   const client = await connect(t, port);
   await client.load('app');
   assert.equal(await client.api.app.name(), 'registered');
   assert.equal(await client.api.app.own(), 'own');
+});
+
+test('Server: host discovery preserves versions and overrides', async (t) => {
+  const seen = [];
+  const host = {
+    console: logger,
+    getMethod: () => null,
+    async introspect(units, context) {
+      assert.equal(this, host);
+      assert.ok(context.signal instanceof AbortSignal);
+      seen.push(units);
+      return Object.fromEntries(units.map((unit) => [unit, { echo: {} }]));
+    },
+  };
+  const { server, port } = await start(t, host);
+  const client = await connect(t, port);
+  const units = ['svc', 'svc.2'];
+  const remove = server.register('system', { introspect: () => ({}) });
+  await client.load(...units);
+  assert.deepEqual(seen, []);
+  remove();
+  await client.load(...units);
+  assert.deepEqual(Object.keys(client.api), units);
+  const http = await Metacom.connect(`http://127.0.0.1:${port}/api`);
+  t.after(() => http.close());
+  await http.load(...units);
+  assert.deepEqual(Object.keys(http.api), units);
+  assert.deepEqual(seen, [units, units]);
 });
 
 test('Server: requests outside API go to request event', async (t) => {

@@ -110,6 +110,50 @@ const callRouter = async (router, port, method) => {
   return port.packets.find((packet) => packet.id === id);
 };
 
+const failedReplacement = (host) => {
+  const methods = {
+    read: () => 2,
+    get write() {
+      throw new Error('unavailable');
+    },
+  };
+  assert.throws(() => host.register('svc', methods), /unavailable/);
+  const invalid = { read: () => 3, write: null };
+  assert.throws(() => host.register('svc', invalid), TypeError);
+};
+
+test('Server.register: a failed replacement preserves the unit', async (t) => {
+  const { server, client } = await startServer(t);
+  let reads = 0;
+  const first = server.register('svc', {
+    get read() {
+      const value = ++reads;
+      return () => value;
+    },
+  });
+  failedReplacement(server);
+  await client.load('svc');
+  assert.equal(await client.api.svc.read(), 1);
+  assert.equal(reads, 1);
+  assert.equal(client.api.svc.write, undefined);
+  first();
+  await assert.rejects(client.api.svc.read(), { code: 404 });
+});
+
+test('Router.register: a failed replacement preserves ownership', async (t) => {
+  const router = new MetacomRouter();
+  t.after(() => router.close());
+  const port = createPort();
+  router.attach(port, { id: 'tab' });
+  const first = router.register('svc', { read: () => 1 });
+  failedReplacement(router);
+  assert.equal((await callRouter(router, port, 'svc/read')).result, 1);
+  const second = router.register('svc', { read: () => 4 });
+  second();
+  first();
+  assert.equal((await callRouter(router, port, 'svc/read')).error.code, 503);
+});
+
 test('Router.unregister: clears handler and introspection', async () => {
   const router = new MetacomRouter({ localIntrospection: true });
   const port = createPort();
@@ -173,6 +217,11 @@ test('Peer.unregister: port link removes and keeps newer', async () => {
   const right = new MetacomPeer({ port: port2 });
   await left.open();
   await right.open();
+  const remove = left.register('svc', { read: () => 1 });
+  failedReplacement(left);
+  assert.equal(await right.call('svc', 'read'), 1);
+  remove();
+  await assert.rejects(right.call('svc', 'read'), { code: 404 });
   const handler = () => 'same';
   const first = left.register('a', { run: handler });
   const second = left.register('a', { run: handler });
@@ -206,6 +255,12 @@ test('Peer.unregister: RTC host removes and rejects session', async (t) => {
     name: 'TypeError',
   });
   await Promise.all([host.open(), client.open()]);
+  const remove = host.register('svc', { read: () => 1 });
+  failedReplacement(host);
+  await client.load('svc');
+  assert.equal(await client.api.svc.read(), 1);
+  remove();
+  await assert.rejects(client.api.svc.read(), { code: 503 });
   await client.load('a');
   first();
   assert.equal(await client.api.a.run(), 'same');

@@ -72,6 +72,15 @@ can be registered on it: handlers get `(args, context)` like worker and peer
 handlers, and the built-in `system/introspect` describes registered units
 when the application has no introspection of its own.
 
+An application with `getMethod` can supply `introspect(units, context)`.
+It receives the requested names, including versions such as `chat.2`, and
+returns the visible methods keyed by those names. This hook owns the whole
+description. An explicit `system/introspect` procedure takes precedence and
+keeps its access, admission and shutdown checks. The fallback is public
+and follows the server's protection policy. Use the RPC envelope at
+`POST /api` to pass an array. The URL form merges body and query fields
+into an object.
+
 ```js
 const { Server } = require('metacom');
 
@@ -95,7 +104,9 @@ with a name the application also has shadows the application one.
 `isApiPath(url)` tells metacom paths from the rest.
 
 `register` on `Server`, `MetacomRouter` (so `MetacomProxy`), and `MetacomPeer`
-returns `unregister()`. It removes the methods of that call, only while the
+checks all handlers before publishing the group. A failed registration
+leaves existing methods in place. The returned `unregister()` removes
+the methods of that call, only while the
 stored method is still its own, and drops an empty unit. A newer registration
 of the same name survives the removal of an older one, and calling it again
 does nothing. Introspection reads the same registry, so a removed method

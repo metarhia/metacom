@@ -805,6 +805,11 @@ export interface ApplicationContext {
     version: string,
     methodName: string,
   ): Procedure | null;
+  // Fallback when getMethod supplies no explicit system/introspect.
+  introspect?(
+    units: string[],
+    context: Context,
+  ): Record<string, object> | Promise<Record<string, object>>;
 }
 
 // Method a host resolves for a call. enter() runs before invoke() with the
