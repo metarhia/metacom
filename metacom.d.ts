@@ -1018,6 +1018,7 @@ export class Server extends Emitter {
     methods: Record<string, ServerHandler>,
     options?: { access?: string; protect?: boolean },
   ): Unregister;
+  prepare(): Promise<void>;
   listen(): Promise<Server>;
   close(): Promise<void>;
   on(name: 'request', listener: (request: ServerRequest) => void): void;

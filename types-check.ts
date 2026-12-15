@@ -244,6 +244,7 @@ declare const opts: Options;
 
 async function _usage(): Promise<void> {
   const server = new Server(app, opts);
+  await server.prepare();
   await server.listen();
 
   const metacom = await Metacom.connect('ws://localhost:8000');
