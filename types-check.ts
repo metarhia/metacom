@@ -246,6 +246,8 @@ async function _usage(): Promise<void> {
   const server = new Server(app, opts);
   await server.prepare();
   await server.listen();
+  const drained: boolean = await server.drain(1000);
+  void drained;
 
   const metacom = await Metacom.connect('ws://localhost:8000');
   const rtc = new ClientRtcTransport('peer');

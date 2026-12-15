@@ -2149,6 +2149,7 @@ class ProtectedLink {
   #assigned = 0;
   #opening = 0;
   #openingBytes = 0;
+  #reading = null;
   #timer = null;
   #waiter = null;
   #recordLimit = RECORD_LIMIT;
@@ -2930,8 +2931,21 @@ class ProtectedLink {
     this.#drain();
   }
 
+  // A remote close can follow the last record before WebCrypto opens it.
+  // Include confirmation ahead of the first reply in auto mode. A required
+  // session that still holds calls has no replies to deliver.
+  pendingReads() {
+    if (this.held || !this.#opening) return null;
+    this.#reading ??= createWaiter();
+    return this.#reading.promise;
+  }
+
   // Reading stops while much waits, as far as the transport can stop it
   #flow() {
+    if (this.#reading && !this.#waiting.length) {
+      this.#reading.resolve();
+      this.#reading = null;
+    }
     const bytes = this.#waitingBytes;
     if (!this.#paused && bytes > PAUSE_BYTES) {
       this.#paused = true;
@@ -5593,7 +5607,7 @@ class Metacom extends Emitter {
   #protected = new Set();
   // Readables whose init arrived unsealed
   #unsealed = new WeakSet();
-  // Close the application asked for that the transport has not reported
+  // Waiting for the transport to close or the last received records to open
   #closing = null;
   // Calls of close(): an open() one overtakes rejects
   #closes = 0;
@@ -5684,7 +5698,13 @@ class Metacom extends Emitter {
       if (!this.#link.held) this.#release();
     });
 
-    this.#transport.on('close', () => {
+    this.#transport.on('close', async () => {
+      const reading = this.#link.pendingReads();
+      if (reading) {
+        this.#closing = reading;
+        await reading;
+        this.#closing = null;
+      }
       this.#link.close();
       this.#rejectCalls(true);
       this.#terminateStreams();

@@ -135,6 +135,19 @@ A cancel packet posted to the HTTP `/api` is answered `400`: a request is one
 call and has nothing to cancel.
 `client.createContext(signal)` is the host side of it.
 
+### Sending replies before shutdown
+
+Stop admitting calls in the host, then `await server.drain(remainingMs)`
+before closing the listener and server. This waits for queued and running
+RPCs on current connections, including sealing replies and flushing local
+writes. A disconnected caller releases the wait. No acknowledgement from
+the peer is required.
+
+The result is `true` on completion or `false` when the budget expires
+(default 5000 ms). A zero budget allows only an immediate check. Expiry
+leaves calls and connections alone. Calling `close()` directly can discard
+unsent replies.
+
 ## Listener
 
 `Listener` takes one port and tells protocols apart by the first bytes. TLS

@@ -76,7 +76,7 @@ const startServer = async (t, procedures) => {
     await until(() => replies.has(id));
     return replies.get(id);
   };
-  return { call, cancel, reply };
+  return { server, call, cancel, reply };
 };
 
 test('Procedure: enter and leave get the call context', async (t) => {
@@ -109,15 +109,17 @@ test('Procedure: a call cancelled before invoke still leaves', async (t) => {
   held.gate = new Promise((resolve) => {
     release = resolve;
   });
-  const { call, cancel } = await startServer(t, { held });
+  const { server, call, cancel } = await startServer(t, { held });
   const id = call('held');
   await until(() => held.entered.length === 1);
   const context = held.entered[0];
   cancel(id);
   await until(() => context.signal.aborted);
+  assert.equal(await server.drain(0), false);
+  const drained = server.drain(1000);
   release();
-  await until(() => held.left.length === 1);
-  assert.equal(held.left[0], context);
+  assert.equal(await drained, true);
+  assert.deepEqual(held.left, [context]);
   assert.deepEqual(held.invoked, []);
 });
 
