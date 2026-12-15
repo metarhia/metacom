@@ -1183,6 +1183,13 @@ const download = metacom.createReadable({ protect: true });
   pass the ciphertext through unchanged. A session with the server alone
   gives that server access to the session plaintext.
 
+## Release benchmarks
+
+Run `npm run bench` for chunk codecs, `npm run bench:rpc` for RPC latency
+and throughput, or `npm run bench:volume` for large transfers and load
+checks. These [manual benchmarks](benchmarks/README.md) run separately
+from tests and CI.
+
 ## Helpers
 
 Small functions shared by metacom modules are exported too:

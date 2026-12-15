@@ -128,6 +128,8 @@
 - `Server.listen` announces success once after retrying a busy port. Later
   errors of the HTTP server go to `console.error`: the first one used to
   disappear and the next one could end the process.
+- Check the TypeScript usage examples and the RTC bridge version. Run
+  [release benchmarks](benchmarks/README.md) manually.
 - Every connection describes its protection as facts: `metacom.protection`,
   `client.protection`, `Context#protection`, `RouterClient#protection`,
   `ProxyContext#protection` and `peer.protection(peerId)` hold one frozen,
