@@ -172,6 +172,42 @@ test('Router: upstream events reach ports that loaded the unit', async (t) => {
   assert.equal(cache.packets.length, count);
 });
 
+test('Router: local introspection does not wait for the node', async (t) => {
+  Metacom.transport.routertest = RouterTransport;
+  const router = new MetacomRouter({
+    url: 'peer',
+    transport: 'routertest',
+    localIntrospection: true,
+  });
+  t.after(() => {
+    router.close();
+    delete Metacom.transport.routertest;
+  });
+  await router.open();
+  router.register('cache', { current: async () => 'ready' });
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const load = (unit) => {
+    const packet = {
+      type: 'call',
+      id: unit,
+      method: 'system/introspect',
+      args: [unit],
+    };
+    router.receive(port, JSON.stringify(packet));
+  };
+  load('cache');
+  assert.deepEqual(JSON.parse(port.packets.at(-1)), {
+    id: 'cache',
+    type: 'callback',
+    result: { cache: { current: {} } },
+  });
+  assert.equal(RouterTransport.last.sent.length, 0);
+  load('presence');
+  assert.equal(RouterTransport.last.sent.length, 1);
+  assert.equal(JSON.parse(RouterTransport.last.sent[0]).id, 'presence');
+});
+
 test('Router: replacing the upstream retires forwarded work', async (t) => {
   Metacom.transport.routertest = RouterTransport;
   const options = { transport: 'routertest' };

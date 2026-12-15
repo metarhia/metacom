@@ -70,3 +70,9 @@ test('encodeEvent: frozen data is serialized once per event name', () => {
   const event = { type: 'event', name: 'chat/log', data: { value: 1 } };
   assert.deepEqual(JSON.parse(packet), event);
 });
+
+test('utils: internal entry factory is not exported', () => {
+  const utils = require('../lib/utils.js');
+  assert.equal(utils.createEntry, undefined);
+  assert.equal(typeof utils.registerUnit, 'function');
+});

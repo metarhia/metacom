@@ -34,6 +34,14 @@ can be registered on it: handlers get `(args, context)` like worker and peer
 handlers, and the built-in `system/introspect` describes registered units
 when the application has no introspection of its own.
 
+An application with `getMethod` can supply `introspect(units, context)`.
+It receives the requested names, including versions such as `chat.2`, and
+returns the visible methods keyed by those names. This hook owns the whole
+description. An explicit `system/introspect` procedure takes precedence and
+keeps its access, admission and shutdown checks. The fallback is public.
+Use the RPC envelope at `POST /api` to pass an array. The URL form merges
+body and query fields into an object.
+
 ```js
 const { Server } = require('metacom');
 
@@ -55,6 +63,24 @@ emitted to many clients, the packet is serialized once.
 Registered units are `public` unless `access` is given; a method registered
 with a name the application also has shadows the application one.
 `isApiPath(url)` tells metacom paths from the rest.
+
+`register` on `Server`, `MetacomRouter` (so `MetacomProxy`), and `MetacomPeer`
+checks all handlers before publishing the group. A failed registration
+leaves existing methods in place. The returned `unregister()` removes
+the methods of that call, only while the
+stored method is still its own, and drops an empty unit. A newer registration
+of the same name survives the removal of an older one, and calling it again
+does nothing. Introspection reads the same registry, so a removed method
+disappears from it. Calls already running keep their handler; stopping them is
+up to the service that owns the unit. Hosts without sessions (`MetacomRouter`,
+`MetacomProxy`, `MetacomPeer`) accept `access` `'public'` or none and throw a
+`TypeError` for any other value, so a method is never exposed more widely than
+the host can check.
+
+```js
+const unregister = server.register('chat', { send });
+unregister(); // `chat/send` answers 404 again
+```
 
 ## Listener
 
@@ -219,9 +245,18 @@ configured peers; use `connect`/`disconnect` events and `active` to observe
 connections. Pass an array of RTC options to host several distinct peer IDs.
 Each peer has its own transport and routes; an absent peer retries without
 closing established connections. `host.close()` releases all its connections.
-An optional `upstream: Metacom` forwards unhandled methods and merges interface
-descriptions. The host owns that upstream connection's routing and lifetime;
-do not attach it to another router concurrently.
+
+An RTC host serves its registered methods directly. Unavailable methods
+return `503`. The constructor rejects `upstream` and top-level `url` options.
+Use a direct connection to the server for server RPC. Applications can
+still pass media tracks to another connection and send data to authorized
+peers through their own handlers.
+
+RTC handlers receive `context.peerId` and `context.client`.
+`context.server` is `null`. Use `context.emit` to notify the caller and
+`context.broadcast` to notify the other peers. Read uploads with
+`context.getStream(id)`. For downloads, pass the caller's
+`createReadable().id` to `context.createStream(name, size, id)`.
 
 ### Peer over a MessagePort
 
@@ -250,13 +285,6 @@ same `message` and `code` (`500` when absent); an unknown unit or method gives
 overrides it per call; a late reply is ignored. `close()` or a closed port
 rejects pending calls with `Link closed`, drops subscriptions, and emits
 `close` once.
-
-Host handlers receive a context with `peerId`, nullable upstream `server`,
-`client`, `emit(name, data)`, `broadcast(name, data)`, `getStream(id)`, and
-`createStream(name, size, id?)`. Use the caller's `createReadable().id` when
-creating a download. For local uploads, call `context.getStream(id)` before the
-first upload chunk; unclaimed uploads are forwarded when an upstream is present.
-Existing Metacom stream APIs and packet formats remain the same.
 
 The signaling adapter implements `send(message)` and
 `subscribe(listener) => unsubscribe`. Messages are plain objects containing

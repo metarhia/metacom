@@ -89,33 +89,27 @@ test('Peer: local RPC, errors, events and bidirectional streams', async (t) => {
   );
 });
 
-test('Peer: isolated clients and upstream forwarding', async (t) => {
+test('Peer: an RTC host rejects an upstream connection or URL', (t) => {
+  const rtc = rtcOptions(rtcSignals(), 'answerer');
+  const url = 'ws://127.0.0.1:1/';
+  const upstream = Metacom.create(url);
+  t.after(() => upstream.close());
+  const error = { name: 'TypeError', message: /upstream/ };
+  assert.throws(() => new MetacomPeer({ rtc, upstream }), error);
+  assert.throws(() => new MetacomPeer({ rtc, url }), error);
+});
+
+test('Peer: isolated clients share only local handlers', async (t) => {
   const signaling = rtcSignals();
-  const upstreamHost = new MetacomPeer({
-    rtc: {
-      ...rtcOptions(signaling, 'answerer'),
-      localId: 'upstream',
-      peerId: 'relay',
-    },
-  });
-  upstreamHost.register('remote', { echo: (args) => args });
-  const upstream = Metacom.create('upstream', {
-    transport: 'webrtc',
-    rtc: {
-      ...rtcOptions(signaling),
-      localId: 'relay',
-      peerId: 'upstream',
-    },
-  });
-  await Promise.all([upstreamHost.open(), upstream.open()]);
   const host = new MetacomPeer({
-    upstream,
     rtc: ['one', 'two'].map((peerId) => ({
       ...rtcOptions(signaling, 'answerer'),
       peerId,
     })),
   });
-  host.register('local', { who: (_args, context) => context.peerId });
+  host.register('local', {
+    who: (_args, { peerId, server }) => ({ peerId, server }),
+  });
   const clients = ['one', 'two'].map((localId) =>
     Metacom.create('host', {
       transport: 'webrtc',
@@ -125,15 +119,15 @@ test('Peer: isolated clients and upstream forwarding', async (t) => {
   t.after(() => {
     for (const client of clients) client.close();
     host.close();
-    upstreamHost.close();
   });
   await Promise.all([host.open(), ...clients.map((client) => client.open())]);
   for (let index = 0; index < clients.length; index++) {
     const client = clients[index];
     await client.load('remote', 'local');
-    assert.equal(await client.api.local.who(), index === 0 ? 'one' : 'two');
-    assert.deepEqual(await client.api.remote.echo({ index }), { index });
+    assert.equal(client.api.remote, undefined);
+    const peerId = index === 0 ? 'one' : 'two';
+    assert.deepEqual(await client.api.local.who(), { peerId, server: null });
   }
   clients[0].close();
-  assert.equal(await clients[1].api.local.who(), 'two');
+  assert.equal((await clients[1].api.local.who()).peerId, 'two');
 });

@@ -2,6 +2,16 @@
 
 ## [Unreleased][unreleased]
 
+- Breaking change for RTC hosts. `MetacomPeer` serves registered methods
+  locally and rejects `upstream` and top-level `url`.
+  Direct peer RPC, media relay and the worker RTC bridge remain available.
+- `register` on `Server`, `MetacomRouter`, `MetacomProxy` and `MetacomPeer`
+  returns `unregister()`: identity-checked and idempotent, it drops an empty
+  unit and its introspection entry; router and peer `register` throw
+  `TypeError` for `access` other than `'public'`
+- Fix: the HTTP server transport emits `close` from the response, not the
+  request, which closed as soon as the body was read and destroyed the
+  `Client` before the handler replied
 - WebSocket `Connection.send` accepts any `ArrayBufferView`, server frames
   are written without intermediate objects
 - WebSocket server ping timer does not keep the process alive
@@ -33,7 +43,7 @@
 - Add opt-in `webrtc` client transport `ClientRtcTransport` and browser
   exports
 - Add `MetacomRouter`: browser-safe routing extracted from `MetacomProxy`
-- Add `MetacomPeer` to host local and forwarded APIs over RTC in tabs
+- Add `MetacomPeer` to host local APIs over RTC in tabs
 - Add `MetacomRtcBridge` to route worker upstreams through authorized RTC
   owner tabs
 - Add browser integration tests and runnable WebRTC examples

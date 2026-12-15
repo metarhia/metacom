@@ -43,15 +43,41 @@ const emitError = (emitter, error) => {
 
 const isId = (value) => typeof value === 'string' && value !== '';
 
-// Units map: unit name to Map of method handlers, later methods win
-const registerUnit = (units, unit, methods) => {
-  const handlers = units.get(unit) ?? new Map();
+// Router and peer hosts have no sessions, so access can only be public
+const requirePublicAccess = (options = {}) => {
+  const { access } = options;
+  if (access === undefined || access === 'public') return;
+  throw new TypeError(`Access '${access}' needs a session, host has none`);
+};
+
+// Every registration stores its own entry, so removal can tell it apart
+const createEntry = (handler) => ({ handler });
+
+// Units map: unit name to Map of method entries, later methods win.
+// Returns remover: it takes out only entries that are still its own,
+// so a newer registration survives the removal of an older one
+const registerUnit = (units, unit, methods, create = createEntry) => {
+  const installed = new Map();
   const names = Object.keys(methods);
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
-    handlers.set(name, methods[name]);
+    const handler = methods[name];
+    if (typeof handler !== 'function') {
+      throw new TypeError(`Method "${name}" must be a function`);
+    }
+    installed.set(name, create(handler, name));
   }
-  units.set(unit, handlers);
+  // A getter or factory may throw. Publish only the complete group.
+  const entries = units.get(unit) ?? new Map();
+  for (const [name, entry] of installed) entries.set(name, entry);
+  units.set(unit, entries);
+  return () => {
+    for (const [name, entry] of installed) {
+      if (entries.get(name) === entry) entries.delete(name);
+    }
+    installed.clear();
+    if (entries.size === 0 && units.get(unit) === entries) units.delete(unit);
+  };
 };
 
 // Kept apart from the caller so the pending timer does not retain args
@@ -2589,16 +2615,6 @@ const UPSTREAM_REPLACED = {
 
 const FINAL_STATUSES = ['end', 'terminate'];
 
-// Router without upstream delivers nothing and keeps uploads local
-const NO_UPSTREAM = {
-  active: false,
-  open: async () => {},
-  close: () => {},
-  send: () => {},
-  write: () => {},
-  deliver: () => false,
-};
-
 const sendError = (port, id, error) => {
   const packet = { type: 'callback', id, error };
   port.postMessage(JSON.stringify(packet));
@@ -2629,7 +2645,7 @@ const createRoute = (port, upload, expires, upstream = null) => ({
 
 const createUpstream = (options) => {
   const { url, upstream, queueSize = PROXY_QUEUE_SIZE } = options;
-  if (!url && !upstream) return NO_UPSTREAM;
+  if (!url && !upstream) return null;
   return upstream ?? Metacom.create(url, { ...options, queueSize });
 };
 
@@ -2699,13 +2715,14 @@ class MetacomRouter extends Emitter {
   #instance = generateUUID();
   #getClients = null;
   #localStreams = false;
+  #localIntrospection = false;
   #ports = new Map();
   #peers = new Map();
   #calls = new Map();
   #streams = new Map();
   #units = new Map();
   #interfaces = new Map();
-  #upstream = NO_UPSTREAM;
+  #upstream = null;
   #unlisten = null;
   #retired = new WeakSet();
   #connecting = false;
@@ -2719,11 +2736,11 @@ class MetacomRouter extends Emitter {
   }
 
   get server() {
-    return this.#hasUpstream() ? this.#upstream : null;
+    return this.#upstream;
   }
 
   get active() {
-    return this.#upstream.active;
+    return this.#upstream?.active ?? false;
   }
 
   constructor(options = {}) {
@@ -2732,9 +2749,10 @@ class MetacomRouter extends Emitter {
     if (callTimeout) this.#callTimeout = callTimeout;
     if (sweepInterval) this.#sweepInterval = sweepInterval;
     this.#localStreams = options.localStreams ?? false;
+    this.#localIntrospection = options.localIntrospection ?? false;
     this.#getClients = options.getClients ?? null;
     this.#upstream = createUpstream(options);
-    if (this.#hasUpstream()) this.#unlisten = this.#listen(this.#upstream);
+    if (this.#upstream) this.#unlisten = this.#listen(this.#upstream);
   }
 
   #listen(server) {
@@ -2797,7 +2815,7 @@ class MetacomRouter extends Emitter {
     this.#attempted = true;
     this.#interfaces.clear();
     this.#retireForwarding();
-    if (previous !== NO_UPSTREAM) {
+    if (previous) {
       this.#retired.add(previous);
       this.#closeRetired(previous);
     }
@@ -2832,12 +2850,8 @@ class MetacomRouter extends Emitter {
     }
   }
 
-  #hasUpstream() {
-    return this.#upstream !== NO_UPSTREAM;
-  }
-
   async open() {
-    if (!this.#hasUpstream() || this.#upstream.active) return;
+    if (!this.#upstream || this.#upstream.active) return;
     const upstream = this.#upstream;
     this.#connecting = !this.#attempted;
     try {
@@ -2860,12 +2874,14 @@ class MetacomRouter extends Emitter {
     this.#sweepTimer = null;
     this.#calls.clear();
     this.#streams.clear();
-    this.#upstream.close();
+    this.#upstream?.close();
   }
 
-  // Local method shadows server method with the same name
-  register(unit, methods) {
-    registerUnit(this.#units, unit, methods);
+  // Local method shadows server method with the same name,
+  // returns function that removes the methods registered by this call
+  register(unit, methods, options = {}) {
+    requirePublicAccess(options);
+    return registerUnit(this.#units, unit, methods);
   }
 
   broadcast(name, data) {
@@ -2907,7 +2923,7 @@ class MetacomRouter extends Emitter {
     port.start();
     this.#startSweep();
     this.emit('connect', id);
-    if (this.#upstream.active) return;
+    if (!this.#upstream || this.active) return;
     this.open().catch((error) => this.#escalate(error));
   }
 
@@ -2944,7 +2960,7 @@ class MetacomRouter extends Emitter {
   }
 
   #terminateUpstream(id) {
-    if (!this.#upstream.active) return;
+    if (!this.active) return;
     try {
       this.#upstream.send({ type: 'stream', id, status: 'terminate' });
     } catch (error) {
@@ -3024,10 +3040,11 @@ class MetacomRouter extends Emitter {
       return void sendError(port, id, BAD_REQUEST);
     }
     const { unit, name } = parseMethod(method);
+    const entry = this.#units.get(unit)?.get(name);
     const isIntrospect = unit === 'system' && name === 'introspect';
+    if (entry) return void this.#invoke(port, packet, entry.handler);
     if (isIntrospect) return void this.#introspect(port, packet, data);
-    const handler = this.#units.get(unit)?.get(name);
-    if (handler) return void this.#invoke(port, packet, handler);
+    if (!this.#upstream) return void sendError(port, id, SERVICE_UNAVAILABLE);
     this.#forwardCall(port, id, data, null);
   }
 
@@ -3053,7 +3070,10 @@ class MetacomRouter extends Emitter {
     const units = Array.isArray(args) ? args : [];
     const loaded = this.#ports.get(port).units;
     for (let i = 0; i < units.length; i++) loaded.add(units[i]);
-    const isReachable = this.#upstream.active || this.#connecting;
+    const allLocal =
+      this.#localIntrospection && units.every((unit) => this.#units.has(unit));
+    const isReachable = this.active || this.#connecting;
+    if (allLocal) return void this.#sendInterface(port, id, units);
     if (isReachable) return void this.#forwardCall(port, id, data, units);
     this.#sendInterface(port, id, units);
   }
@@ -3132,7 +3152,7 @@ class MetacomRouter extends Emitter {
       return;
     }
     if (this.#localStreams) return void this.#localStream(port, packet, data);
-    if (!this.#upstream.active) {
+    if (!this.active) {
       this.#streams.delete(id);
       return void sendError(port, id, SERVICE_UNAVAILABLE);
     }
@@ -3226,7 +3246,7 @@ class MetacomRouter extends Emitter {
     if (!stream?.upload || !FINAL_STATUSES.includes(status)) {
       return void sendError(port, id, BAD_REQUEST);
     }
-    if (stream.local || !this.#hasUpstream()) {
+    if (stream.local || !this.#upstream) {
       const readable = this.getStream(port, id);
       const isEnd = status === 'end';
       if (!isEnd) {
@@ -3253,7 +3273,7 @@ class MetacomRouter extends Emitter {
       sendError(port, id, UPSTREAM_REPLACED);
       return false;
     }
-    if (!this.#upstream.active) {
+    if (!this.active) {
       sendError(port, id, SERVICE_UNAVAILABLE);
       return false;
     }
@@ -3270,7 +3290,7 @@ class MetacomRouter extends Emitter {
       return void sendError(port, id, BAD_REQUEST);
     }
     stream.expires = 0;
-    if (stream.local || !this.#hasUpstream()) {
+    if (stream.local || !this.#upstream) {
       const readable = this.getStream(port, id);
       readable.push(payload).catch((error) => {
         if (this.#streams.get(id) !== stream) return;
@@ -3285,7 +3305,7 @@ class MetacomRouter extends Emitter {
 
   #forwardChunk(port, data) {
     if (this.#localStreams) return void this.#localChunk(port, data);
-    if (!this.#upstream.active) return;
+    if (!this.active) return;
     const { id } = chunkDecode(data);
     const stream = this.#streams.get(id);
     if (stream?.port !== port || !stream.upload) {
@@ -3419,8 +3439,9 @@ class PortLink extends PeerMode {
     return !this.#closed;
   }
 
-  register(unit, methods) {
-    registerUnit(this.#units, unit, methods);
+  register(unit, methods, options = {}) {
+    requirePublicAccess(options);
+    return registerUnit(this.#units, unit, methods);
   }
 
   async open() {
@@ -3525,7 +3546,7 @@ class PortLink extends PeerMode {
   async #serve(packet) {
     const { id, method, args } = packet;
     const route = typeof method === 'string' ? parseMethod(method) : {};
-    const handler = this.#units.get(route.unit)?.get(route.name);
+    const handler = this.#units.get(route.unit)?.get(route.name)?.handler;
     if (!handler) {
       const notFound = { type: 'callback', id, error: PORT_NOT_FOUND };
       return void this.#reply(notFound);
@@ -3555,7 +3576,7 @@ class PortLink extends PeerMode {
 // Answering RTC peers attached to one router, like tabs to a proxy
 class RtcHost extends PeerMode {
   #peer;
-  #options;
+  #rtc;
   #router;
   #reconnectTimeout;
   #sessions = new Map();
@@ -3563,10 +3584,14 @@ class RtcHost extends PeerMode {
 
   constructor(peer, options) {
     super();
+    if (options.upstream !== undefined || options.url !== undefined) {
+      throw new TypeError('An RTC host cannot have an upstream');
+    }
+    const { rtc, callTimeout } = options;
     this.#peer = peer;
-    this.#options = options;
+    this.#rtc = rtc;
     this.#reconnectTimeout = options.reconnectTimeout ?? RECONNECT_TIMEOUT_MS;
-    this.#router = new MetacomRouter({ ...options, localStreams: true });
+    this.#router = new MetacomRouter({ callTimeout, localStreams: true });
     this.#router.on('error', (error) => this.#report(error));
   }
 
@@ -3577,8 +3602,8 @@ class RtcHost extends PeerMode {
     return false;
   }
 
-  register(unit, methods) {
-    this.#router.register(unit, methods);
+  register(unit, methods, options) {
+    return this.#router.register(unit, methods, options);
   }
 
   broadcast(name, data) {
@@ -3587,7 +3612,7 @@ class RtcHost extends PeerMode {
 
   async open() {
     if (!this.#closed) return;
-    const { rtc } = this.#options;
+    const rtc = this.#rtc;
     const peers = Array.isArray(rtc) ? rtc : [rtc];
     const ids = new Set();
     for (let i = 0; i < peers.length; i++) {
@@ -3672,8 +3697,8 @@ class MetacomPeer extends Emitter {
     return this.#mode.active;
   }
 
-  register(unit, methods) {
-    this.#mode.register(unit, methods);
+  register(unit, methods, options) {
+    return this.#mode.register(unit, methods, options);
   }
 
   call(unit, name, args, options) {
@@ -3737,6 +3762,7 @@ const getWorkerUrl = () => {
 
 class MetacomProxy extends MetacomRouter {
   #scope;
+  #ready;
   #listener;
   #tabs = new Set();
   #connected = false;
@@ -3753,6 +3779,7 @@ class MetacomProxy extends MetacomRouter {
     super({ ...options, url: options.url ?? getWorkerUrl(), getClients });
     this.#connected = this.active;
     this.#scope = scope;
+    this.#ready = options.ready;
     this.#listener = (event) => this.#control(event);
     scope.addEventListener('message', this.#listener);
     this.on('connect', (id) => this.#tabs.add(id));
@@ -3765,7 +3792,22 @@ class MetacomProxy extends MetacomRouter {
   #control(event) {
     const type = event.data?.type;
     const handler = Object.hasOwn(CONTROL, type) ? CONTROL[type] : null;
-    if (handler) handler(this, event);
+    if (!handler) return;
+    if (type !== 'metacom:connect' || !this.#ready) {
+      handler(this, event);
+      return;
+    }
+    const connect = async () => {
+      try {
+        await this.#ready();
+        handler(this, event);
+      } catch (error) {
+        event.ports[0]?.close();
+        event.source?.postMessage({ type: 'metacom:reset' });
+        throw error;
+      }
+    };
+    event.waitUntil(connect());
   }
 
   // Tab waits for ready before it treats the port as connected
@@ -3808,6 +3850,7 @@ export {
   encodeEvent,
   emitError,
   isId,
+  requirePublicAccess,
   registerUnit,
   expectCall,
   takeCall,
