@@ -8,12 +8,7 @@ const assert = require('node:assert');
 
 const { Server } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
-
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
+const { logger, readText } = require('./helpers/server.js');
 
 class ProcedureMock {
   constructor({ access = 'public', handler }) {
@@ -30,8 +25,6 @@ class ProcedureMock {
   }
 }
 
-const noop = () => {};
-
 const createApplication = (api) => {
   const introspect = (units = []) => {
     const result = {};
@@ -45,7 +38,7 @@ const createApplication = (api) => {
   };
 
   return {
-    console: { log: noop, info: noop, warn: noop, error: noop, debug: noop },
+    console: logger,
     static: { constructor: { name: 'Static' } },
     auth: { saveSession: async () => {} },
     getMethod: (unit, _version, method) => {
@@ -85,6 +78,12 @@ test('Integration / Metacom client with Server', async (t) => {
           return `Hello, ${name}`;
         },
       },
+      connection: {
+        handler: async (_args, { client }) => ({
+          peer: client.connection,
+          frozen: Object.isFrozen(client.connection),
+        }),
+      },
       fail: {
         handler: async () => {
           const error = new Error('Boom');
@@ -105,13 +104,8 @@ test('Integration / Metacom client with Server', async (t) => {
       readUpload: {
         handler: async ({ id }, context) => {
           const stream = context.client.getStream(id);
-          const chunks = [];
-          for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-          return {
-            name: stream.name,
-            size: stream.size,
-            data: Buffer.concat(chunks).toString('utf8'),
-          };
+          const data = await readText(stream);
+          return { name: stream.name, size: stream.size, data };
         },
       },
       download: {
@@ -140,6 +134,15 @@ test('Integration / Metacom client with Server', async (t) => {
     await client.load('test');
     const result = await client.api.test.hello({ name: 'Max' });
     assert.strictEqual(result, 'Hello, Max');
+    const { peer, frozen } = await client.api.test.connection();
+    assert.deepStrictEqual(peer, {
+      transport: 'websocket',
+      secure: false,
+      localAddress: '127.0.0.1',
+      remoteAddress: '127.0.0.1',
+      origin: '',
+    });
+    assert.strictEqual(frozen, true);
   });
 
   await t.test('HTTP RPC: load and call public method', async () => {
@@ -148,6 +151,8 @@ test('Integration / Metacom client with Server', async (t) => {
     await client.load('test');
     const result = await client.api.test.hello({ name: 'Ada' });
     assert.strictEqual(result, 'Hello, Ada');
+    const { peer } = await client.api.test.connection();
+    assert.strictEqual(peer, null);
   });
 
   await t.test('WS RPC: propagates method errors', async () => {

@@ -885,13 +885,21 @@ export class MetacomRtcBridge {
 }
 
 export class ServerTransport extends Emitter {
+  // Address of the visitor, see the trustedProxies option of Server
   source: string;
   constructor(source: string);
   close(): void;
+  // Link of the accepted client, unknown when the transport does not say
+  hop(): ProtectionHop;
   getCookies(): Record<string, string>;
   sendSessionCookie(token: string): void;
   removeSessionCookie(): void;
   drain(): Promise<void>;
+  // Optional: stop and restart reading while received data waits
+  pause?(): void;
+  resume?(): void;
+  // Optional: bytes a message may have, asked for each one
+  limitMessages?(limit: (isBinary: boolean) => number): void;
   error(code?: number | string, options?: ErrorOptions): void;
   send(obj: object, code?: number): void;
   write(data: string | Buffer, code?: number): boolean | void;
@@ -915,11 +923,28 @@ export class ServerHttpTransport extends ServerTransport {
   removeSessionCookie(): void;
 }
 
+export interface WebSocketPeerInfo {
+  readonly transport: 'websocket';
+  readonly secure: boolean;
+  readonly localAddress: string;
+  readonly remoteAddress: string;
+  // Origin of the page that opened it, empty for a client that sent none
+  readonly origin: string;
+}
+
 export class ServerWsTransport extends ServerTransport {
   static capabilities: TransportCapabilities;
+  readonly peer: WebSocketPeerInfo;
   connection: Connection;
-  constructor(req: IncomingMessage, connection: Connection);
+  constructor(
+    req: IncomingMessage,
+    connection: Connection,
+    options?: Pick<TransportOptions, 'trustedProxies'>,
+  );
   write(data: string | Buffer): boolean;
+  pause(): void;
+  resume(): void;
+  limitMessages(limit: (isBinary: boolean) => number): void;
 }
 
 export class ServerEventTransport extends ServerTransport {
@@ -936,7 +961,30 @@ export interface ApplicationContext {
     constructor: { name: string };
     serve(path: string, transport: Transport): void;
   };
-  getMethod?(unit: string, version: string, methodName: string): object | null;
+  getMethod?(
+    unit: string,
+    version: string,
+    methodName: string,
+  ): Procedure | null;
+  // Fallback when getMethod supplies no explicit system/introspect.
+  introspect?(
+    units: string[],
+    context: Context,
+  ): Record<string, object> | Promise<Record<string, object>>;
+}
+
+// Method a host resolves for a call. enter() runs before invoke() with the
+// call context and may refuse it: an error with a numeric code is answered
+// with that code, any other with 503. leave() gets the same context after
+// invoke(), and also when the call was cancelled before invoke()
+export interface Procedure {
+  access?: string;
+  // Invoked only for a call that arrived sealed, or over a local link;
+  // any other call is answered EPROTECTION
+  protect?: boolean;
+  enter(context?: Context): Promise<void>;
+  leave(context?: Context): void;
+  invoke(context: Context, args: any): unknown;
 }
 
 export type ServerHandler = (
@@ -947,15 +995,20 @@ export type ServerHandler = (
 export interface ServerRequest {
   req: IncomingMessage;
   res: ServerResponse;
+  source: string;
 }
 
-export interface Options {
+export interface Options extends UnclaimedStreamOptions {
   host: string;
   port: number;
   kind?: 'server' | 'balancer';
   protocol?: string;
   ports?: Array<number>;
   cors?: { origin: string };
+  // Origins of pages that may open a WebSocket or call over HTTP, ['*'] for
+  // any. By default a WebSocket is open to cors.origin when it is set, else
+  // to any, and HTTP to any. A program that sends no Origin may do both
+  origins?: Array<string>;
   nagle?: boolean;
   key?: string;
   cert?: string;
@@ -967,19 +1020,60 @@ export interface Options {
   retry?: number;
   websocketPath?: string;
   generateId?: () => string;
+  // Bytes of an HTTP request body, 4 MiB by default
   maxBodySize?: number;
+  // The same for a request without the cookie of a session that is in the
+  // memory of the process, 256 KiB by default
+  maxInitialBodySize?: number;
+  // Bytes of any WebSocket message, 16 MiB by default
   maxMessageSize?: number;
+  // Bytes of a WebSocket text message, 4 MiB by default
+  maxTextSize?: number;
+  // The same while the client is not known, 256 KiB by default: it has no
+  // application session, and no endpoint session with a client key that
+  // `trusted` or `verify` accepted
+  maxInitialTextSize?: number;
+  // Bytes of a binary WebSocket message of such a client, 1 MiB by default
+  maxInitialBinarySize?: number;
+  // Calls in flight of one connection, 1024 by default; past them a new one
+  // is answered 429
+  maxCalls?: number;
+  // Packets that break the protocol a connection may send, 8 by default;
+  // the next one closes it
+  maxMalformedPackets?: number;
+  // Milliseconds in which a WebSocket message that has begun has to end or to
+  // bring 64 KiB more, 30000 by default. So a message may take the limit of
+  // its size divided by 64 KiB of them: 256 for the 16 MiB of a binary one.
+  // Output that waits, a reply over HTTP too, has to move by 1 MiB, or all of
+  // it, in each 16 of them
+  messageTimeout?: number;
+  // Responder policy for every client
+  protection?: ProtectionPolicy;
+  // Addresses and subnets of HTTP proxies, such as '10.0.0.1', '10.0.0.0/8'
+  // or 'fd00::/8'. Only on a connection from one of them client.source is
+  // read from X-Forwarded-For. Empty by default, an invalid entry throws
+  trustedProxies?: string[];
+  // Bytes waiting to be sent to a client above which its connection is no
+  // longer read, 16 MiB by default. Each packet counts 256 besides its own,
+  // one reply the socket has begun to send does not count
+  maxUnsentBytes?: number;
 }
 
 export interface ErrorOptions {
   id?: string;
   error?: Error;
+  // The error is logged, the reply carries the status text of the code
+  hidden?: boolean;
 }
 
 export interface TransportOptions {
   headers?: Record<string, string>;
   maxBodySize?: number;
+  maxInitialBodySize?: number;
+  hasSession?: (token: string) => boolean;
+  messageTimeout?: number;
   generateId?: () => string;
+  trustedProxies?: BlockList | null;
 }
 
 export interface Auth {
@@ -995,25 +1089,98 @@ export interface Auth {
 export type EventName = PropertyKey;
 
 export class Client extends Emitter {
+  // Address of the visitor: the TCP peer, or behind a trusted proxy the
+  // address it forwarded. connection.remoteAddress stays the TCP peer
   source: string;
+  readonly connection: WebSocketPeerInfo | null;
+  // True from the moment the connection is closed, before the event 'close':
+  // who keeps something for the client until 'close' refuses it then. An HTTP
+  // client is closed once its reply is sent
+  readonly closed: boolean;
+  // Facts about the link of this client, fixed for the connection
+  readonly protection: Protection;
+  // 32 bytes both ends of the established endpoint session derive for an
+  // application label (visible ASCII, no spaces, 1 to 64, not 'metacom/...')
+  // and a context of at most 1024 bytes, absent meaning empty. Rejects with
+  // EPROTECTION without a session, from close() or the start of its
+  // teardown on, and when it ends meanwhile
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
   session: Session | null;
   streams: Map<string, MetaReadable | MetaWritable>;
+  calls: Map<string, AbortController>;
   constructor(
     transport: ServerTransport,
     context: ApplicationContext,
-    options?: { generateId?: () => string },
+    options?: Pick<
+      Options,
+      | 'generateId'
+      | 'maxCalls'
+      | 'maxTextSize'
+      | 'maxInitialTextSize'
+      | 'maxInitialBinarySize'
+      | 'maxMalformedPackets'
+      | 'maxUnsentBytes'
+      | 'maxUnclaimedStreams'
+      | 'maxUnclaimedBytes'
+      | 'maxInitialUnclaimedBytes'
+    >,
   );
   error(code: number, options?: ErrorOptions): void;
-  send(obj: object, options?: { code?: number; method?: string }): void;
-  createContext(): Context;
+  // Answers a call that needed an endpoint session with EPROTECTION
+  refuse(id: string, method?: string): void;
+  // Answers an error in a packet and logs it as one line without a stack.
+  // protect: seal the answer, as that of a sealed packet is
+  refusePacket(
+    code: number,
+    id: string,
+    error?: Error | null,
+    protect?: boolean,
+  ): void;
+  // protect: seal the packet or throw EPROTECTION
+  send(
+    obj: object,
+    options?: { code?: number; method?: string; protect?: boolean },
+  ): void;
+  createContext(signal?: AbortSignal, sealed?: boolean): Context;
+  cancel(id: string): void;
+  // An event in the server's selection is sealed or throws EPROTECTION
   emit(name: EventName, data: unknown): Promise<void>;
   sendEvent(name: string, data?: unknown): void;
-  getStream(id: string): MetaReadable | MetaWritable;
-  createStream(name: string, size: number, id?: string): MetaWritable;
+  // Whether a method or event name is in the server's selection
+  selects(name: string): boolean;
+  // Whether a stream of this client travels sealed
+  protects(id: string): boolean;
+  // As many calls in flight as `maxCalls` allows
+  readonly busy: boolean;
+  // Inbound streams of this client that no handler claimed yet
+  readonly quota: StreamQuota;
+  // Claims an inbound stream. With `sealed`, whether the call that asks is
+  // sealed, a stream that differs from it throws EPROTECTION; without it any
+  // stream is given, so a handler uses context.getStream
+  getStream(id: string, sealed?: boolean): MetaReadable | MetaWritable;
+  // Gives a chunk to an inbound stream; while a claimed reader can not take
+  // it the connection is not read. A reader that takes nothing for 30 s
+  // fails the stream
+  push(stream: MetaReadable, payload: Uint8Array): Promise<unknown>;
+  createStream(
+    name: string,
+    size: number,
+    id?: string,
+    options?: StreamProtection,
+  ): MetaWritable;
+  // A session stays in memory while a client holds it. False once the
+  // client is closed
   initializeSession(token: string, data?: object): boolean;
+  // Ends the session for every client that holds it: their next calls have
+  // none and nobody restores it
   finalizeSession(): boolean;
+  // Also sets the token cookie over HTTP: host-only, HttpOnly,
+  // SameSite=Lax, Secure over TLS to this server or to a trusted proxy that
+  // sends X-Forwarded-Proto: https, ending with the browser session
   startSession(token: string, data?: object): boolean;
+  // A session another client of this process holds
   restoreSession(token: string): boolean;
+  // Ends the endpoint session at once, then closes the transport
   close(): void;
   destroy(): void;
 }
@@ -1076,6 +1243,12 @@ export interface ListenerOptions {
   handlers?: ListenerHandlers;
   nagle?: boolean;
   timeouts?: ListenerTimeouts;
+  // Requests of one HTTP/2 connection that are not answered yet, 100 by
+  // default; a client that keeps to it has the next ones wait
+  maxConcurrentStreams?: number;
+  // Open TCP connections of all ports together, no limit by default. One past
+  // it is closed at once
+  maxConnections?: number;
   console?: Console;
 }
 
@@ -1095,12 +1268,16 @@ export class Server extends Emitter {
   httpServer: HttpServer | HttpsServer;
   wsServer: WebsocketServer | null;
   constructor(context: ApplicationContext, options: Options);
+  // protect: the methods run only for calls that arrived sealed
   register(
     unit: string,
     methods: Record<string, ServerHandler>,
-    options?: { access?: string },
-  ): void;
+    options?: { access?: string; protect?: boolean },
+  ): Unregister;
+  prepare(): Promise<void>;
   listen(): Promise<Server>;
+  // Wait for RPC replies and local writes. False on timeout (default 5000 ms).
+  drain(timeout?: number): Promise<boolean>;
   close(): Promise<void>;
   on(name: 'request', listener: (request: ServerRequest) => void): void;
   on(name: string, listener: (...args: any[]) => void): void;
@@ -1111,6 +1288,8 @@ export interface State {
 }
 
 export class Session {
+  // Held by a client; false once it was finalized or the last one left
+  readonly active: boolean;
   token: string;
   state: State;
   constructor(token: string, data: State, context: ApplicationContext);
@@ -1118,10 +1297,25 @@ export class Session {
 
 export class Context {
   client: Client;
+  // Aborts with ECANCELED when the caller cancels and with ECONNRESET when
+  // the connection closes. A host may replace it with a signal that follows
+  // this one (`AbortSignal.any([context.signal, own])`), never drop it.
+  signal: AbortSignal;
   uuid: string;
   state: Record<string, unknown>;
   session: Session | null;
-  constructor(client: Client);
+  readonly protection: Protection | null;
+  // The call arrived sealed in the endpoint session of its connection, so
+  // protection.endpoint.peer made it: the basis for authorization by key.
+  // False on a local link, where protection.selected is 'local'
+  readonly sealed: boolean;
+  // The client's exportBinding; EPROTECTION for a context without a client
+  exportBinding(label: string, context?: Uint8Array): Promise<Uint8Array>;
+  constructor(client: Client, signal?: AbortSignal, sealed?: boolean);
+  // Sealed when the call was
+  createStream(name: string, size: number, id?: string): MetaWritable;
+  // In a sealed call an unsealed stream throws EPROTECTION
+  getStream(id: string): MetaReadable | MetaWritable;
 }
 
 export interface CallPacket {
@@ -1129,6 +1323,15 @@ export interface CallPacket {
   id: string;
   method: string;
   args: object;
+  // Read by routers only, ms, 0 means no timer
+  timeout?: number;
+  // Read by routers only, ids of the uploads the call reads
+  streams?: string[];
+}
+
+export interface CancelPacket {
+  type: 'cancel';
+  id: string;
 }
 
 export interface StreamPacket {
@@ -1144,6 +1347,8 @@ export function createProxy<T extends object>(
   save?: (data: T) => void,
 ): T;
 
+// Chunk of a host. In a session a link writes it with a kind byte after
+// the id (0x00 plain, 0x01 sealed record) and gives the host back this
 export function chunkEncode(id: string, payload: Uint8Array): Uint8Array;
 export function chunkDecode(chunk: Uint8Array): {
   id: string;

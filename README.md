@@ -82,6 +82,15 @@ can be registered on it: handlers get `(args, context)` like worker and peer
 handlers, and the built-in `system/introspect` describes registered units
 when the application has no introspection of its own.
 
+An application with `getMethod` can supply `introspect(units, context)`.
+It receives the requested names, including versions such as `chat.2`, and
+returns the visible methods keyed by those names. This hook owns the whole
+description. An explicit `system/introspect` procedure takes precedence and
+keeps its access, admission and shutdown checks. The fallback is public
+and follows the server's protection policy. Use the RPC envelope at
+`POST /api` to pass an array. The URL form merges body and query fields
+into an object.
+
 ```js
 const { Server } = require('metacom');
 
@@ -102,7 +111,305 @@ Event data frozen with `Object.freeze` is treated as immutable: when it is
 emitted to many clients, the packet is serialized once.
 Registered units are `public` unless `access` is given; a method registered
 with a name the application also has shadows the application one.
-`isApiPath(url)` tells metacom paths from the rest.
+`isApiPath(url)` tells metacom paths from the rest. A `request` handler that
+frees something on `close` of its reply has to listen to `close` of `req.socket`
+as well: over HTTP/1 Node.js may not tell a reply that waits behind another one.
+
+`register` on `Server`, `MetacomRouter`, `MetacomProxy`, `MetacomPeer` and a
+direct WebRTC client checks all handlers before publishing the group. A
+failed registration leaves existing methods in place. The returned
+`unregister()` removes the methods of that registration and drops an empty
+unit. A newer registration of the same name survives the removal of an
+older one. Calling the remover again does nothing. Introspection reads the
+same registry, so a removed method disappears from it. Calls already running
+keep their handler. Hosts without sessions (`MetacomRouter`,
+`MetacomProxy`, `MetacomPeer` and direct WebRTC clients) accept `access`
+`'public'` or none. Any other value throws a `TypeError`.
+
+```js
+const unregister = server.register('chat', { send });
+unregister(); // `chat/send` answers 404 again
+```
+
+Handler `context.signal` is an `AbortSignal` of the call. It aborts with
+`{ code: 'ECANCELED' }` when the caller sends a cancel packet and with
+`{ code: 'ECONNRESET' }` when the connection closes. A cancel is accepted only
+from the connection that made the call, so one client cannot stop the call of
+another, and a cancel for an unknown or already answered id is ignored. A call
+that is aborted is not answered, even if its handler returns later, and one
+that waits in `proc.enter()` is not invoked. A host that wraps handlers, for
+example with its own timeout, may replace `context.signal` with
+`AbortSignal.any([context.signal, own])`, never drop the original. A second
+active call with the same id on one connection is answered `409`.
+A cancel packet posted to the HTTP `/api` is answered `400`: a request is one
+call and has nothing to cancel.
+`client.createContext(signal)` is the host side of it.
+
+### Errors
+
+A handler that returns an `Error` fails the call with its `message` and
+`code` (`500` when absent). Over HTTP, WebSocket and in both directions
+over WebRTC, a thrown error keeps its text only with a numeric `code`,
+`ETIMEOUT` (answered with the code `408`, but not one of a system call such as
+a DNS query) or `EPROTECTION`. For any other exception
+the caller gets `500 Internal Server Error`.
+
+The HTTP status is the code of the error, but for a call that ran out of time:
+its status is `504` while the `code` in the body stays `408`. The status `408`
+would let a client send the request again by itself, and the handler may still
+be at work on the first one.
+
+`isMetacomError(error)` tells whether Metacom itself wrote the text of an error
+whose `code` is not a number, such as `ETIMEOUT` or `EPROTECTION`. A driver may
+use the same codes with a text about the host, and `MetacomError` may carry any
+text a peer replied with. An error of Metacom that came over a `MessagePort` is
+recognized too, and so is `EPROTECTION` from a server. A server answers a thrown
+`ETIMEOUT` with the code `408`, which is not recognized.
+
+`Server` logs the stack. An unexpected exception in `proc.enter()` gives
+`503 Service Unavailable`. On WebRTC, listen for `error` on the local
+`MetacomPeer` or `Metacom` to receive the original error with its stack.
+Local calls between a tab and its worker and calls over a `MetacomPeer`
+`MessagePort` keep the text of thrown errors.
+The first two map codes as `Server` does, a port passes any code.
+
+### Sessions
+
+`client.startSession(token, data)` keeps a session in the memory of the
+process and, over HTTP, sets the `token` cookie: `Path=/`, `HttpOnly`,
+`SameSite=Lax`, `Secure` over TLS or when a proxy in `trustedProxies` sends
+`X-Forwarded-Proto: https`, without `Domain`, so it goes to this host only,
+and without `Expires`, so it ends with the browser session.
+`client.restoreSession(token)` attaches a session that another client of
+the process holds. A session stays in memory while a client holds it; the
+last one that closes or starts another session lets it go.
+`finalizeSession()` ends it for every client that holds it: their next
+calls have no session, get `403` from methods that need one, and nobody
+restores it. A call still waiting in `proc.enter()` loses it too.
+`session.active` tells a running handler whether it still holds. After the
+client disconnected, `startSession` returns `false`. An HTTP request is one
+client, so a session it starts ends with its response unless a WebSocket
+client holds it.
+
+`client.closed` is `true` from the moment the connection is closed, before the
+event `close`. A handler that keeps something for a client until its `close`
+looks at it first, after the last `await`: the event of a closed client does not
+come again. The client of a `MetacomRouter` handler has it too.
+
+Keep sessions that outlive connections in the
+application, for example in its database.
+
+### Limits of a connection
+
+Some limits are lower while a client is not known to the server. It is known
+while one of these holds:
+
+- It has an application session: a handler called
+  `client.startSession(token, data)`, `client.initializeSession(token, data)` or
+  `client.restoreSession(token)` for it, usually after its sign-in, and nobody
+  called `finalizeSession()` since.
+- Its endpoint session is established and `trusted` or `verify` in the
+  `protection` of the server accepted the key of the client.
+
+While `verify` works on a key the client is not known. The server does not read
+a WebSocket meanwhile, so an honest client may write a large message right
+behind its handshake: it is measured after the verdict.
+
+A key alone does not count, a client can make as many as it likes. Nor does a
+sign-in the application only remembers itself, in a field of its own or in a
+database: it has to call one of the three methods, or give a `verify`. A server
+that needs larger messages from clients it does not know raises the options
+`maxInitial...` below.
+
+- A reply waits in memory while the socket is full. Above `maxUnsentBytes`
+  (16 MiB by default, counting 256 bytes for each packet besides its own) the
+  server stops reading that connection, so it sends no more calls, and reads
+  again below a quarter of it. A reply the socket has begun to send is not
+  counted, so a connection may hold one of any size besides. A connection above
+  the mark has to take 256 KiB, or a quarter of a smaller mark, in each two
+  minutes, else it is closed with alert `limit`; where the system holds 2 MiB,
+  see the next point, that needs about 140 kbit/s. So reading stops for about 96
+  minutes at most, unless running calls and events add more.
+- Output that waits in the socket has to move by 1 MiB, or all of it if less,
+  in each 16 times `messageTimeout`, 8 minutes, else the connection is closed,
+  whatever the client sends. That is the rate asked of a message, about 17
+  kbit/s. The time is long because a system tells of room in its own buffer only
+  after much of it has left: on a fast link that slows down up to 2 MiB, which
+  then needs about 35 kbit/s. A message is written in pieces of 256 KiB, so a
+  long one that is being read shows it.
+- The WebSocket heartbeat looks every 10 seconds whether anything arrived from
+  the client, a part of an unfinished frame included, or whether it took output
+  that waited for it. A client that did neither gets a ping. Its pong comes only
+  after all output before the ping: it has 30 seconds for each 64 KiB the server
+  sent lately, 8 minutes at most, and is closed 10 seconds after the ping when
+  that was little. So a client that only reads, or whose pong waits behind its
+  own large message, is not taken for dead.
+- Pings of a client that arrive while its socket still sends something get
+  one pong, for the last of them.
+- A stream that a client opened and no handler took with `getStream` is
+  unclaimed. A connection holds at most `maxUnclaimedStreams` (4096) of
+  them, together at most `maxUnclaimedBytes` (64 MiB), each counting its
+  id, its name and 256 bytes, and 256 for each chunk besides its own. While
+  the client is not known the bytes are at most `maxInitialUnclaimedBytes` (4
+  MiB). A stream past either bound is answered `429`, a chunk past the bytes
+  fails its stream with `400`. A stream may still arrive before the call that
+  reads it.
+- While a claimed stream has more chunks than its reader took (its
+  `highWaterMark`, 32 chunks), the server stops reading the connection,
+  so other calls of the connection wait as well. A stream whose reader
+  takes nothing for 30 seconds fails with `400`; a slow reader that keeps
+  taking chunks does not, however many wait. At most 64 MiB of one stream
+  waits for its reader.
+- A WebSocket text message has at most `maxTextSize` bytes (4 MiB by
+  default), and `maxInitialTextSize` (256 KiB) while the client is not
+  known. A sealed call is about a
+  third longer than its packet. A binary message, such as a chunk of a
+  stream, has at most `maxMessageSize` (16 MiB), which bounds texts too, and
+  `maxInitialBinarySize` (1 MiB) while the client is not known. An
+  uploader of `createBlobUploader` sends chunks of 64 KiB, `stream.write`
+  sends what it is given as one message. A message past its limit closes the
+  connection with code `1009` once its length is declared, before its payload
+  arrives.
+- A WebSocket message counts 256 bytes for each of its fragments against its
+  limit. In one frame or in many, it goes on while each `messageTimeout` (30
+  seconds) brings 64 KiB of it, about 17 kbit/s: a text of 4 MiB takes 32
+  minutes at most, a binary message of `maxMessageSize` (16 MiB) about 2 hours,
+  a message under 64 KiB one timeout. A slower one closes the connection with
+  `1008`. The time does not run while the server itself has stopped reading the
+  connection, and goes on where it stopped; what has arrived of the message is
+  kept, within its limit, and the pause is bounded above. Browsers built on
+  Chromium fragment large messages, others send them in one frame.
+- A connection has at most `maxCalls` (1024) calls in flight, running or
+  waiting in the queue of their procedure; a new one is answered `429`. A
+  cancelled call counts until its handler returns.
+- A connection may send `maxMalformedPackets` (8) packets that break the
+  protocol: text that is not JSON, an unknown type, a missing or wrong
+  field. Each is answered, the next one closes the connection. A chunk or
+  an end of a stream the server no longer has is answered `400` and does
+  not count.
+- An error in a packet is logged as one line without a stack. Text of the
+  client in it is cut to 200 characters, its control characters are
+  escaped. Errors of handlers are logged with their stack and causes: the
+  message cut to 1000 characters and escaped, so only frames, at most 50, are on
+  lines of their own.
+- A connection the server closes for one of these limits, with code `1008` or
+  `1009`, leaves one line with the source, the code and the reason. A failed
+  endpoint session leaves one with its own code instead.
+- The body of an HTTP request has at most `maxBodySize` bytes (4 MiB by
+  default), and `maxInitialBodySize` (256 KiB) unless the request has the
+  cookie of a session that is in the memory of the process, so one a WebSocket
+  client or a running call holds. A longer one is answered `413`. Nothing else
+  is known of a client before its body is read. An application whose HTTP
+  clients send longer bodies otherwise raises `maxInitialBodySize`.
+- A reply over HTTP has to move by 1 MiB, or all of it if less, in each 16
+  times `messageTimeout`, 8 minutes, like output of a WebSocket. Else its
+  connection is closed, over HTTP/2 only its stream. The time a reply waits
+  behind an earlier one of its connection does not count. A host that answers
+  requests outside `/api` limits its own replies.
+
+### Sending replies before shutdown
+
+Stop admitting calls in the host, then `await server.drain(remainingMs)`
+before closing the listener and server. This waits for queued and running
+RPCs on current connections, including sealing replies and flushing local
+writes. A disconnected caller releases the wait. No acknowledgement from
+the peer is required.
+
+The result is `true` on completion or `false` when the budget expires
+(default 5000 ms). A zero budget allows only an immediate check. Expiry
+leaves calls and connections alone. Calling `close()` directly can discard
+unsent replies.
+
+### Behind an HTTP proxy
+
+`client.source` is the address of the visitor, used in logs and by hosts
+for limits by address. For requests outside the API, the server emits
+`request` with `{ req, res, source }` using the same address rule.
+By default it is the address of the TCP connection,
+so behind a proxy such as nginx every visitor has the proxy's address.
+List the proxies in `trustedProxies`: addresses and subnets in CIDR
+notation, IPv4 or IPv6.
+
+```js
+const server = new Server(application, {
+  host,
+  port,
+  protocol: 'http',
+  trustedProxies: ['127.0.0.1', '10.0.0.0/8', 'fd00::/8'],
+});
+```
+
+- `X-Forwarded-For` is read only when the TCP connection comes from a
+  listed address. From any other address the header is ignored, so a
+  visitor cannot choose its own `source`.
+- Each proxy appends the address it received the request from. Metacom
+  walks the list from its end and takes the first address that is not a
+  trusted proxy. Entries the visitor wrote stay to the left of it. When
+  every entry is a trusted proxy, the leftmost is taken.
+- Several `X-Forwarded-For` headers count as one list in their order.
+  Entries may carry a port, as in `203.0.113.7:4711` or `[2001:db8::7]:443`.
+  The port is dropped. A malformed entry, such as `unknown`, stops the walk:
+  `source` is then the trusted proxy that wrote it.
+- An IPv4-mapped IPv6 address, such as `::ffff:10.0.0.1`, matches an IPv4
+  entry and the other way round.
+- The same rules apply to HTTP requests and to the WebSocket upgrade.
+  `client.connection.remoteAddress` of a WebSocket client and the hop in
+  `client.protection` keep the address of the TCP connection. The
+  `Forwarded` header is not read.
+- The list is checked when the `Server` is created. An entry with a port,
+  a zone, a prefix out of range or any other text throws a `TypeError`.
+  The default is an empty list, which trusts no proxy.
+
+The proxy must append the address it sees or replace the header with it.
+A proxy that passes the visitor's header on unchanged lets the visitor
+choose `source`. For nginx use
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and
+`proxy_set_header X-Forwarded-Proto $scheme;`, which makes the session
+cookie `Secure`.
+
+### Origins of clients
+
+CORS only tells which pages may read a reply. A page of any site can open a
+WebSocket from the browser of its visitor, or call a method over HTTP without
+seeing the result. `origins` lists the origins that may do either, any other one
+is refused with `403`:
+
+```js
+const server = new Server(application, {
+  host,
+  port,
+  protocol: 'http',
+  origins: ['https://example.com', 'https://chat.example.com:8443'],
+});
+```
+
+Without `origins` only `cors.origin` may open a WebSocket, or any origin when
+it is not set or is `'*'`, and any page may call over HTTP. `origins: ['*']`
+accepts any in each case. A server that also serves its own pages lists their
+origin too. A client that sends no `Origin`, as programs other than browsers do,
+is accepted. A handler reads the origin of a WebSocket client in
+`context.client.connection.origin`.
+
+A browser names no `Origin` when a page loads an image or a frame or opens
+another page. It says in `Sec-Fetch-Site` that a page of another origin asked,
+and with `origins` such a call over HTTP is refused too. One case is let
+through, so that a visitor can come back from, say, a payment service: a request
+whose reply the browser opens as a page of its own. Know what that leaves open:
+
+- A page of any site can cause such a request, by itself and without a click. It
+  does not see the reply.
+- The browser sends the session cookie with it, which is `SameSite=Lax`.
+- Any method can be called so: `/api/unit/method?args` takes `GET` for each one.
+- A browser that sends no `Sec-Fetch-Site` is taken for a program, whatever the
+  page loads. Old browsers do not send it, and no browser does to a server that
+  it reaches over plain HTTP, other than `localhost`.
+
+So an application should change nothing on such a call. A handler does not see
+the HTTP method: one that changes something refuses a client whose
+`context.client.connection` is `null`, which is one over HTTP or a port, or asks
+for a secret in its arguments that a page of another site can not know. A host
+that keeps a session cookie of its own sets it `SameSite=Strict`, or `Lax` and
+checks the method before it trusts the cookie. And it serves over TLS.
 
 ## Listener
 
@@ -127,6 +434,24 @@ const listener = new Listener({
 });
 await listener.listen();
 ```
+
+One HTTP/2 connection has at most `maxConcurrentStreams` (100) requests that
+are not answered yet. Browsers know the limit from the settings of the server
+and let further requests wait, one sent past it is refused.
+
+`maxConnections` limits the open TCP connections of all ports of the listener
+together, from the moment they are accepted, whatever their protocol. One past
+it is closed at once, without an answer. There is no limit by default. Set it
+to what the memory of the process allows. It does not tell clients apart: one
+address can take all the places. Limiting the connections of an address is the
+work of the proxy in front, such as `limit_conn` of nginx. Datagrams over UDP
+have no connection and are not counted.
+
+An HTTP server behind `Listener` does not listen itself. `listen()` starts
+its `headersTimeout` and `requestTimeout` checks as `server.listen()` would,
+so a request that takes longer than `requestTimeout` (300 seconds by
+default in Node.js) is answered `408`. Raise it on the server where longer
+uploads are valid.
 
 ## Streams over Websocket
 
