@@ -19,6 +19,12 @@
   copied once, and an RTC host parses each packet once and reads its SDP
   only for protected traffic. A listener lets go of the first bytes of a
   connection once its protocol is known.
+- `Listener` keeps no TLS contexts by server name, so names chosen by
+  clients cannot grow its memory. It calls `secureContext` a second time
+  during each handshake: return a ready context instead of creating one.
+- `Server.listen` announces success once after retrying a busy port. Later
+  errors of the HTTP server go to `console.error`: the first one used to
+  disappear and the next one could end the process.
 - Every connection describes its protection as facts: `metacom.protection`,
   `client.protection`, `Context#protection`, `RouterClient#protection`,
   `ProxyContext#protection` and `peer.protection(peerId)` hold one frozen,

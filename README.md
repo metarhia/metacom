@@ -136,6 +136,19 @@ A cancel packet posted to the HTTP `/api` is answered `400`: a request is one
 call and has nothing to cancel.
 `client.createContext(signal)` is the host side of it.
 
+### Sending replies before shutdown
+
+Stop admitting calls in the host, then `await server.drain(remainingMs)`
+before closing the listener and server. This waits for queued and running
+RPCs on current connections, including sealing replies and flushing local
+writes. A disconnected caller releases the wait. No acknowledgement from
+the peer is required.
+
+The result is `true` on completion or `false` when the budget expires
+(default 5000 ms). A zero budget allows only an immediate check. Expiry
+leaves calls and connections alone. Calling `close()` directly can discard
+unsent replies.
+
 ## Listener
 
 `Listener` takes one port and tells protocols apart by the first bytes. TLS
@@ -731,13 +744,14 @@ metacom.protection.endpoint;
   signature against `publicKey`; a hook that throws or signs anything else
   fails the handshake. A function as `identity` is asked again at every
   handshake; on a responder, one that returns `null` fails the handshake
-  with `EHANDSHAKE` rather than answering `unsupported`. A `privateKey` is
-  checked against its `publicKey` once, before the first connection:
-  `open()` and `listen()` reject a mismatched pair with `TypeError`. A
-  `Server` that a `Listener` serves never calls `listen()`, so it learns of
-  a mismatch only at a handshake, which fails with `EHANDSHAKE` because
-  every signature is checked against `publicKey`. A `credential` is JSON of
-  at most 64 KiB shown to the peer.
+  with `EHANDSHAKE`. A `credential` is JSON of at most 64 KiB shown to the peer.
+- `await server.prepare()` checks the responder's key pair and requires
+  an extractable public key. It samples an identity function once at startup
+  and leaves custom signing hooks for the actual handshake. Repeated calls
+  share the same promise, including a startup failure. Both `Server.listen()`
+  and `Listener.listen()` with a Metacom server as a handler prepare it before
+  binding any port. Client `open()` also checks a static key pair. Every
+  handshake verifies the actual signature, including after key rotation.
 - The audience is the origin the client opened, or `rtc:<peerId>`. A
   responder with `names: []` answers for any audience, so the audience
   check protects only when servers list their `names` or clients keep

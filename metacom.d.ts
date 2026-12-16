@@ -1018,7 +1018,10 @@ export class Server extends Emitter {
     methods: Record<string, ServerHandler>,
     options?: { access?: string; protect?: boolean },
   ): Unregister;
+  prepare(): Promise<void>;
   listen(): Promise<Server>;
+  // Wait for RPC replies and local writes. False on timeout (default 5000 ms).
+  drain(timeout?: number): Promise<boolean>;
   close(): Promise<void>;
   on(name: 'request', listener: (request: ServerRequest) => void): void;
   on(name: string, listener: (...args: any[]) => void): void;
