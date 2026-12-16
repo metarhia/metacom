@@ -16,6 +16,9 @@
   copied once, and an RTC host parses each packet once and reads its SDP
   only for protected traffic. A listener lets go of the first bytes of a
   connection once its protocol is known.
+- `Listener` keeps no TLS contexts by server name, so names chosen by
+  clients cannot grow its memory. It calls `secureContext` a second time
+  during each handshake: return a ready context instead of creating one.
 - Check the TypeScript usage examples and the RTC bridge version. Run
   [release benchmarks](benchmarks/README.md) manually.
 - Every connection describes its protection as facts: `metacom.protection`,

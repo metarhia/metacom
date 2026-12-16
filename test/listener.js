@@ -12,9 +12,12 @@ const path = require('node:path');
 const { Duplex } = require('node:stream');
 const { test } = require('node:test');
 const tls = require('node:tls');
+const v8 = require('node:v8');
+const vm = require('node:vm');
 
 const { Listener, matchDomain } = require('../lib/listener.js');
 const metacom = require('../metacom.js');
+const { until } = require('./helpers/until.js');
 const { ProtocolClient } = require('./websocket/protocolClient.js');
 
 const TIMEOUT = { timeout: 5000 };
@@ -1368,6 +1371,47 @@ test('no server name is unrecognized_name', TIMEOUT, async () => {
     assert.strictEqual(called, false);
   } finally {
     if (socket) socket.destroy();
+    await listener.close();
+  }
+});
+
+test('contexts are released with their connections', TIMEOUT, async () => {
+  const names = [];
+  const contexts = [];
+  const listener = new Listener(
+    tlsOptions({
+      domains: ['*.example.com'],
+      secureContext: (servername) => {
+        const context = tls.createSecureContext({
+          key: TLS_KEY,
+          cert: TLS_CERT,
+        });
+        names.push(servername);
+        contexts.push(new WeakRef(context));
+        return context;
+      },
+      handlers: { 'http/1.1': echoServer() },
+    }),
+  );
+  v8.setFlagsFromString('--expose-gc');
+  const collect = vm.runInNewContext('gc');
+  try {
+    await listener.listen();
+    const { port } = endpoint(listener, 'tcp');
+    for (let i = 0; i < 4; i++) {
+      const servername = `tab${i}.example.com`;
+      const options = { port, servername, rejectUnauthorized: false };
+      const socket = tls.connect({ host: '127.0.0.1', ...options });
+      await once(socket, 'secureConnect');
+      socket.destroy();
+      await once(socket, 'close');
+    }
+    assert.strictEqual(new Set(names).size, 4);
+    await until(() => {
+      collect();
+      return contexts.every((context) => context.deref() === undefined);
+    });
+  } finally {
     await listener.close();
   }
 });
