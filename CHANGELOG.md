@@ -19,7 +19,9 @@
 - `Listener` keeps no TLS contexts by server name, so names chosen by
   clients cannot grow its memory. It calls `secureContext` a second time
   during each handshake: return a ready context instead of creating one.
-- `Server.listen` announces success once after retrying a busy port.
+- `Server.listen` announces success once after retrying a busy port. Later
+  errors of the HTTP server go to `console.error`: the first one used to
+  disappear and the next one could end the process.
 - Check the TypeScript usage examples and the RTC bridge version. Run
   [release benchmarks](benchmarks/README.md) manually.
 - Every connection describes its protection as facts: `metacom.protection`,

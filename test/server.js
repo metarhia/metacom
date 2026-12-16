@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const { Server, Session } = require('../lib/server.js');
-const { logger } = require('./helpers/server.js');
+const { logger, startServer } = require('./helpers/server.js');
 const {
   ProtocolClient,
   parseStatusCode,
@@ -223,6 +223,21 @@ test('Server / listen leaves no handlers after the last retry', async (t) => {
   const initial = [count('listening'), count('error')];
   await assert.rejects(server.listen(), { code: 'EADDRINUSE' });
   assert.deepStrictEqual([count('listening'), count('error')], initial);
+});
+
+test('Server / reports errors after listen and keeps serving', async (t) => {
+  const errors = [];
+  const error = (value) => errors.push(value);
+  const application = { console: { ...logger, error } };
+  const { server, port } = await startServer(t, {}, application);
+  const first = new Error('accept EMFILE');
+  const second = new Error('accept ENFILE');
+  server.httpServer.emit('error', first);
+  server.httpServer.emit('error', second);
+  assert.deepStrictEqual(errors, [first, second]);
+  const client = new ProtocolClient(`ws://127.0.0.1:${port}/`);
+  t.after(() => client.close());
+  await once(client, 'open');
 });
 
 test('Server / rejects oversized requests', async (t) => {
