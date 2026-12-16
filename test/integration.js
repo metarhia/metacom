@@ -9,12 +9,6 @@ const assert = require('node:assert');
 const { Server } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 class ProcedureMock {
   constructor({ access = 'public', handler }) {
     this.access = access;

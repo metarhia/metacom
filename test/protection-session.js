@@ -1,6 +1,5 @@
 'use strict';
 
-const { randomUUID } = require('node:crypto');
 const { Blob } = require('node:buffer');
 const { setTimeout: delay } = require('node:timers/promises');
 const { MessageChannel } = require('node:worker_threads');
@@ -8,13 +7,20 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { Server } = require('../lib/server.js');
+const { startServer: startLocal } = require('./helpers/server.js');
 const { Metacom } = require('../lib/metacom.js');
-const { ClientTransport, ClientWsTransport } = require('../lib/client.js');
+const { ClientWsTransport } = require('../lib/client.js');
 const { ClientEventTransport } = require('../lib/client.js');
 const { MetacomRouter } = require('../lib/router.js');
-const { keyFingerprint, createPolicy } = require('../lib/policy.js');
+const { createPolicy } = require('../lib/policy.js');
 const { EndpointSession } = require('../lib/session.js');
 const { until } = require('./helpers/until.js');
+const {
+  connectRelay,
+  createKeys,
+  createLogger,
+  passThrough,
+} = require('./helpers/sealed.js');
 
 const { subtle } = globalThis.crypto;
 const noop = () => {};
@@ -28,24 +34,11 @@ const identityOf = ({ publicKey, privateKey }, credential) => ({
   credential,
 });
 
-const createLogger = () => {
-  const errors = [];
-  const error = (...args) => void errors.push(args.join(' '));
-  return { errors, log: noop, info: noop, warn: noop, debug: noop, error };
-};
-
 const startServer = async (t, protection, options = {}) => {
   const logger = createLogger();
-  const settings = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-    protection,
-    ...options,
-  };
-  const server = new Server({ console: logger }, settings);
+  const settings = { protection, ...options };
+  const started = await startLocal(t, settings, { console: logger });
+  const { server, port } = started;
   const state = { aborted: [], contexts: [], connections: 0 };
   server.wsServer.on('connection', () => void state.connections++);
   server.register('test', {
@@ -81,16 +74,7 @@ const startServer = async (t, protection, options = {}) => {
       return id;
     },
   });
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
   return { server, port, state, logger };
-};
-
-const createKeys = async () => {
-  const keys = await ed25519();
-  const fingerprint = await keyFingerprint(keys.publicKey);
-  return { keys, fingerprint };
 };
 
 const responder = (keys, extra = {}) => ({
@@ -106,73 +90,7 @@ const required = (fingerprint, extra = {}) => ({
   ...extra,
 });
 
-const passThrough = (data) => data;
 const typeOf = (data) => JSON.parse(data).type;
-
-// In-process attacker between a client and the network: it sees every
-// packet, and may drop, replace or inject one
-class RelayTransport extends ClientTransport {
-  sent = [];
-  received = [];
-  outbound = passThrough;
-  inbound = passThrough;
-
-  constructor(url) {
-    super(url);
-    this.inner = new ClientWsTransport(url);
-    this.inner.on('open', () => {
-      this.active = true;
-      this.emit('open');
-    });
-    this.inner.on('close', () => {
-      this.active = false;
-      this.emit('close');
-    });
-    this.inner.on('message', (data) => {
-      this.received.push(data);
-      const passed = this.inbound(data);
-      if (passed !== null) this.emit('message', passed);
-    });
-  }
-
-  open() {
-    return this.inner.open();
-  }
-
-  close() {
-    this.inner.close();
-  }
-
-  hops() {
-    return this.inner.hops();
-  }
-
-  inject(packet) {
-    queueMicrotask(() => this.emit('message', JSON.stringify(packet)));
-  }
-
-  write(data) {
-    this.sent.push(data);
-    const passed = this.outbound(data);
-    if (passed === null) return true;
-    return this.inner.write(passed);
-  }
-}
-
-const connectRelay = (port, protection, options = {}) => {
-  const url = `ws://127.0.0.1:${port}/`;
-  const relay = new RelayTransport(url);
-  const settings = { protection, reconnectTimeout: 50, ...options };
-  const client = new Metacom(url, relay, settings);
-  const errors = [];
-  client.on('error', (error) => void errors.push(error));
-  return { client, relay, errors };
-};
-
-const expectCode = (code) => (error) => {
-  assert.equal(error.code, code);
-  return true;
-};
 
 test('Session: calls, cancel, events and streams run in it', async (t) => {
   const { keys, fingerprint } = await createKeys();
@@ -240,7 +158,7 @@ test('Session: calls, cancel, events and streams run in it', async (t) => {
   assert.equal(await downloaded.text(), 'sealed path bytes');
 
   const timed = client.api.test.slow({}, { timeout: 50 });
-  await assert.rejects(timed, expectCode('ETIMEOUT'));
+  await assert.rejects(timed, { code: 'ETIMEOUT' });
   await until(() => state.aborted.length === 2);
   const last = client.api.test.slow({});
   await delay(20);
@@ -300,7 +218,7 @@ test('Session: a required responder refuses traffic before it', async (t) => {
   const call = plain.api;
   assert.deepEqual(call, {});
   const loading = plain.load('test');
-  await assert.rejects(loading, expectCode('EPROTECTION'));
+  await assert.rejects(loading, { code: 'EPROTECTION' });
   await until(() => !plain.active, 'closed after the timeout');
   assert.equal(logger.errors.length, 1);
   assert.match(logger.errors[0], /EPROTECTION/);
@@ -313,7 +231,7 @@ test('Stripping (a): a dropped hello leaves no session', async (t) => {
   const { client, relay, errors } = connectRelay(port, policy);
   t.after(() => client.close());
   relay.outbound = (data) => (typeOf(data) === 'metacom:hello' ? null : data);
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   const { endpoint } = client.protection;
   assert.equal(endpoint.state, 'unavailable');
   assert.equal(endpoint.code, 'EPROTECTION');
@@ -330,29 +248,28 @@ test('Stripping (b): a forged unsupported leaves no session', async (t) => {
   t.after(() => client.close());
   relay.outbound = (data) => {
     if (typeOf(data) !== 'metacom:hello') return data;
-    relay.inject({ type: 'metacom:alert', code: 'unsupported' });
+    relay.inject(
+      JSON.stringify({ type: 'metacom:alert', code: 'unsupported' }),
+    );
     return null;
   };
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   assert.equal(client.protection.endpoint.state, 'unavailable');
   assert.deepEqual(relay.sent.map(typeOf), ['metacom:hello']);
   const { port: other } = await startServer(t, { session: 'off' });
   const honest = connectRelay(other, required(fingerprint));
   t.after(() => honest.client.close());
-  await assert.rejects(honest.client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(honest.client.open(), { code: 'EPROTECTION' });
 });
 
 const expectFailure = async (t, client, relay, state, code) => {
-  await assert.rejects(client.open(), expectCode(code));
+  await assert.rejects(client.open(), { code });
   const { endpoint } = client.protection;
   assert.equal(endpoint.state, 'failed');
   assert.equal(endpoint.code, code);
   assert.equal(endpoint.peer, null);
   assert.equal(Object.hasOwn(endpoint, 'exporter'), false);
-  await assert.rejects(
-    client.exportBinding('test/x'),
-    expectCode('EPROTECTION'),
-  );
+  await assert.rejects(client.exportBinding('test/x'), { code: 'EPROTECTION' });
   assert.equal(client.protection.selected, 'refused');
   await until(() => !relay.active);
   const count = state.connections;
@@ -415,7 +332,7 @@ test('Stripping (f): truncated confirm', async (t) => {
     const packet = JSON.parse(data);
     return JSON.stringify({ ...packet, data: packet.data.slice(0, -8) });
   };
-  await assert.rejects(client.open(), expectCode('EHANDSHAKE'));
+  await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
   await until(() => errors.length === 1);
   assert.equal(errors[0].code, 'EHANDSHAKE');
   assert.equal(client.protection.endpoint.state, 'failed');
@@ -455,7 +372,7 @@ test('Session: open() after a failure applies the policy again', async (t) => {
   Metacom.online();
   await delay(100);
   assert.equal(state.connections, 1, 'online does not reopen it');
-  await assert.rejects(client.open(), expectCode('EUNTRUSTED'));
+  await assert.rejects(client.open(), { code: 'EUNTRUSTED' });
   assert.equal(state.connections, 2);
   assert.equal(client.protection.endpoint.code, 'EUNTRUSTED');
 });
@@ -466,19 +383,19 @@ test('Session: alerts after establishment end the session', async (t) => {
   const { client, relay, errors } = connectRelay(port, required(fingerprint));
   t.after(() => client.close());
   await client.open();
-  relay.inject({ type: 'metacom:alert', code: 'record' });
+  relay.inject(JSON.stringify({ type: 'metacom:alert', code: 'record' }));
   await until(() => errors.length === 1);
   assert.equal(errors[0].code, 'ERECORD');
   await until(() => !relay.active);
   await delay(150);
   assert.equal(state.connections, 1);
   await client.open();
-  relay.inject({ type: 'metacom:hello' });
+  relay.inject(JSON.stringify({ type: 'metacom:hello' }));
   await until(() => errors.length === 2);
   assert.equal(errors[1].code, 'EHANDSHAKE');
   await until(() => !relay.active, 'the failure closes it first');
   await client.open();
-  relay.inject({ type: 'metacom:alert', code: 'limit' });
+  relay.inject(JSON.stringify({ type: 'metacom:alert', code: 'limit' }));
   await until(() => state.connections === 4, 'limit reconnects');
   assert.equal(errors.length, 2);
 });
@@ -491,7 +408,7 @@ test('Session: handshake timeout on both sides', async (t) => {
   t.after(() => client.close());
   relay.inbound = (data) => (typeOf(data) === 'metacom:accept' ? null : data);
   const started = Date.now();
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   assert.ok(Date.now() - started >= 90);
   // Long enough for a slow machine to reach verify before it expires
   const slow = async () => {
@@ -501,7 +418,7 @@ test('Session: handshake timeout on both sides', async (t) => {
   const judging = { trusted: [], verify: slow, timeout: 1000 };
   const judged = connectRelay(port, required('', judging));
   t.after(() => judged.client.close());
-  await assert.rejects(judged.client.open(), expectCode('EUNTRUSTED'));
+  await assert.rejects(judged.client.open(), { code: 'EUNTRUSTED' });
   const strict = responder(keys, { session: 'required', timeout: 100 });
   const { port: other, server } = await startServer(t, strict);
   const silent = new ClientWsTransport(`ws://127.0.0.1:${other}/`);
@@ -532,7 +449,7 @@ test('Session: oversized and malformed handshake messages', async (t) => {
     const packet = JSON.parse(data);
     return JSON.stringify({ ...packet, data: 'A'.repeat(120 * 1024) });
   };
-  await assert.rejects(client.open(), expectCode('EHANDSHAKE'));
+  await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
   assert.equal(errors[0].code, 'EHANDSHAKE');
 });
 
@@ -543,8 +460,8 @@ test('Session: encryption required refuses plain hops', async (t) => {
   const protection = { encryption: 'required' };
   const client = Metacom.create(url, { protection });
   const http = Metacom.create(`http://127.0.0.1:${port}/api`, { protection });
-  await assert.rejects(client.open(), expectCode('EUNENCRYPTED'));
-  await assert.rejects(http.open(), expectCode('EUNENCRYPTED'));
+  await assert.rejects(client.open(), { code: 'EUNENCRYPTED' });
+  await assert.rejects(http.open(), { code: 'EUNENCRYPTED' });
   assert.equal(client.protection.endpoint.state, 'off');
   assert.equal(client.protection.endpoint.code, 'EUNENCRYPTED');
   assert.equal(Metacom.connections.has(client), false);
@@ -571,7 +488,7 @@ test('Session: HTTP carries no session', async (t) => {
   const { port } = await startServer(t, strict);
   const api = `http://127.0.0.1:${port}/api`;
   const client = Metacom.create(api, { protection: required(fingerprint) });
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   assert.equal(client.protection.endpoint.state, 'unavailable');
   assert.equal(Metacom.connections.has(client), false);
   const plain = Metacom.create(api);
@@ -579,7 +496,7 @@ test('Session: HTTP carries no session', async (t) => {
   await plain.open();
   const call = plain.api;
   assert.deepEqual(call, {});
-  await assert.rejects(plain.load('test'), expectCode('EPROTECTION'));
+  await assert.rejects(plain.load('test'), { code: 'EPROTECTION' });
   const hello = { type: 'metacom:hello', version: 1 };
   const response = await fetch(api, {
     method: 'POST',
@@ -615,7 +532,7 @@ test('Session: a responder without identity answers unsupported', async (t) => {
   const { port } = await startServer(t, undefined);
   const { client, relay } = connectRelay(port, required(fingerprint));
   t.after(() => client.close());
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   const alert = relay.received.map((data) => JSON.parse(data));
   assert.deepEqual(alert, [{ type: 'metacom:alert', code: 'unsupported' }]);
   const plain = Metacom.create(`ws://127.0.0.1:${port}/`);
@@ -635,7 +552,7 @@ test('Session: a router does not reopen a failed upstream', async (t) => {
   const router = new MetacomRouter({ url, protection, reconnectTimeout: 50 });
   router.on('error', noop);
   t.after(() => router.close());
-  await assert.rejects(router.open(), expectCode('EUNTRUSTED'));
+  await assert.rejects(router.open(), { code: 'EUNTRUSTED' });
   await delay(100);
   const { port1, port2 } = new MessageChannel();
   t.after(() => port2.close());
@@ -702,7 +619,7 @@ test('Session: a verify that answers after the timeout', async (t) => {
   const judging = { trusted: [], verify: gates.wait, timeout: 1000 };
   const { client, relay } = connectRelay(port, required('', judging));
   t.after(() => client.close());
-  await assert.rejects(client.open(), expectCode('EUNTRUSTED'));
+  await assert.rejects(client.open(), { code: 'EUNTRUSTED' });
   gates.release(0, true);
   await delay(100);
   const { endpoint } = client.protection;
@@ -729,7 +646,7 @@ test('Session: a responder signature after its timeout', async (t) => {
   const policy = required(fingerprint, { timeout: 600 });
   const { client, relay, errors } = connectRelay(port, policy);
   t.after(() => client.close());
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   await delay(100);
   assert.deepEqual(relay.received, [], 'the stale accept is never sent');
   const sent = relay.sent.map(typeOf);
@@ -755,7 +672,7 @@ test('Session: an accept after the timeout is ignored', async (t) => {
     held = data;
     return null;
   };
-  await assert.rejects(client.open(), expectCode('EPROTECTION'));
+  await assert.rejects(client.open(), { code: 'EPROTECTION' });
   assert.notEqual(held, '');
   relay.inbound = passThrough;
   relay.emit('message', held);

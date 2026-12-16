@@ -6,32 +6,15 @@ const { MessageChannel } = require('node:worker_threads');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const {
-  Server,
-  Metacom,
-  MetacomRouter,
-  MetacomPeer,
-} = require('../metacom.js');
+const { Metacom, MetacomRouter, MetacomPeer } = require('../metacom.js');
+const { noop, startServer } = require('./helpers/server.js');
 const { RtcTarget, RtcMockPeer } = require('./helpers/rtc.js');
 const { rtcSignals, rtcOptions } = require('./helpers/rtc.js');
 
 globalThis.RTCPeerConnection = RtcMockPeer;
 
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
-
-const startServer = async (t) => {
-  const options = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-  };
-  const server = new Server({ console: logger }, options);
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
+const connectServer = async (t) => {
+  const { server, port } = await startServer(t);
   const client = await Metacom.connect(`ws://127.0.0.1:${port}/`);
   t.after(() => client.close());
   return { server, client };
@@ -43,7 +26,7 @@ const describeUnits = async (client, units) => {
 };
 
 test('Server.unregister: clears handler and introspection', async (t) => {
-  const { server, client } = await startServer(t);
+  const { server, client } = await connectServer(t);
   const unregister = server.register('chat', { send: () => 1, edit: () => 2 });
   assert.equal(typeof unregister, 'function');
   await client.load('chat');
@@ -57,7 +40,7 @@ test('Server.unregister: clears handler and introspection', async (t) => {
 });
 
 test('Server.unregister: is idempotent', async (t) => {
-  const { server, client } = await startServer(t);
+  const { server, client } = await connectServer(t);
   const unregister = server.register('chat', { send: () => 1 });
   unregister();
   unregister();
@@ -69,7 +52,7 @@ test('Server.unregister: is idempotent', async (t) => {
 });
 
 test('Server.unregister: older removal keeps a newer handler', async (t) => {
-  const { server, client } = await startServer(t);
+  const { server, client } = await connectServer(t);
   const handler = () => 'same';
   const first = server.register('chat', { send: handler, keep: () => 'k' });
   const second = server.register('chat', { send: handler });
@@ -82,7 +65,7 @@ test('Server.unregister: older removal keeps a newer handler', async (t) => {
 });
 
 test('Server.unregister: keeps session access of the rest', async (t) => {
-  const { server, client } = await startServer(t);
+  const { server, client } = await connectServer(t);
   const drop = server.register(
     'admin',
     { stats: () => 1 },
@@ -123,7 +106,7 @@ const failedReplacement = (host) => {
 };
 
 test('Server.register: a failed replacement preserves the unit', async (t) => {
-  const { server, client } = await startServer(t);
+  const { server, client } = await connectServer(t);
   let reads = 0;
   const first = server.register('svc', {
     get read() {

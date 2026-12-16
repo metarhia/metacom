@@ -11,11 +11,10 @@ const assert = require('node:assert/strict');
 const { Server, Client } = require('../lib/server.js');
 const { ServerTransport } = require('../lib/transport.js');
 const { Listener } = require('../lib/listener.js');
+const { logger } = require('./helpers/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { until } = require('./helpers/until.js');
 
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 const FIXTURES = path.join(__dirname, 'fixtures');
 const KEY = fs.readFileSync(path.join(FIXTURES, 'turn-key.pem'));
 const CERT = fs.readFileSync(path.join(FIXTURES, 'turn-cert.pem'));

@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Metacom, MetacomPeer } = require('../metacom.js');
+const { watcher } = require('./helpers/watcher.js');
 const { RtcMockPeer, rtcSignals, rtcOptions } = require('./helpers/rtc.js');
 
 globalThis.RTCPeerConnection = RtcMockPeer;
@@ -131,20 +132,6 @@ test('Peer: isolated clients share only local handlers', async (t) => {
   clients[0].close();
   assert.equal((await clients[1].api.local.who()).peerId, 'two');
 });
-
-// Handler that records its call and waits until the call is aborted
-const watcher = () => {
-  const seen = { contexts: [], reasons: [] };
-  const run = async (args, context) => {
-    seen.contexts.push(context);
-    await new Promise((resolve) => {
-      context.signal.addEventListener('abort', resolve, { once: true });
-    });
-    seen.reasons.push(context.signal.reason);
-    return 'finished';
-  };
-  return { seen, run };
-};
 
 test('Peer: RTC caller cancel aborts the host handler', async (t) => {
   const signaling = rtcSignals();

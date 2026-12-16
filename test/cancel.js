@@ -1,30 +1,12 @@
 'use strict';
 
-const { randomUUID } = require('node:crypto');
 const timers = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server, Metacom, ClientTransport } = require('../metacom.js');
+const { Metacom, ClientTransport } = require('../metacom.js');
+const { noop, logger, startServer } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
-
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
-
-const startServer = async (t, application = { console: logger }) => {
-  const options = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-  };
-  const server = new Server(application, options);
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
-  return { server, port };
-};
 
 // Ids are predictable, so tests can address calls with raw packets
 const sequence = (prefix) => {
@@ -251,7 +233,7 @@ test('Cancel: call waiting in enter() never runs after a cancel', async (t) => {
   };
   const getMethod = (unit, version, name) =>
     unit === 'queued' && name === 'run' ? procedure : null;
-  const { port } = await startServer(t, { console: logger, getMethod });
+  const { port } = await startServer(t, {}, { console: logger, getMethod });
   const client = await connect(t, port);
   const errors = [];
   client.on('error', (error) => errors.push(error));
@@ -284,7 +266,7 @@ test('Cancel: wrapped host signal follows the original', async (t) => {
     },
   };
   const getMethod = () => procedure;
-  const { port } = await startServer(t, { console: logger, getMethod });
+  const { port } = await startServer(t, {}, { console: logger, getMethod });
   const client = await connect(t, port);
   const call = { type: 'call', id: 'w', method: 'a/b', args: {} };
   client.send(call);

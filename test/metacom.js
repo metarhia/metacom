@@ -13,12 +13,6 @@ const { WebsocketServer } = require('#ws');
 const { Metacom } = require('../lib/metacom.js');
 const { chunkEncode, chunkDecode } = require('../lib/chunks-node.js');
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 const createWsServer = () => {
   const httpServer = http.createServer();
   const wsServer = new WebsocketServer({ server: httpServer });

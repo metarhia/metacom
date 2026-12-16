@@ -14,22 +14,14 @@ records.wirePlainChunk = (bytes) => {
 };
 
 const { ProtectedLink } = require('../lib/link.js');
-const { createPolicy, keyFingerprint } = require('../lib/policy.js');
+const { createPolicy } = require('../lib/policy.js');
 const { urlHop, unknownHop, portHop } = require('../lib/protection.js');
 const { chunkEncode, chunkDecode } = require('../lib/chunks-node.js');
+const { createKeys, identityOf } = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
 
 const { subtle } = globalThis.crypto;
 const HOPS = [urlHop('websocket', 'wss://link.test/')];
-
-const createKeys = async () => {
-  const usages = ['sign', 'verify'];
-  const keys = await subtle.generateKey({ name: 'Ed25519' }, true, usages);
-  const fingerprint = await keyFingerprint(keys.publicKey);
-  return { keys, fingerprint };
-};
-
-const identityOf = ({ publicKey, privateKey }) => ({ publicKey, privateKey });
 
 // One side of a connection in memory: what it wrote, what reached its
 // host, and a tap on the way out that may hold, drop or replace data
@@ -566,7 +558,6 @@ test('Link: a burst of records opens a window at a time', async () => {
   const count = 2000;
   for (let i = 0; i < count; i++) client.link.write(call(`c${i}`));
   await until(() => held.length === count);
-  const { subtle } = globalThis.crypto;
   const decrypt = subtle.decrypt;
   const opening = { now: 0, most: 0 };
   subtle.decrypt = async (...args) => {

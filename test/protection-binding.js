@@ -1,22 +1,21 @@
 'use strict';
 
-const { randomUUID, hkdfSync } = require('node:crypto');
+const { hkdfSync } = require('node:crypto');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server, Context } = require('../lib/server.js');
+const { Context } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport, ClientWsTransport } = require('../lib/client.js');
-const { keyFingerprint } = require('../lib/policy.js');
 const { readProtection } = require('../lib/protection.js');
 const { readExport, exportBytes } = require('../lib/session.js');
+const { noop, startServer } = require('./helpers/server.js');
+const { createKeys, identityOf } = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
 
 const { subtle } = globalThis.crypto;
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 const LABEL = 'test/binding';
 const VECTOR =
   'b53b27fbd5e744434f73281237e7a611415ebf1db3d2cc4654b9cd0c098abc02';
@@ -28,27 +27,11 @@ const codeOf = (promise) =>
     (error) => error.code ?? error.name,
   );
 
-const createKeys = async () => {
-  const algorithm = { name: 'Ed25519' };
-  const keys = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
-  const fingerprint = await keyFingerprint(keys.publicKey);
-  return { keys, fingerprint };
-};
-
 // Server answering sessions with its own key; bind reports what the call
 // context and the client derive for a label and a hex context
-const startServer = async (t, keys, session = 'auto') => {
-  const { publicKey, privateKey } = keys;
-  const protection = { session, identity: { publicKey, privateKey } };
-  const settings = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-    protection,
-  };
-  const server = new Server({ console: logger }, settings);
+const startHost = async (t, keys, session = 'auto') => {
+  const protection = { session, identity: identityOf(keys) };
+  const { server, port } = await startServer(t, { protection });
   const state = { fenced: null, closing: null, connections: 0 };
   state.described = '';
   server.wsServer.on('connection', () => void state.connections++);
@@ -93,9 +76,6 @@ const startServer = async (t, keys, session = 'auto') => {
       return true;
     },
   });
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
   return { server, port, state };
 };
 
@@ -193,7 +173,7 @@ test('Binding: contexts from any realm, never a lookalike', async (t) => {
   assert.throws(() => readExport(LABEL, view), TypeError, 'a DataView');
 
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const client = await connect(t, url, required(fingerprint));
   const expected = hex(await client.exportBinding(LABEL, local));
@@ -204,7 +184,7 @@ test('Binding: contexts from any realm, never a lookalike', async (t) => {
 
 test('Binding: both ends of one session derive the same bytes', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const client = await connect(t, url, required(fingerprint));
   const own = await client.exportBinding(LABEL);
@@ -233,7 +213,7 @@ test('Binding: both ends of one session derive the same bytes', async (t) => {
 
 test('Binding: every session has its own bytes', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const first = await connect(t, url, required(fingerprint));
   const second = await connect(t, url, required(fingerprint));
@@ -257,8 +237,8 @@ test('Binding: every session has its own bytes', async (t) => {
 test('Binding: a forwarding relay terminates two sessions', async (t) => {
   const node = await createKeys();
   const relay = await createKeys();
-  const { port: nodePort } = await startServer(t, node.keys);
-  const relayed = await startServer(t, relay.keys);
+  const { port: nodePort } = await startHost(t, node.keys);
+  const relayed = await startHost(t, relay.keys);
   const upstream = await connect(
     t,
     `ws://127.0.0.1:${nodePort}/`,
@@ -290,7 +270,7 @@ test('Binding: a forwarding relay terminates two sessions', async (t) => {
 
 test('Binding: no established session, no bytes', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const plain = await connect(t, url, { session: 'off' });
   assert.equal(plain.protection.endpoint.state, 'off');
@@ -333,7 +313,7 @@ test('Binding: no established session, no bytes', async (t) => {
 
 test('Binding: a session that ends meanwhile yields nothing', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port, state } = await startServer(t, keys);
+  const { port, state } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const transport = new ClientWsTransport(url);
   const protection = required(fingerprint);
@@ -356,7 +336,7 @@ test('Binding: a session that ends meanwhile yields nothing', async (t) => {
 // stops the session at once, and so does the application's close()
 test('Binding: a session being torn down yields nothing', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const protection = required(fingerprint);
   const transport = new ClientWsTransport(url);
@@ -385,7 +365,7 @@ test('Binding: a session being torn down yields nothing', async (t) => {
 // close() stops the session before the transport reports the close
 test('Binding: a closed server client yields nothing', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port, state } = await startServer(t, keys);
+  const { port, state } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const client = await connect(t, url, required(fingerprint));
   client.api.test.closing().catch(noop);
@@ -397,7 +377,7 @@ test('Binding: a closed server client yields nothing', async (t) => {
 
 test('Binding: a closed client describes no session', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const client = await connect(t, url, required(fingerprint));
   const during = codeOf(client.exportBinding(LABEL));
@@ -412,7 +392,7 @@ test('Binding: a closed client describes no session', async (t) => {
 // every session mode: a new socket, a new session, a new binding
 test('Binding: close() then open() connects anew', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port, state } = await startServer(t, keys);
+  const { port, state } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}/`;
   const policies = {
     off: { session: 'off' },
@@ -455,7 +435,7 @@ test('Binding: close() then open() connects anew', async (t) => {
 
 test('Binding: close() then open() over HTTP and from a tab', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const http = Metacom.create(`http://127.0.0.1:${port}/api`);
   t.after(() => http.close());
   await http.open();
@@ -500,7 +480,7 @@ test('Binding: close() then open() over HTTP and from a tab', async (t) => {
 
 test('Binding: descriptions and tabs never carry it', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const { port } = await startServer(t, keys);
+  const { port } = await startHost(t, keys);
   const url = `ws://127.0.0.1:${port}`;
   const listeners = [];
   globalThis.self = {

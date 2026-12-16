@@ -7,6 +7,7 @@ const { once } = require('node:events');
 const { setTimeout: setTimeoutPromise } = require('node:timers/promises');
 const { MessageChannel, Worker } = require('node:worker_threads');
 const { DomainError } = require('metautil');
+const { watcher } = require('./helpers/watcher.js');
 const { MetacomPeer } = require('../lib/peer.js');
 
 const createPair = (options = {}) => {
@@ -265,21 +266,6 @@ test('Port: abort rejects with the reason and signal timer code', async () => {
   await left.close();
   await right.close();
 });
-
-// Handler that records its call and waits until the call is aborted
-const watcher = () => {
-  const seen = { contexts: [], reasons: [] };
-  const run = async (args, context) => {
-    seen.contexts.push(context);
-    await new Promise((resolve) => {
-      context.signal.addEventListener('abort', resolve, { once: true });
-      if (args?.finish) setTimeout(resolve, args.finish);
-    });
-    seen.reasons.push(context.signal.reason);
-    return 'finished';
-  };
-  return { seen, run };
-};
 
 test('Port: cancel aborts the handler and sends no reply', async () => {
   const { left, right } = await openPair();

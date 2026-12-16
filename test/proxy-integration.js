@@ -6,20 +6,13 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const { Server } = require('../lib/server.js');
+const { logger } = require('./helpers/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 const DELIVERY_MS = 50;
 const PAYLOAD = 'hello from server';
-
-const noop = () => {};
 
 const api = {
   hello: async ({ name }) => `Hello, ${name}`,
@@ -46,7 +39,6 @@ const api = {
 };
 
 const clients = new Set();
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 const application = { console: logger };
 
 // Every call records its client: all tabs share one through the worker

@@ -1,14 +1,11 @@
 'use strict';
 
-const { randomUUID } = require('node:crypto');
-
-const { Server } = require('../../lib/server.js');
+const { noop, startServer: startLocal } = require('./server.js');
 const { Metacom } = require('../../lib/metacom.js');
 const { ClientTransport, ClientWsTransport } = require('../../lib/client.js');
 const { keyFingerprint } = require('../../lib/policy.js');
 
 const { subtle } = globalThis.crypto;
-const noop = () => {};
 
 const createKeys = async () => {
   const usages = ['sign', 'verify'];
@@ -35,16 +32,9 @@ const textOf = (data) =>
 // `secure` in its selection, and every context it ran a call with
 const startServer = async (t, protection, options = {}) => {
   const logger = createLogger();
-  const settings = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-    protection,
-    ...options,
-  };
-  const server = new Server({ console: logger }, settings);
+  const settings = { protection, ...options };
+  const started = await startLocal(t, settings, { console: logger });
+  const { server, port } = started;
   const state = { contexts: [], aborted: [], connections: 0, clients: [] };
   state.closed = 0;
   server.wsServer.on('connection', (socket) => {
@@ -115,9 +105,6 @@ const startServer = async (t, protection, options = {}) => {
   };
   server.register('secure', methods, { protect: true });
   server.register('open', methods);
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
   return { server, port, state, logger };
 };
 

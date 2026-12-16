@@ -1,20 +1,17 @@
 'use strict';
 
 const net = require('node:net');
-const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
-const { keyFingerprint } = require('../lib/policy.js');
+const { noop, startServer } = require('./helpers/server.js');
+const { createKeys, identityOf } = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
 
 const { subtle } = globalThis.crypto;
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 const LABEL = 'test/close';
 const BOUND_MS = 1000;
 
@@ -29,20 +26,10 @@ const within = (promise, ms, what) => {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 };
 
-const startServer = async (t) => {
-  const algorithm = { name: 'Ed25519' };
-  const keys = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
-  const fingerprint = await keyFingerprint(keys.publicKey);
-  const { publicKey, privateKey } = keys;
-  const settings = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-    protection: { identity: { publicKey, privateKey } },
-  };
-  const server = new Server({ console: logger }, settings);
+const startHost = async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const protection = { identity: identityOf(keys) };
+  const { server, port } = await startServer(t, { protection });
   const state = { slow: 0, connections: 0 };
   server.register('test', {
     hello: ({ name }) => `Hello, ${name}`,
@@ -51,10 +38,7 @@ const startServer = async (t) => {
       return new Promise(noop);
     },
   });
-  await server.listen();
-  t.after(() => server.close());
   server.wsServer.on('connection', () => void state.connections++);
-  const { port } = server.httpServer.address();
   return { port, fingerprint, state };
 };
 
@@ -129,7 +113,7 @@ const MODES = {
 };
 
 test('Close: a peer that never answers the close frame', async (t) => {
-  const { port, fingerprint } = await startServer(t);
+  const { port, fingerprint } = await startHost(t);
   const silencer = await startSilencer(t, port);
   const url = `ws://127.0.0.1:${silencer.port}/`;
   const client = Metacom.create(url, { protection: required(fingerprint) });
@@ -167,7 +151,7 @@ test('Close: a peer that never answers the close frame', async (t) => {
 });
 
 test('Close: routed tab calls fail at the bound', async (t) => {
-  const { port, fingerprint, state } = await startServer(t);
+  const { port, fingerprint, state } = await startHost(t);
   const silencer = await startSilencer(t, port);
   const url = `ws://127.0.0.1:${silencer.port}`;
   const listeners = [];
@@ -207,7 +191,7 @@ test('Close: routed tab calls fail at the bound', async (t) => {
 
 for (const [mode, protection] of Object.entries(MODES)) {
   test(`Close: while the socket connects, session ${mode}`, async (t) => {
-    const { port, fingerprint, state } = await startServer(t);
+    const { port, fingerprint, state } = await startHost(t);
     const silencer = await startSilencer(t, port);
     const url = `ws://127.0.0.1:${silencer.port}/`;
     const options = { protection: protection(fingerprint) };
@@ -237,7 +221,7 @@ for (const [mode, protection] of Object.entries(MODES)) {
 }
 
 test('Close: while the client identity is checked', async (t) => {
-  const { port, fingerprint, state } = await startServer(t);
+  const { port, fingerprint, state } = await startHost(t);
   const algorithm = { name: 'Ed25519' };
   const keys = await subtle.generateKey(algorithm, false, ['sign', 'verify']);
   const { publicKey, privateKey } = keys;

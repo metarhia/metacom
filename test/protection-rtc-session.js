@@ -9,23 +9,12 @@ const { MetacomPeer } = require('../lib/peer.js');
 const { Metacom } = require('../lib/metacom.js');
 const { ClientRtcTransport } = require('../lib/client.js');
 const { MetacomRouter } = require('../lib/router.js');
-const { keyFingerprint } = require('../lib/policy.js');
+const { createKeys } = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
 const { RtcMockPeer, rtcSignals, rtcOptions, mockFingerprint } = helpers;
 
 globalThis.RTCPeerConnection = RtcMockPeer;
-
-const { subtle } = globalThis.crypto;
-
-const createKeys = async () => {
-  const keys = await subtle.generateKey({ name: 'Ed25519' }, true, [
-    'sign',
-    'verify',
-  ]);
-  const fingerprint = await keyFingerprint(keys.publicKey);
-  return { keys, fingerprint };
-};
 
 const hostPolicy = ({ publicKey, privateKey }) => ({
   session: 'required',
@@ -58,11 +47,6 @@ const createClient = (t, signaling, protection) => {
   client.on('error', (error) => void errors.push(error));
   t.after(() => client.close());
   return { client, errors };
-};
-
-const expectCode = (code) => (error) => {
-  assert.equal(error.code, code);
-  return true;
 };
 
 test('RTC session: bound to both DTLS certificates', async (t) => {
@@ -164,8 +148,8 @@ test('RTC session: a refused record stops later calls', async (t) => {
   assert.equal(await client.api.plain.size(over), 1400);
   assert.equal(await client.api.secure.size(fits), 1399);
   await Promise.all([
-    assert.rejects(client.api.secure.size(over), expectCode('ECONNRESET')),
-    assert.rejects(client.api.secure.size(fits), expectCode('ECONNRESET')),
+    assert.rejects(client.api.secure.size(over), { code: 'ECONNRESET' }),
+    assert.rejects(client.api.secure.size(fits), { code: 'ECONNRESET' }),
   ]);
   assert.deepEqual(errors, ['ERECORD']);
   assert.equal(client.protection.endpoint.state, 'failed');
@@ -199,7 +183,7 @@ test('Stripping (e): WebRTC relay with its own certificates', async (t) => {
   const policy = { session: 'required', trusted: [fingerprint], verify };
   const { client, errors } = createClient(t, toAttacker, policy);
   const answering = front.open({ rtc: rtcOptions(toAttacker, 'answerer') });
-  await assert.rejects(client.open(), expectCode('EHANDSHAKE'));
+  await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
   await answering;
   assert.equal(client.protection.endpoint.state, 'failed');
   assert.equal(errors[0].code, 'EHANDSHAKE');
@@ -268,7 +252,7 @@ test('RTC session: no binding without exactly one fingerprint', async (t) => {
     const { client, errors } = createClient(t, signaling, policy);
     await host.open();
     await withPeerClass(OneFingerprintPeer, async () => {
-      await assert.rejects(client.open(), expectCode('EHANDSHAKE'));
+      await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
     });
     assert.equal(verified, 0, 'verify never sees an empty binding');
     assert.equal(errors[0].code, 'EHANDSHAKE');
@@ -292,7 +276,7 @@ test('RTC session: a host without a fingerprint fails it', async (t) => {
   await host.open();
   const policy = { session: 'required', trusted: [fingerprint] };
   const { client } = createClient(t, signaling, policy);
-  await assert.rejects(client.open(), expectCode('EHANDSHAKE'));
+  await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
   const seen = host.protection('caller');
   assert.equal(seen.endpoint.state, 'failed');
   assert.equal(seen.hops[0].fingerprints, null);
@@ -311,7 +295,7 @@ test('RTC session: open() restarts a failed peer', async (t) => {
   const policy = { session: 'required', trusted: [fingerprint] };
   const { client, errors } = createClient(t, signaling, policy);
   await host.open();
-  await assert.rejects(client.open(), expectCode('EUNTRUSTED'));
+  await assert.rejects(client.open(), { code: 'EUNTRUSTED' });
   assert.equal(errors[0].code, 'EUNTRUSTED', 'no key to present');
   await until(() => host.protection('caller').endpoint.state === 'failed');
   assert.equal(host.protection('caller').endpoint.code, 'EUNTRUSTED');
@@ -321,7 +305,7 @@ test('RTC session: open() restarts a failed peer', async (t) => {
   assert.equal(signaling.messages.length, sent, 'neither side reconnects');
   assert.equal(host.active, false, 'a halted host does not answer');
   await host.open();
-  await assert.rejects(client.open(), expectCode('EUNTRUSTED'));
+  await assert.rejects(client.open(), { code: 'EUNTRUSTED' });
   await until(() => events.errors.length === 2);
   assert.equal(events.errors[1].code, 'EUNTRUSTED');
 });

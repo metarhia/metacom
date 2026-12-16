@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 
 const { Server, MetacomRouter, Metacom } = require('../metacom.js');
 const { ClientTransport } = require('../metacom.js');
+const { until } = require('./helpers/until.js');
+const { watcher } = require('./helpers/watcher.js');
 const { RtcTarget } = require('./helpers/rtc.js');
 const { portHop } = require('../lib/protection.js');
 
@@ -81,29 +83,7 @@ const createRouter = async (t, options = {}) => {
   return { router, upstream, attach };
 };
 
-// Local handler that waits until the call is aborted
-const watcher = () => {
-  const seen = { contexts: [], reasons: [] };
-  const run = async (args, context) => {
-    seen.contexts.push(context);
-    await new Promise((resolve) => {
-      context.signal.addEventListener('abort', resolve, { once: true });
-      if (args?.finish) setTimeout(resolve, args.finish);
-    });
-    seen.reasons.push(context.signal.reason);
-    return 'finished';
-  };
-  return { seen, run };
-};
-
 const tick = () => timers.setTimeout(20);
-
-// Real sockets take longer than a tick, the limit only ends a broken test
-const until = async (condition) => {
-  const deadline = Date.now() + 2000;
-  while (!condition() && Date.now() < deadline) await timers.setTimeout(5);
-  assert.ok(condition());
-};
 
 test('Router: cancel from the port aborts a local handler', async (t) => {
   const { router, attach } = await createRouter(t);

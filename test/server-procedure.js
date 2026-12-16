@@ -4,12 +4,10 @@ const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server, Context } = require('../lib/server.js');
+const { Context } = require('../lib/server.js');
 const { ClientWsTransport } = require('../lib/client.js');
+const { logger, startServer } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
-
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 
 // Records every context it is given, enter() may be held or refused
 class RecordingProcedure {
@@ -40,23 +38,10 @@ class RecordingProcedure {
   }
 }
 
-const startServer = async (t, procedures) => {
-  const application = {
-    console: logger,
-    auth: {},
-    getMethod: (unit, _version, name) => procedures[name] ?? null,
-  };
-  const options = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-  };
-  const server = new Server(application, options);
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
+const startProcedures = async (t, procedures) => {
+  const getMethod = (unit, _version, name) => procedures[name] ?? null;
+  const application = { console: logger, auth: {}, getMethod };
+  const { server, port } = await startServer(t, {}, application);
   const transport = new ClientWsTransport(`ws://127.0.0.1:${port}/`);
   const replies = new Map();
   transport.on('message', (data) => {
@@ -84,7 +69,7 @@ test('Procedure: enter and leave get the call context', async (t) => {
   const failing = new RecordingProcedure(() => {
     throw new Error('Handler failed');
   });
-  const { call, reply } = await startServer(t, { ok, failing });
+  const { call, reply } = await startProcedures(t, { ok, failing });
 
   const done = await reply(call('ok'));
   assert.equal(done.result, false);
@@ -109,7 +94,7 @@ test('Procedure: a call cancelled before invoke still leaves', async (t) => {
   held.gate = new Promise((resolve) => {
     release = resolve;
   });
-  const { server, call, cancel } = await startServer(t, { held });
+  const { server, call, cancel } = await startProcedures(t, { held });
   const id = call('held');
   await until(() => held.entered.length === 1);
   const context = held.entered[0];
@@ -130,7 +115,7 @@ test('Procedure: an enter refusal is answered with its code', async (t) => {
   busy.refusal = new Error('Queue is full');
   const named = new RecordingProcedure(() => 'never');
   named.refusal = Object.assign(new Error('Odd code'), { code: 'EBUSY' });
-  const { call, reply } = await startServer(t, { limited, busy, named });
+  const { call, reply } = await startProcedures(t, { limited, busy, named });
   const tooMany = await reply(call('limited'));
   assert.equal(tooMany.error.code, 429);
   const unavailable = await reply(call('busy'));

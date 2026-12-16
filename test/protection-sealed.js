@@ -13,11 +13,6 @@ const helpers = require('./helpers/sealed.js');
 const { noop, createKeys, startServer, responder, initiator } = helpers;
 const { connectRelay, isSealedText, textOf } = helpers;
 
-const expectCode = (code) => (error) => {
-  assert.equal(error.code, code);
-  return true;
-};
-
 const plainOf = (relay, text) =>
   relay.sent.filter((data) => typeof data === 'string' && data.includes(text));
 
@@ -58,14 +53,14 @@ test('Sealed: a protected method refuses an unsealed call', async (t) => {
   t.after(() => plain.close());
   await plain.open();
   await plain.load('secure', 'open');
-  await assert.rejects(plain.api.secure.echo({}), expectCode('EPROTECTION'));
+  await assert.rejects(plain.api.secure.echo({}), { code: 'EPROTECTION' });
   assert.deepEqual(state.contexts, [], 'never invoked');
   assert.ok(logger.errors.some((line) => /EPROTECTION/.test(line)));
   assert.equal((await plain.api.open.echo({})).sealed, false);
   const http = Metacom.create(`http://127.0.0.1:${port}/api`);
   await http.open();
   await http.load('secure');
-  await assert.rejects(http.api.secure.echo({}), expectCode('EPROTECTION'));
+  await assert.rejects(http.api.secure.echo({}), { code: 'EPROTECTION' });
   assert.equal(state.contexts.length, 1);
 });
 
@@ -126,7 +121,7 @@ test('Sealed: cancel and signals of a sealed call', async (t) => {
   assert.equal(cancel.length, 1);
   assert.ok(isSealedText(cancel[0]), 'the cancel is sealed with its call');
   const timed = client.api.secure.wait({}, { timeout: 50 });
-  await assert.rejects(timed, expectCode('ETIMEOUT'));
+  await assert.rejects(timed, { code: 'ETIMEOUT' });
   await until(() => state.aborted.length === 2);
   assert.deepEqual(state.aborted, ['ECANCELED', 'ECANCELED']);
 });
@@ -156,10 +151,9 @@ test('Sealed: events of the selection go sealed or not at all', async (t) => {
   await plain.load('open');
   await plain.api.open.attach({});
   const [serverClient] = other.state.clients;
-  assert.throws(
-    () => serverClient.emit('secure/changed', 'x'),
-    expectCode('EPROTECTION'),
-  );
+  assert.throws(() => serverClient.emit('secure/changed', 'x'), {
+    code: 'EPROTECTION',
+  });
   serverClient.emit('open/changed', 'y');
 });
 
@@ -216,7 +210,7 @@ test('Sealed: protected upload and download streams', async (t) => {
   const reading = client.api.secure.upload({ id: plainStream.id });
   plainStream.write(Buffer.from('plain'));
   plainStream.end();
-  await assert.rejects(reading, expectCode('EPROTECTION'));
+  await assert.rejects(reading, { code: 'EPROTECTION' });
 });
 
 test('Sealed: a protected stream needs a session', async (t) => {
@@ -227,18 +221,16 @@ test('Sealed: a protected stream needs a session', async (t) => {
   t.after(() => client.close());
   await client.open();
   await until(() => client.protection.endpoint.state === 'unavailable');
-  assert.throws(
-    () => client.createStream('s', 1, { protect: true }),
-    expectCode('EPROTECTION'),
-  );
-  assert.throws(
-    () => client.createReadable({ protect: true }),
-    expectCode('EPROTECTION'),
-  );
+  assert.throws(() => client.createStream('s', 1, { protect: true }), {
+    code: 'EPROTECTION',
+  });
+  assert.throws(() => client.createReadable({ protect: true }), {
+    code: 'EPROTECTION',
+  });
   assert.throws(() => client.createStream('s', 1, { protect: 1 }), TypeError);
   await client.load('secure');
   const count = relay.sent.length;
-  await assert.rejects(client.api.secure.echo({}), expectCode('EPROTECTION'));
+  await assert.rejects(client.api.secure.echo({}), { code: 'EPROTECTION' });
   assert.equal(relay.sent.length, count, 'nothing written');
   assert.equal(client.protection.selected, 'refused');
   assert.ok(keys);
@@ -308,7 +300,7 @@ test('Sealed: queued calls fail without the next session', async (t) => {
   await until(() => !client.active);
   const sealed = client.api.secure.echo({ queued: 'q-secret' });
   const plain = client.api.open.echo({ queued: 'q-plain' });
-  await assert.rejects(sealed, expectCode('EPROTECTION'));
+  await assert.rejects(sealed, { code: 'EPROTECTION' });
   assert.equal((await plain).sealed, false);
   assert.deepEqual(plainOf(relay, 'q-secret'), []);
 });

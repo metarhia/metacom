@@ -1,38 +1,24 @@
 'use strict';
 
 const timers = require('node:timers/promises');
-const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport, ClientTransport } = require('../lib/client.js');
 const { ClientRtcTransport } = require('../lib/client.js');
 const { describeProtection } = require('../lib/protection.js');
+const { startServer } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
 const { RtcMockPeer, rtcSignals, rtcOptions, mockFingerprint } = helpers;
 
 globalThis.RTCPeerConnection = RtcMockPeer;
 
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
-
 const start = async (t) => {
-  const options = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-  };
-  const server = new Server({ console: logger }, options);
+  const { server, port } = await startServer(t);
   server.register('test', { hello: ({ name }) => `Hello, ${name}` });
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
   return { server, port };
 };
 

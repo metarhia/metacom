@@ -16,11 +16,6 @@ const { RtcMockPeer, rtcSignals, rtcOptions } = rtc;
 
 globalThis.RTCPeerConnection = RtcMockPeer;
 
-const expectCode = (code) => (error) => {
-  assert.equal(error.code, code);
-  return true;
-};
-
 const readAll = async (readable) => {
   const blob = await readable.toBlob();
   return Buffer.from(await blob.arrayBuffer()).toString();
@@ -92,7 +87,7 @@ test('Routes: a tab calls and streams sealed through its worker', async (t) => {
   const refused = tab.api.secure.upload({ id: plain.id });
   plain.write(Buffer.from('plain'));
   plain.end();
-  await assert.rejects(refused, expectCode('EPROTECTION'));
+  await assert.rejects(refused, { code: 'EPROTECTION' });
   assert.deepEqual(
     state.contexts.map((context) => context.sealed),
     [true, false],
@@ -106,7 +101,7 @@ test('Routes: a worker with no session refuses protected calls', async (t) => {
   const { proxy, tab } = await startProxy(t, port, policy);
   await until(() => proxy.server.protection.endpoint.state === 'unavailable');
   await tab.load('secure', 'open');
-  await assert.rejects(tab.api.secure.echo({}), expectCode('EPROTECTION'));
+  await assert.rejects(tab.api.secure.echo({}), { code: 'EPROTECTION' });
   assert.equal((await tab.api.open.echo({})).sealed, false);
   assert.equal(state.contexts.length, 1);
 });
@@ -180,7 +175,7 @@ test('Routes: an RTC host runs protected methods sealed only', async (t) => {
   const refused = client.api.secure.upload({ id: plain.id });
   plain.write(Buffer.from('plain'));
   plain.end();
-  await assert.rejects(refused, expectCode('EPROTECTION'));
+  await assert.rejects(refused, { code: 'EPROTECTION' });
 });
 
 test('Routes: an RTC host refuses unsealed protected calls', async (t) => {
@@ -192,7 +187,7 @@ test('Routes: an RTC host refuses unsealed protected calls', async (t) => {
   const client = createRtcClient(t, signaling, { session: 'off' });
   await client.open();
   await client.load('secure', 'open');
-  await assert.rejects(client.api.secure.echo({}), expectCode('EPROTECTION'));
+  await assert.rejects(client.api.secure.echo({}), { code: 'EPROTECTION' });
   assert.equal((await client.api.open.echo({})).sealed, false);
   assert.equal(contexts.length, 1);
 });
