@@ -1119,9 +1119,12 @@ const SPKI_FORMS = [
 const BASE64URL =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const BASE64URL_TEXT = /^[A-Za-z0-9_-]*$/;
-const BASE64URL_DIGITS = new Map(
-  Array.from(BASE64URL, (digit, index) => [digit, index]),
-);
+// Character codes by digit and digits by character code
+const BASE64URL_CODES = TEXT_ENCODER.encode(BASE64URL);
+const BASE64URL_DIGITS = new Uint8Array(128);
+for (let i = 0; i < BASE64URL_CODES.length; i++) {
+  BASE64URL_DIGITS[BASE64URL_CODES[i]] = i;
+}
 const STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
 const EMPTY_BYTES = new Uint8Array(0);
 
@@ -1133,17 +1136,21 @@ const sessionFailure = (code) => {
 };
 
 const encodeBase64url = (bytes) => {
-  let text = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const rest = bytes.length - i;
-    const second = rest > 1 ? bytes[i + 1] : 0;
-    const third = rest > 2 ? bytes[i + 2] : 0;
-    const chunk = (bytes[i] << 16) | (second << 8) | third;
-    text += BASE64URL[(chunk >> 18) & 63] + BASE64URL[(chunk >> 12) & 63];
-    if (rest > 1) text += BASE64URL[(chunk >> 6) & 63];
-    if (rest > 2) text += BASE64URL[chunk & 63];
+  const codes = new Uint8Array(Math.ceil((bytes.length * 4) / 3));
+  let bits = 0;
+  let value = 0;
+  let index = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 6) {
+      bits -= 6;
+      codes[index++] = BASE64URL_CODES[(value >> bits) & 63];
+    }
+    value &= (1 << bits) - 1;
   }
-  return text;
+  if (bits > 0) codes[index] = BASE64URL_CODES[value << (6 - bits)];
+  return STRICT_DECODER.decode(codes);
 };
 
 // Only the canonical unpadded form is accepted, else null
@@ -1155,7 +1162,7 @@ const decodeBase64url = (text) => {
   let value = 0;
   let index = 0;
   for (let i = 0; i < text.length; i++) {
-    value = (value << 6) | BASE64URL_DIGITS.get(text[i]);
+    value = (value << 6) | BASE64URL_DIGITS[text.charCodeAt(i)];
     bits += 6;
     if (bits < 8) continue;
     bits -= 8;
@@ -1821,6 +1828,7 @@ const RECORD_TAG_BYTES = 16;
 // chunk carries the host's bytes after it, a sealed one a record
 const PLAIN_CHUNK = 0;
 const SEALED_CHUNK = 1;
+const SEALED_KIND = Uint8Array.of(SEALED_CHUNK);
 const SEALED_FIELDS = ['type', 'data'];
 const TEXT_AAD = TEXT_ENCODER.encode('metacom/1 text');
 const CHUNK_LABEL = TEXT_ENCODER.encode('metacom/1 chunk');
@@ -1956,10 +1964,7 @@ class RecordLayer {
     const iv = this.#sealNonce();
     const { key } = this.#send;
     const sealed = await sealBytes({ key, iv }, chunkAad(id), payload);
-    const record = new Uint8Array(sealed.length + 1);
-    record[0] = SEALED_CHUNK;
-    record.set(sealed, 1);
-    return chunkEncode(id, record);
+    return concatBytes(chunkEncode(id, SEALED_KIND), sealed);
   }
 
   // Sealed chunk payload to the plain chunk it carries
@@ -6402,7 +6407,7 @@ const isLocalPort = (port) => {
 // tab, and only a tab, may also ask for its stream to be protected
 const protectRoute = (route, port, packet, sealed) => {
   route.sealed = sealed === true;
-  const isAsked = isLocalPort(port) && packet.protect === true;
+  const isAsked = packet.protect === true && isLocalPort(port);
   route.protect = route.sealed || isAsked;
 };
 
@@ -6907,17 +6912,18 @@ class MetacomRouter extends Emitter {
     }
   }
 
-  // Data of a port, sealed when it arrived in the port's session
-  receive(port, data, sealed = false) {
+  // Data of a port, sealed when it arrived in the port's session, with its
+  // packet when the session has parsed it
+  receive(port, data, sealed = false, packet = null) {
     if (!this.#ports.has(port)) return;
     if (typeof data === 'string') {
-      return void this.#receivePacket(port, data, sealed);
+      const parsed = packet ?? jsonParse(data);
+      return void this.#receivePacket(port, parsed, data, sealed);
     }
     if (ArrayBuffer.isView(data)) this.#forwardChunk(port, data);
   }
 
-  #receivePacket(port, data, sealed) {
-    const packet = jsonParse(data);
+  #receivePacket(port, packet, data, sealed) {
     if (!packet) return void sendError(port, '', BAD_REQUEST);
     const { type, id } = packet;
     if (!isId(id)) return void sendError(port, '', BAD_REQUEST);
@@ -6929,7 +6935,7 @@ class MetacomRouter extends Emitter {
       return void this.#forwardStream(port, packet, data, sealed);
     }
     if (type === 'metacom:stream') {
-      const protect = isLocalPort(port) && packet.protect === true;
+      const protect = packet.protect === true && isLocalPort(port);
       return void this.#expectStream(port, id, protect);
     }
     sendError(port, id, BAD_REQUEST);
@@ -7166,7 +7172,7 @@ class MetacomRouter extends Emitter {
     stream.local = true;
     stream.protect = protect;
     this.#streams.set(id, stream);
-    const isLocal = isLocalPort(port);
+    const mustSeal = protect && !isLocalPort(port);
     const transport = {
       send: (packet) => {
         if (!this.#ports.has(port)) return;
@@ -7177,8 +7183,8 @@ class MetacomRouter extends Emitter {
       },
       write: (data) => {
         if (!this.#ports.has(port)) throw new Error('Peer disconnected');
-        const isSealed = isLocal || port.protects?.(id) === true;
-        if (protect && !isSealed) throw sessionFailure('EPROTECTION');
+        const isRefused = mustSeal && port.protects?.(id) !== true;
+        if (isRefused) throw sessionFailure('EPROTECTION');
         return port.postMessage(data);
       },
       drain: () => port.drain?.() ?? Promise.resolve(),
@@ -7731,7 +7737,7 @@ class RtcHost extends PeerMode {
       duplex: true,
       write: (text) => transport.write(text),
       deliver: (data, packet, sealed) =>
-        this.#router.receive(port, data, sealed),
+        this.#router.receive(port, data, sealed, packet),
       close: () => transport.close(),
       drain: () => transport.drain(),
       hops: () => transport.hops(),

@@ -12,6 +12,10 @@
 - Queued writes respect transport backpressure. A rejected numbered record
   fails the session immediately. Empty hop lists follow the same unknown
   network policy as the public connection description.
+- Sealed text records use lookup tables for base64url, a sealed chunk is
+  copied once, and an RTC host parses each packet once and reads its SDP
+  only for protected traffic. A listener lets go of the first bytes of a
+  connection once its protocol is known.
 - Check the TypeScript usage examples and the RTC bridge version. Run
   [release benchmarks](benchmarks/README.md) manually.
 - Every connection describes its protection as facts: `metacom.protection`,
