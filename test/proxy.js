@@ -52,12 +52,6 @@ const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 const URL = 'ws://localhost:8020';
 const DELIVERY_MS = 30;
 const RECONNECT_MS = 40;

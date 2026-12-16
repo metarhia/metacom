@@ -1,29 +1,10 @@
 'use strict';
 
-const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server } = require('../lib/server.js');
+const { noop, logger, startServer } = require('./helpers/server.js');
 const { Metacom } = require('../lib/metacom.js');
-
-const noop = () => {};
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
-
-const start = async (t, application = { console: logger }) => {
-  const options = {
-    host: '127.0.0.1',
-    port: 0,
-    protocol: 'http',
-    timeouts: { bind: 100 },
-    generateId: randomUUID,
-  };
-  const server = new Server(application, options);
-  await server.listen();
-  t.after(() => server.close());
-  const { port } = server.httpServer.address();
-  return { server, port };
-};
 
 const connect = async (t, port) => {
   const client = await Metacom.connect(`ws://127.0.0.1:${port}/`);
@@ -32,7 +13,7 @@ const connect = async (t, port) => {
 };
 
 test('Server.register: plain handlers and introspection', async (t) => {
-  const { server, port } = await start(t);
+  const { server, port } = await startServer(t);
   server.register('chat', {
     send: async ({ text }, context) => {
       context.client.emit('chat/message', { text });
@@ -62,7 +43,11 @@ test('Server.register: registered method shadows application', async (t) => {
     'app/own': procedure(() => 'own'),
   };
   const getMethod = (unit, version, name) => methods[`${unit}/${name}`];
-  const { server, port } = await start(t, { console: logger, getMethod });
+  const { server, port } = await startServer(
+    t,
+    {},
+    { console: logger, getMethod },
+  );
   server.register('app', { name: () => 'registered' });
   const client = await connect(t, port);
   await client.load('app');
@@ -71,7 +56,7 @@ test('Server.register: registered method shadows application', async (t) => {
 });
 
 test('Server: requests outside API go to request event', async (t) => {
-  const { server, port } = await start(t);
+  const { server, port } = await startServer(t);
   server.on('request', ({ req, res }) => {
     res.end(`static ${req.url}`);
   });
@@ -82,7 +67,7 @@ test('Server: requests outside API go to request event', async (t) => {
 });
 
 test('Server: frozen event data is serialized once for clients', async (t) => {
-  const { server, port } = await start(t);
+  const { server, port } = await startServer(t);
   const subscribers = [];
   server.register('feed', {
     subscribe: (args, context) => {

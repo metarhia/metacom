@@ -13,12 +13,6 @@ const { chunkDecode } = require('../lib/chunks-node.js');
 
 const UINT_8_MAX = 255;
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 const generatePacket = () => {
   const id = randomUUID();
   const name = metautil.random(UINT_8_MAX).toString();

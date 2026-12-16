@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
+const { once } = require('node:events');
 
 const { WebsocketServer } = require('#ws');
 const { ProtocolClient } = require('./protocolClient.js');
@@ -15,9 +16,7 @@ test('should echo messages', async () => {
     connection.on('message', (message) => connection.send(`Echo: ${message}`));
   });
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const client = new ProtocolClient(`ws://localhost:${port}`);

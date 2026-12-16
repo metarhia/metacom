@@ -7,20 +7,10 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const { Server, Session } = require('../lib/server.js');
-const { ProtocolClient } = require('./websocket/protocolClient.js');
-
-const parseStatusCode = (statusLine) => {
-  if (!statusLine) return null;
-  const parts = statusLine.split(' ');
-  const code = parseInt(parts[1], 10);
-  return Number.isFinite(code) ? code : null;
-};
-
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
+const {
+  ProtocolClient,
+  parseStatusCode,
+} = require('./websocket/protocolClient.js');
 
 class ProcedureMock {
   constructor({ access, ...options }) {

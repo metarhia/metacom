@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
+const { once } = require('node:events');
 
 const { WebsocketServer, CLOSE_CODES, OPCODES } = require('#ws');
 const { ProtocolClient } = require('./protocolClient.js');
@@ -15,9 +16,7 @@ const startServer = async (onConnection) => {
     pingInterval: 60_000,
   });
   if (onConnection) tinyWsServer.on('connection', onConnection);
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
   return { httpServer, port };
 };
