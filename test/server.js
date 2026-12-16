@@ -1,5 +1,6 @@
 'use strict';
 
+const { once } = require('node:events');
 const http = require('node:http');
 const timers = require('node:timers/promises');
 const { randomUUID } = require('node:crypto');
@@ -7,6 +8,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const { Server, Session } = require('../lib/server.js');
+const { logger } = require('./helpers/server.js');
 const {
   ProtocolClient,
   parseStatusCode,
@@ -181,6 +183,46 @@ test('Server / listen retries busy port without timeouts', async () => {
   await assert.rejects(server.listen(), { code: 'EADDRINUSE' });
   server.httpServer.close();
   blocker.close();
+});
+
+test('Server / listen announces success once after retries', async (t) => {
+  const blocker = http.createServer();
+  await once(blocker.listen(0, '127.0.0.1'), 'listening');
+  t.after(() => blocker.close());
+  const { port } = blocker.address();
+  const messages = [];
+  let failures = 0;
+  const info = (message) => messages.push(message);
+  const warn = () => {
+    failures++;
+    if (failures === 2) blocker.close();
+  };
+  const application = { console: { ...logger, info, warn } };
+  const timeouts = { bind: 20 };
+  const options = { host: '127.0.0.1', port, protocol: 'http', timeouts };
+  const server = new Server(application, { ...options, retry: 10 });
+  const { httpServer } = server;
+  const initial = httpServer.listenerCount('listening');
+  await server.listen();
+  t.after(() => server.close());
+  assert.ok(failures >= 2);
+  assert.deepStrictEqual(messages, [`Listen port ${port}`]);
+  assert.strictEqual(httpServer.listenerCount('listening'), initial);
+});
+
+test('Server / listen leaves no handlers after the last retry', async (t) => {
+  const blocker = http.createServer();
+  await once(blocker.listen(0, '127.0.0.1'), 'listening');
+  t.after(() => blocker.close());
+  const { port } = blocker.address();
+  const timeouts = { bind: 20 };
+  const options = { host: '127.0.0.1', port, protocol: 'http', timeouts };
+  const server = new Server({ console: logger }, { ...options, retry: 3 });
+  const { httpServer } = server;
+  const count = (name) => httpServer.listenerCount(name);
+  const initial = [count('listening'), count('error')];
+  await assert.rejects(server.listen(), { code: 'EADDRINUSE' });
+  assert.deepStrictEqual([count('listening'), count('error')], initial);
 });
 
 test('Server / rejects oversized requests', async (t) => {

@@ -88,11 +88,10 @@ exchange data locally. Authorization to participate comes from the application.
       53 in Node.js, with 25 shared. Classify platform APIs and implementation
       helpers. Test the intended public names against declarations and check
       consumers before removing any existing exports.
-- [ ] **Clean up bind retries.** `Server.listen` in `lib/server.js` installs
-      paired one-shot listeners on each attempt. The unused listener survives
-      the attempt. Compare the cleanup in `lib/listener.js`. Test a busy port
-      followed by success and by exhaustion. Expect one success notification
-      and no leftover listeners from previous attempts.
+- [x] **Clean up bind retries.** A failed attempt in `Server.listen` left its
+      `listening` handler behind, so one success was announced several times.
+      Each failure now removes it. `test/server.js` covers a busy port
+      followed by success and by exhaustion.
 - [ ] **Share codec test cases.** `test/chunks-node.js` and
       `test/chunks-browser.js` duplicate the basic encoding and decoding
       cases. Run one set of vectors against both implementations. Retain the
