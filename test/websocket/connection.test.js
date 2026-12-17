@@ -230,3 +230,44 @@ test('Connection: send reports full buffer, drain waits for it', async () => {
   await drained;
   assert.strictEqual(connection.sendBinary(Buffer.from('data')), true);
 });
+
+const continuation = (text, fin) => {
+  const payload = Buffer.from(text);
+  const frame = new Frame(fin, OPCODES.CONTINUATION, false, payload, null);
+  frame.maskPayload();
+  return frame.toBuffer();
+};
+
+test('Connection: empty fragments count towards maxBuffer', () => {
+  const socket = new MockSocket();
+  const connection = new Connection(socket, null, { maxBuffer: 1024 });
+  const errors = [];
+  connection.on('error', (error) => errors.push(error.message));
+  const first = Frame.text('a', false);
+  first.maskPayload();
+  socket.emit('data', first.toBuffer());
+  for (let i = 0; i < 3; i++) socket.emit('data', continuation('', false));
+  assert.deepStrictEqual(errors, ['Message too big']);
+  const lastWrite = socket.writtenData[socket.writtenData.length - 1];
+  const closeFrame = parse(lastWrite).value.frame;
+  assert.strictEqual(closeFrame.opcode, OPCODES.CLOSE);
+  assert.strictEqual(
+    closeFrame.payload.readUInt16BE(0),
+    CLOSE_CODES['Message too big'],
+  );
+});
+
+test('Connection: a message with empty fragments stays whole', () => {
+  const socket = new MockSocket();
+  const connection = new Connection(socket, null, { maxBuffer: 4096 });
+  const messages = [];
+  connection.on('message', (message) => messages.push(`${message}`));
+  const first = Frame.text('ab', false);
+  first.maskPayload();
+  socket.emit('data', first.toBuffer());
+  socket.emit('data', continuation('', false));
+  socket.emit('data', continuation('cd', false));
+  socket.emit('data', continuation('', true));
+  assert.deepStrictEqual(messages, ['abcd']);
+  connection.terminate();
+});

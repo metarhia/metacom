@@ -20,7 +20,7 @@ const { ClientEventTransport, ClientRtcTransport, TRANSPORTS } = client;
 const { RtcConnection, retireRtcGeneration } = require('./lib/rtc.js');
 const { RtcChannelEndpoint } = require('./lib/rtc-channel.js');
 const streams = require('./lib/streams.js');
-const { MetaReadable, MetaWritable, isStreamMeta } = streams;
+const { StreamQuota, MetaReadable, MetaWritable, isStreamMeta } = streams;
 const utils = require('./lib/utils.js');
 const { startInterval, parseMethod, encodeEvent, emitError } = utils;
 const { MetacomError } = utils;
@@ -60,6 +60,7 @@ module.exports = {
   RtcChannelEndpoint,
   ServerEventTransport,
   TRANSPORTS,
+  StreamQuota,
   MetaReadable,
   MetaWritable,
   isStreamMeta,

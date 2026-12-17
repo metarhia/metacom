@@ -149,6 +149,31 @@ caller should see. Calls to a worker (`MetacomProxy`), to an RTC host of
 `MetacomPeer` and over a `MetacomPeer` port keep the text of any error.
 The first two map codes as `Server` does, a port passes any code.
 
+### Limits of a connection
+
+- A reply waits in memory while the socket is full. Above `maxUnsentBytes`
+  (16 MiB by default, counting 256 bytes for each packet besides its own) the
+  server stops reading that connection, so it sends no more calls, and reads
+  again below a quarter of it. A reply the socket has begun to send is not
+  counted, so a connection may hold one of any size besides. A connection above
+  the mark has to take 256 KiB, or a quarter of a smaller mark, in each two
+  minutes, else it is closed with alert `limit`. So reading stops for about 96
+  minutes at most, unless running calls and events add more.
+- A stream that a client opened and no handler took with `getStream` is
+  unclaimed. A connection holds at most `maxUnclaimedStreams` (4096) of
+  them, together at most `maxUnclaimedBytes` (64 MiB), each counting its
+  id, its name and 256 bytes besides its chunks. A stream past either
+  bound is answered `429`, a chunk past the bytes fails its stream with
+  `400`. A stream may still arrive before the call that reads it.
+- While a claimed stream has more chunks than its reader took (its
+  `highWaterMark`, 32 chunks), the server stops reading the connection,
+  so other calls of the connection wait as well. A stream whose reader
+  takes nothing for 30 seconds fails with `400`; a slow reader that keeps
+  taking chunks does not, however many wait. At most 64 MiB of one stream
+  waits for its reader.
+- A WebSocket message counts 256 bytes for each of its fragments against
+  `maxMessageSize`.
+
 ### Sending replies before shutdown
 
 Stop admitting calls in the host, then `await server.drain(remainingMs)`
@@ -185,6 +210,12 @@ const listener = new Listener({
 });
 await listener.listen();
 ```
+
+An HTTP server behind `Listener` does not listen itself. `listen()` starts
+its `headersTimeout` and `requestTimeout` checks as `server.listen()` would,
+so a request that takes longer than `requestTimeout` (300 seconds by
+default in Node.js) is answered `408`. Raise it on the server where longer
+uploads are valid.
 
 ## Streams over Websocket
 
@@ -468,10 +499,12 @@ its state. The runnable example contains both sides of this setup.
 
 The owner holds the peer connection. The bridge uses generation and worker
 instance IDs, heartbeats, bounded message-port queues, and credits that are
-acknowledged after downstream drain. Its fixed bounds are 16 MiB per packet,
-32 MiB queued per direction, and 1024 queued packets. Worker `bridge` options
-and owner RTC options support `handshakeTimeout`, `pingInterval`, and
-`pongTimeout`; bridge defaults are 15 seconds, 1 second, and 5 seconds.
+acknowledged after downstream drain. Its fixed bounds are 16 MiB per packet
+and 32 MiB queued per direction, each packet counted with 256 bytes more. A
+packet of the owner's connection past them closes the bridge. Worker
+`bridge` options and owner RTC options support `handshakeTimeout`,
+`pingInterval`, and `pongTimeout`; bridge defaults are 15 seconds, 1
+second, and 5 seconds.
 
 The owner reports its WebRTC hop to the worker (kind `facts`, bridge version
 2), so the worker connection and its tabs describe `rtc-bridge` followed by
@@ -555,15 +588,28 @@ metacom.on('status', ({ connected }) => {
 
 Proxy options, all optional:
 
-| Option             | Default                 | Description                    |
-| ------------------ | ----------------------- | ------------------------------ |
-| `url`              | `ws(s)://<worker host>` | Server url, `ws` or `http`     |
-| `callTimeout`      | `7000`                  | Route lifetime for a call, ms  |
-| `reconnectTimeout` | `2000`                  | Delay between connect attempts |
-| `queueSize`        | `1000`                  | Calls kept while offline       |
-| `restore`          |                         | `async (server) => {}` hook    |
-| `generateId`       | `generateUUID`          | Id generator for worker calls  |
-| `sweepInterval`    | `10000`                 | Cleanup period, ms             |
+| Option                | Default                 | Description                    |
+| --------------------- | ----------------------- | ------------------------------ |
+| `url`                 | `ws(s)://<worker host>` | Server url, `ws` or `http`     |
+| `callTimeout`         | `7000`                  | Route lifetime for a call, ms  |
+| `reconnectTimeout`    | `2000`                  | Delay between connect attempts |
+| `queueSize`           | `1000`                  | Calls kept while offline       |
+| `restore`             |                         | `async (server) => {}` hook    |
+| `generateId`          | `generateUUID`          | Id generator for worker calls  |
+| `sweepInterval`       | `10000`                 | Cleanup period, ms             |
+| `localStreams`        | `false`                 | Uploads may go to worker code  |
+| `localIntrospection`  | `false`                 | Local units answered locally   |
+| `maxUnclaimedStreams` | `4096`                  | Untaken uploads of a tab       |
+| `maxUnclaimedBytes`   | `67108864`              | Their bytes, together          |
+
+With `localStreams` the init of an upload waits in the worker for a local
+handler that takes it with `context.client.getStream(id)`. Otherwise it
+goes to the server with its first chunk or its end.
+Uploads no handler took count against
+`maxUnclaimedStreams` and `maxUnclaimedBytes` of their tab; past them a new
+one is answered `429`. A port can not stop reading: a local reader that
+falls 64 MiB behind fails its stream. An RTC host of `MetacomPeer` keeps
+all uploads local, with the same two options per peer.
 
 Handler context:
 
@@ -950,18 +996,19 @@ const download = metacom.createReadable({ protect: true });
   not let go; past it the oldest ended one is only remembered among the
   ended ids, and a peer with more streams still open is closed with alert
   `limit`.
-- Records take their sequence numbers as they arrive and are delivered in
-  order. At most 256 of them, or 8 MiB, are being opened or wait opened for
-  delivery, a larger record alone; the rest wait unopened. At most 256 MiB,
-  counting 256 bytes for each record, waits, past it the connection closes
-  with alert `limit`. The bound counts data as it arrived: the plaintext of the opened records, up
-  to 8 MiB more, is not counted. Where the transport can stop reading, as
-  the WebSocket server transport does, reading pauses while more than
-  16 MiB waits and resumes below 4 MiB, so a client uploading faster than
-  the server opens waits for `drain`. The server's heartbeat takes a
-  paused connection for alive and pings it again once reading resumes. A
-  browser, the WebSocket of Node.js, a WebRTC channel and a service worker
-  port can not stop reading: there the bound and the close remain.
+- Records take their sequence numbers as they arrive and are delivered in order.
+  At most 256 of them, or 8 MiB, are being opened or wait opened for delivery, a
+  larger record alone; the rest wait unopened. At most 256 MiB, counting 256
+  bytes for each record, waits, past it the connection closes with alert
+  `limit`. The bound counts data as it arrived: the plaintext of the opened
+  records, up to 8 MiB more, is not counted. Where the transport can stop
+  reading, as the WebSocket server transport does, reading pauses while more
+  than 16 MiB waits and resumes below 4 MiB, so a client uploading faster than
+  the server opens waits for `drain`. The server's heartbeat takes a paused
+  connection for alive and pings it again once reading resumes; the pause has
+  its own bounds (see Limits of a connection). A browser, the WebSocket of
+  Node.js, a WebRTC channel and a service worker port can not stop reading:
+  there the bound and the close remain.
 - Records are AES-256-GCM with keys of the current session only, one key
   per direction, and a nonce from a strict sequence number. A key seals at
   most 2^24 records; at the limit the connection closes and the next one

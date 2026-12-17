@@ -4,6 +4,14 @@
 
 - A thrown `ETIMEOUT` of a system call, such as a DNS query, is hidden like other
   errors: its text names the host that was asked.
+- A client with more than `maxUnsentBytes` waiting has to take 256 KiB of it in
+  each two minutes. Before, one reply of any size in 30 seconds was enough, so a
+  message the server had stopped reading could be held for days, and a client
+  that read one long reply slowly was closed. Each packet that waits counts 256
+  bytes besides its own.
+
+- Limits count text in UTF-8 bytes. `StreamQuota.accepts(id, name)` replaces
+  `isFull`: a stream whose id and name do not fit is refused.
 
 - A thrown error without a numeric `code`, `ETIMEOUT` or `EPROTECTION` is
   answered `500` with the status text over HTTP and WebSocket, `503` from
@@ -15,8 +23,29 @@
   Frames that come with the WebSocket upgrade request are read once the
   connection has its listeners. A malformed packet is answered with its id
   when that is a string.
+- Options `maxUnclaimedStreams` (4096) and `maxUnclaimedBytes` (64 MiB) of
+  `Server`, `MetacomProxy`, `MetacomRouter` and `MetacomPeer` bound the
+  inbound streams of a connection or port that no handler took with
+  `getStream`; a stream past them is answered `429`. `StreamQuota` and
+  `MetaReadable` `claim()`, `claimed` and `waiting` carry it.
+  `client.getStream` claims a stream. While a claimed reader is behind, the
+  server stops reading its WebSocket; a reader that takes nothing for
+  30 seconds fails its stream.
+- Option `maxUnsentBytes` (16 MiB) of `Server`: above it a connection is
+  not read until a quarter of it is left, and closed with alert `limit`
+  once it takes nothing for 30 seconds.
+- A WebSocket message counts 256 bytes for each fragment against
+  `maxMessageSize`, and empty fragments are not kept.
+- `Listener.listen()` starts the `headersTimeout` and `requestTimeout`
+  checks of the HTTP servers behind it.
+- A failed link closes its transport after one second when the peer does
+  not read the alert. An RTC host writes to a peer through its link only,
+  so a held or failed peer no longer stops a broadcast to the others.
 - The link no longer keeps a table of plain inbound streams: test option
   `plainLimit` and `tracked.plain` are removed.
+- The RTC bridge bounds its queue by bytes, counting 256 for each packet,
+  instead of 1024 packets, and a packet past it closes the bridge. A
+  failed RTC attempt closes the connection only while it is the current one.
 - Queues of the link take from their head in constant time.
 - Breaking change for RTC hosts. `MetacomPeer` serves registered methods
   locally and rejects `upstream` and top-level `url`.

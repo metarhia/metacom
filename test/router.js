@@ -6,6 +6,8 @@ const { MetacomRouter, Metacom, ClientTransport } = require('../metacom.js');
 const { RtcTarget } = require('./helpers/rtc.js');
 const { chunkEncode } = require('../lib/chunks-browser.js');
 const { portHop, webrtcHop } = require('../lib/protection.js');
+const { startServer } = require('./helpers/server.js');
+const { until } = require('./helpers/until.js');
 
 class RouterTransport extends ClientTransport {
   static last;
@@ -312,4 +314,64 @@ test('Router: a port keeps routes of its last finished uploads', async (t) => {
   const errors = port.packets.slice(before).map((data) => JSON.parse(data).id);
   const kept = Array.from({ length: bound }, (_, i) => `u${count - bound + i}`);
   assert.deepEqual(errors, kept);
+});
+
+// A worker router with a real server upstream and one tab port
+const startWorkerTab = async (t, options = {}) => {
+  const { server, port } = await startServer(t);
+  const upstream = Metacom.create(`ws://127.0.0.1:${port}/`);
+  upstream.on('error', () => {});
+  await upstream.open();
+  const router = new MetacomRouter({
+    upstream,
+    localStreams: true,
+    ...options,
+  });
+  router.on('error', () => {});
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => {
+    port2.close();
+    router.close();
+    upstream.close();
+  });
+  router.attach(port1, { id: 'tab' });
+  const replies = new Map();
+  port2.on('message', (data) => {
+    if (typeof data !== 'string') return;
+    const packet = JSON.parse(data);
+    replies.set(packet.id, packet);
+  });
+  port2.start();
+  const send = (packet) => port2.postMessage(JSON.stringify(packet));
+  const call = (id, method, args) => send({ type: 'call', id, method, args });
+  const chunk = (id, bytes) => port2.postMessage(chunkEncode(id, bytes));
+  const reply = async (id) => {
+    await until(() => replies.has(id), `No reply to ${id}`);
+    return replies.get(id);
+  };
+  return { server, router, replies, send, call, chunk, reply };
+};
+
+const readSize = async ({ id }, context) => {
+  const blob = await context.getStream(id).toBlob();
+  return blob.size;
+};
+
+test('Router: unclaimed streams of a port are bounded', async (t) => {
+  const tab = await startWorkerTab(t, { maxUnclaimedStreams: 2 });
+  const { router, replies, send, call, chunk, reply } = tab;
+  router.register('local', { read: readSize });
+  const init = (id) => send({ type: 'stream', id, name: 'f', size: 2 });
+  init('s1');
+  init('s2');
+  init('s3');
+  assert.equal((await reply('s3')).error.code, 429);
+  call('c1', 'local/read', { id: 's1' });
+  chunk('s1', new Uint8Array([1, 2]));
+  send({ type: 'stream', id: 's1', status: 'end' });
+  assert.equal((await reply('c1')).result, 2);
+  init('s4');
+  init('s5');
+  assert.equal((await reply('s5')).error.code, 429);
+  assert.equal(replies.has('s4'), false);
 });
