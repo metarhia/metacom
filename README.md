@@ -150,6 +150,25 @@ Local calls between a tab and its worker and calls over a `MetacomPeer`
 `MessagePort` keep the text of thrown errors.
 The first two map codes as `Server` does, a port passes any code.
 
+### Sessions
+
+`client.startSession(token, data)` keeps a session in the memory of the
+process and, over HTTP, sets the `token` cookie: `Path=/`, `HttpOnly`,
+`SameSite=Lax`, `Secure` over TLS or when a proxy in `trustedProxies` sends
+`X-Forwarded-Proto: https`, without `Domain`, so it goes to this host only,
+and without `Expires`, so it ends with the browser session.
+`client.restoreSession(token)` attaches a session that another client of
+the process holds. A session stays in memory while a client holds it; the
+last one that closes or starts another session lets it go.
+`finalizeSession()` ends it for every client that holds it: their next
+calls have no session, get `403` from methods that need one, and nobody
+restores it. A call still waiting in `proc.enter()` loses it too.
+`session.active` tells a running handler whether it still holds. After the
+client disconnected, `startSession` returns `false`. An HTTP request is one
+client, so a session it starts ends with its response unless a WebSocket
+client holds it. Keep sessions that outlive connections in the
+application, for example in its database.
+
 ### Limits of a connection
 
 - A reply waits in memory while the socket is full. Above `maxUnsentBytes`
@@ -229,7 +248,9 @@ const server = new Server(application, {
 The proxy must append the address it sees or replace the header with it.
 A proxy that passes the visitor's header on unchanged lets the visitor
 choose `source`. For nginx use
-`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and
+`proxy_set_header X-Forwarded-Proto $scheme;`, which makes the session
+cookie `Secure`.
 
 ## Listener
 

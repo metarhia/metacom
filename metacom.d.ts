@@ -1032,9 +1032,17 @@ export class Client extends Emitter {
     id?: string,
     options?: StreamProtection,
   ): MetaWritable;
+  // A session stays in memory while a client holds it. False after the
+  // client disconnected
   initializeSession(token: string, data?: object): boolean;
+  // Ends the session for every client that holds it: their next calls have
+  // none and nobody restores it
   finalizeSession(): boolean;
+  // Also sets the token cookie over HTTP: host-only, HttpOnly,
+  // SameSite=Lax, Secure over TLS to this server or to a trusted proxy that
+  // sends X-Forwarded-Proto: https, ending with the browser session
   startSession(token: string, data?: object): boolean;
+  // A session another client of this process holds
   restoreSession(token: string): boolean;
   // Ends the endpoint session at once, then closes the transport
   close(): void;
@@ -1138,6 +1146,8 @@ export interface State {
 }
 
 export class Session {
+  // Held by a client; false once it was finalized or the last one left
+  readonly active: boolean;
   token: string;
   state: State;
   constructor(token: string, data: State, context: ApplicationContext);

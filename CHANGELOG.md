@@ -9,7 +9,13 @@
   message the server had stopped reading could be held for days, and a client
   that read one long reply slowly was closed. Each packet that waits counts 256
   bytes besides its own.
+- The session cookie is `Secure` too when a trusted proxy sends
+  `X-Forwarded-Proto: https`.
 
+- `finalizeSession` ends the session of every client that holds it, also
+  for calls that wait in `proc.enter()`. `session.active` tells whether it
+  is still held. `startSession`, `initializeSession` and `restoreSession`
+  return `false` after the client disconnected.
 - Limits count text in UTF-8 bytes. `StreamQuota.accepts(id, name)` replaces
   `isFull`: a stream whose id and name do not fit is refused.
 - Both ends of a direct WebRTC link can call at once. `MetacomPeer.call`
@@ -69,6 +75,9 @@
   A failed connection attempt leaves no handshake timer behind.
 - The link no longer keeps a table of plain inbound streams: test option
   `plainLimit` and `tracked.plain` are removed.
+- A session stays in memory while a client holds it and `finalizeSession`
+  ends it for all. The session cookie is host-only, `HttpOnly`,
+  `SameSite=Lax`, `Secure` over TLS and ends with the browser session.
 - The RTC bridge bounds its queue by bytes, counting 256 for each packet,
   instead of 1024 packets, and a packet past it closes the bridge. A
   failed RTC attempt closes the connection only while it is the current one.
