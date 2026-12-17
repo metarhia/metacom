@@ -187,6 +187,49 @@ The result is `true` on completion or `false` when the budget expires
 leaves calls and connections alone. Calling `close()` directly can discard
 unsent replies.
 
+### Behind an HTTP proxy
+
+`client.source` is the address of the visitor, used in logs and by hosts
+for limits by address. By default it is the address of the TCP connection,
+so behind a proxy such as nginx every visitor has the proxy's address.
+List the proxies in `trustedProxies`: addresses and subnets in CIDR
+notation, IPv4 or IPv6.
+
+```js
+const server = new Server(application, {
+  host,
+  port,
+  protocol: 'http',
+  trustedProxies: ['127.0.0.1', '10.0.0.0/8', 'fd00::/8'],
+});
+```
+
+- `X-Forwarded-For` is read only when the TCP connection comes from a
+  listed address. From any other address the header is ignored, so a
+  visitor cannot choose its own `source`.
+- Each proxy appends the address it received the request from. Metacom
+  walks the list from its end and takes the first address that is not a
+  trusted proxy. Entries the visitor wrote stay to the left of it. When
+  every entry is a trusted proxy, the leftmost is taken.
+- Several `X-Forwarded-For` headers count as one list in their order.
+  Entries may carry a port, as in `203.0.113.7:4711` or `[2001:db8::7]:443`.
+  The port is dropped. A malformed entry, such as `unknown`, stops the walk:
+  `source` is then the trusted proxy that wrote it.
+- An IPv4-mapped IPv6 address, such as `::ffff:10.0.0.1`, matches an IPv4
+  entry and the other way round.
+- The same rules apply to HTTP requests and to the WebSocket upgrade.
+  `client.connection.remoteAddress` of a WebSocket client and the hop in
+  `client.protection` keep the address of the TCP connection. The
+  `Forwarded` header is not read.
+- The list is checked when the `Server` is created. An entry with a port,
+  a zone, a prefix out of range or any other text throws a `TypeError`.
+  The default is an empty list, which trusts no proxy.
+
+The proxy must append the address it sees or replace the header with it.
+A proxy that passes the visitor's header on unchanged lets the visitor
+choose `source`. For nginx use
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
+
 ## Listener
 
 `Listener` takes one port and tells protocols apart by the first bytes. TLS

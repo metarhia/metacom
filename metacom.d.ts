@@ -7,7 +7,7 @@ import {
 } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import { Server as HttpsServer } from 'node:https';
-import { Socket } from 'node:net';
+import { BlockList, Socket } from 'node:net';
 import type { SecureContext } from 'node:tls';
 import { Writable } from 'node:stream';
 import { Emitter } from 'metautil';
@@ -303,6 +303,8 @@ export interface TransportAttachOptions {
   maxMessageSize?: number;
   path?: string;
   verifyClient?: (info: { req: IncomingMessage }) => boolean;
+  // Built from the trustedProxies option of Server, null when it is empty
+  trustedProxies?: BlockList | null;
 }
 
 export function registerTransport(
@@ -764,6 +766,7 @@ export class MetacomRtcBridge {
 }
 
 export class ServerTransport extends Emitter {
+  // Address of the visitor, see the trustedProxies option of Server
   source: string;
   constructor(source: string);
   close(): void;
@@ -810,7 +813,11 @@ export class ServerWsTransport extends ServerTransport {
   static capabilities: TransportCapabilities;
   readonly peer: WebSocketPeerInfo;
   connection: Connection;
-  constructor(req: IncomingMessage, connection: Connection);
+  constructor(
+    req: IncomingMessage,
+    connection: Connection,
+    options?: Pick<TransportOptions, 'trustedProxies'>,
+  );
   write(data: string | Buffer): boolean;
   pause(): void;
   resume(): void;
@@ -888,6 +895,10 @@ export interface Options extends UnclaimedStreamOptions {
   maxMessageSize?: number;
   // Responder policy for every client
   protection?: ProtectionPolicy;
+  // Addresses and subnets of HTTP proxies, such as '10.0.0.1', '10.0.0.0/8'
+  // or 'fd00::/8'. Only on a connection from one of them client.source is
+  // read from X-Forwarded-For. Empty by default, an invalid entry throws
+  trustedProxies?: string[];
   // Bytes waiting to be sent to a client above which its connection is no
   // longer read, 16 MiB by default. Each packet counts 256 besides its own,
   // one reply the socket has begun to send does not count
@@ -905,6 +916,7 @@ export interface TransportOptions {
   headers?: Record<string, string>;
   maxBodySize?: number;
   generateId?: () => string;
+  trustedProxies?: BlockList | null;
 }
 
 export interface Auth {
@@ -920,6 +932,8 @@ export interface Auth {
 export type EventName = PropertyKey;
 
 export class Client extends Emitter {
+  // Address of the visitor: the TCP peer, or behind a trusted proxy the
+  // address it forwarded. connection.remoteAddress stays the TCP peer
   source: string;
   readonly connection: WebSocketPeerInfo | null;
   // Facts about the link of this client, fixed for the connection

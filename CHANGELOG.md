@@ -13,6 +13,12 @@
 - Limits count text in UTF-8 bytes. `StreamQuota.accepts(id, name)` replaces
   `isFull`: a stream whose id and name do not fit is refused.
 
+- `Server` option `trustedProxies` lists addresses and subnets of HTTP
+  proxies. On a connection from one of them `client.source` is the last
+  address in `X-Forwarded-For` that is not a trusted proxy, over HTTP and
+  for the WebSocket upgrade. Other connections ignore the header, and the
+  peer's `remoteAddress` stays the TCP address. The list is empty by
+  default. An invalid entry throws when the server is created.
 - A thrown error without a numeric `code`, `ETIMEOUT` or `EPROTECTION` is
   answered `500` with the status text over HTTP and WebSocket, `503` from
   `proc.enter()`, and its stack is logged. `client.error` takes `hidden`
