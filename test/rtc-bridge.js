@@ -300,6 +300,18 @@ test('RTC bridge: attachment of the first version is rejected', async (t) => {
   assert.equal(answer.kind, 'error');
   assert.match(answer.message, /rejected/);
   port1.close();
+  const failure = new Error('Port closed');
+  const port = {
+    postMessage() {
+      throw failure;
+    },
+    close: t.mock.fn(),
+  };
+  const errors = [];
+  transport.on('error', (error) => void errors.push(error));
+  worker.postMessage(attach, [port]);
+  await until(() => port.close.mock.callCount() === 1);
+  assert.deepEqual(errors, [failure]);
 });
 
 test('RTC bridge: a required endpoint session reaches the tabs', async (t) => {
@@ -479,8 +491,21 @@ const startBridge = async (t, methods) => {
   await owner.ready;
   await opening;
   await client.load('test');
-  return { client, owner };
+  return { client, owner, worker };
 };
+
+test('RTC bridge: a failed heartbeat closes the owner', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { owner, worker } = await startBridge(t, {});
+  const failure = new Error('Worker gone');
+  worker.postMessage = () => {
+    throw failure;
+  };
+  const closing = t.mock.method(owner, 'close');
+  t.mock.timers.tick(1000);
+  assert.equal(owner.closed, true);
+  assert.equal(closing.mock.calls[0].arguments[0], failure);
+});
 
 test('RTC bridge: a burst of events reaches the worker', async (t) => {
   const count = 2000;

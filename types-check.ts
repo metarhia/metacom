@@ -401,7 +401,34 @@ async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
   host.on('protection', (event: PeerProtectionEvent) => {
     void event.protection.hops[0].fingerprints;
   });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: { localId: 'caller', peerId: 'host', role: 'offerer', signaling },
+    maxCalls: 32,
+    maxUnclaimedStreams: 4,
+    maxUnclaimedBytes: 4096,
+  });
+  const remove = client.register('files', {
+    copy: async ({ input, output }, context) => {
+      const source = context.getStream(input);
+      const target = context.createStream('copy', source.size, output);
+      for await (const chunk of source) target.write(chunk);
+      target.end();
+    },
+  });
   await host.open();
+  await client.open();
+  const target = { peerId: 'caller' };
+  const input = host.createStream('file', 1, target);
+  const output = host.createReadable(target);
+  const args = { input: input.id, output: output.id };
+  const call = host.call('files', 'copy', args, { ...target, timeout: 5000 });
+  input.write(new Uint8Array([1]));
+  input.end();
+  await Promise.all([call, output.toBlob()]);
+  await client.call('demo', 'echo', args);
+  remove();
+  client.close();
   const bridge = MetacomRtcBridge.attach(worker, {
     localId: 'caller',
     peerId: 'host',

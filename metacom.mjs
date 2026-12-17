@@ -3241,6 +3241,7 @@ class ProtectedLink {
   }
 
   #deliver(data, packet, sealed) {
+    if (this.held) return;
     try {
       this.#channel.deliver(data, packet, sealed);
     } catch (error) {
@@ -3349,6 +3350,8 @@ class ProtectedLink {
       return void this.#establish(this.#current);
     }
     if (NOT_PACKETS.includes(type)) return void this.#fail('ERECORD', true);
+    // A detached port owes no reply, even for a record already opening.
+    if (type === 'call' && this.#channel.serves === false) return;
     this.#trackPeer(packet);
     if (this.#closing) return;
     this.#deliver(text, packet, true);
@@ -4635,7 +4638,13 @@ class ClientEventTransport extends ClientTransport {
       }, this.#handshakeTimeout);
       this.#handshake = { resolve, reject, timer };
       const message = { type: 'metacom:connect', id: this.#id, callTimeout };
-      this.#worker.postMessage(message, [port2]);
+      try {
+        this.#worker.postMessage(message, [port2]);
+      } catch (error) {
+        port2.close();
+        this.#reject(error);
+        this.#release();
+      }
     });
   }
 
@@ -4681,9 +4690,20 @@ class ClientEventTransport extends ClientTransport {
     this.emit('status', { connected });
   }
 
+  #notify(target, message) {
+    try {
+      target.postMessage(message);
+      return true;
+    } catch (error) {
+      emitError(this, error);
+      return false;
+    }
+  }
+
   // Ping is posted to the worker itself to extend its lifetime
   #ping() {
-    this.#worker.postMessage({ type: 'metacom:ping', id: this.#id });
+    const ping = { type: 'metacom:ping', id: this.#id };
+    if (!this.#notify(this.#worker, ping)) return void this.#drop();
     if (this.#pongTimer) return;
     this.#pongTimer = setTimeout(() => this.#drop(), this.#pongTimeout);
   }
@@ -4718,7 +4738,7 @@ class ClientEventTransport extends ClientTransport {
 
   #disconnect() {
     const target = this.#port ?? this.#worker;
-    target.postMessage({ type: 'metacom:disconnect', id: this.#id });
+    this.#notify(target, { type: 'metacom:disconnect', id: this.#id });
   }
 
   close() {
@@ -4746,11 +4766,11 @@ class ClientEventTransport extends ClientTransport {
   }
 
   online() {
-    if (this.#worker) this.#worker.postMessage({ type: 'metacom:online' });
+    if (this.#worker) this.#notify(this.#worker, { type: 'metacom:online' });
   }
 
   offline() {
-    if (this.#worker) this.#worker.postMessage({ type: 'metacom:offline' });
+    if (this.#worker) this.#notify(this.#worker, { type: 'metacom:offline' });
   }
 
   write(data) {
@@ -4901,7 +4921,13 @@ class RtcBridgeLink extends Emitter {
 
   close(error = null, notify = true) {
     if (this.closed) return;
-    if (notify) this.post('close', { message: error?.message });
+    if (notify) {
+      try {
+        this.post('close', { message: error?.message });
+      } catch (reason) {
+        error ??= reason;
+      }
+    }
     this.closed = true;
     this.#port.removeEventListener('message', this.#listener);
     this.#port.close();
@@ -4960,7 +4986,12 @@ class ClientRtcBridgeTransport extends ClientTransport {
           const port = event.ports?.[0];
           const { message } = error;
           const generation = event.data?.generation;
-          port?.postMessage(rtcBridgeMessage(generation, 'error', { message }));
+          try {
+            const reply = rtcBridgeMessage(generation, 'error', { message });
+            port?.postMessage(reply);
+          } catch (reason) {
+            emitError(this, reason);
+          }
           port?.close();
         });
       };
@@ -5247,7 +5278,11 @@ class MetacomRtcBridge {
         const error = new Error('RTC bridge worker heartbeat timeout');
         return void this.close(error);
       }
-      this.#worker.postMessage(ping);
+      try {
+        this.#worker.postMessage(ping);
+      } catch (error) {
+        this.close(error);
+      }
     };
     this.#heartbeat = startInterval(beat, pingInterval);
   }
@@ -5336,6 +5371,7 @@ class MetaReadable extends Emitter {
   #quota = null;
   #charged = 0;
   #claimed = false;
+  #timer = null;
 
   // A stream given a quota counts against it until a handler claims it
   constructor(id, name, size, options = {}) {
@@ -5351,6 +5387,12 @@ class MetaReadable extends Emitter {
     quota.streams++;
     quota.bytes += this.#charged;
     this.#quota = quota;
+    if (!options.timeout) return;
+    const expire = () => {
+      this.terminate().catch((error) => emitError(this, error));
+    };
+    this.#timer = setTimeout(expire, options.timeout);
+    this.#timer.unref?.();
   }
 
   get claimed() {
@@ -5368,9 +5410,16 @@ class MetaReadable extends Emitter {
     this.#leaveQuota();
   }
 
+  #clearTimer() {
+    if (this.#timer === null) return;
+    clearTimeout(this.#timer);
+    this.#timer = null;
+  }
+
   #leaveQuota() {
     const quota = this.#quota;
     if (!quota) return;
+    this.#clearTimer();
     this.#quota = null;
     quota.streams--;
     quota.bytes -= this.#charged;
@@ -5397,6 +5446,7 @@ class MetaReadable extends Emitter {
     this.#buffered = buffered;
     this.#received += bytes;
     if (quota) {
+      this.#clearTimer();
       this.#charged += bytes;
       quota.bytes += bytes;
     }
@@ -5495,7 +5545,11 @@ class MetaReadable extends Emitter {
     if (!this.streaming) return;
     const cancel = this.#cancel;
     this.abort(error);
-    await cancel?.(this);
+    try {
+      await cancel?.(this);
+    } catch (reason) {
+      emitError(this, reason);
+    }
   }
 
   abort(error = new Error('Stream terminated')) {
@@ -5665,8 +5719,12 @@ class MetaWritable extends Emitter {
 
   terminate() {
     if (this.#closed) return;
+    try {
+      this.transport.send({ type: 'stream', id: this.id, status: 'terminate' });
+    } catch (error) {
+      return void this.abort(error);
+    }
     this.abort();
-    this.transport.send({ type: 'stream', id: this.id, status: 'terminate' });
   }
 
   abort(error = new Error('Stream terminated')) {
@@ -5685,7 +5743,284 @@ class MetaWritable extends Emitter {
   }
 }
 
+// local.js
+
+// Only a real MessagePort is known to have no network behind it
+const isMessagePort = (port) => {
+  const { MessagePort } = globalThis;
+  return typeof MessagePort === 'function' && port instanceof MessagePort;
+};
+
+// Attached port seen by handlers, like server Client: events to this port,
+// its streams, and `close` when the port is detached
+class RouterClient extends Emitter {
+  #port = null;
+  #router = null;
+
+  constructor(id, port, router) {
+    super();
+    this.id = id;
+    this.#port = port;
+    this.#router = router;
+  }
+
+  emit(name, data) {
+    if (name === 'close') return super.emit(name, data);
+    const isAttached = this.#router.port(this.id) === this.#port;
+    if (isAttached) this.#port.postMessage(encodeEvent(name, data));
+    return Promise.resolve();
+  }
+
+  // A port that knows its link, like an RTC session, describes it with its
+  // endpoint session, a tab port is local, any other port is not known to be
+  get protection() {
+    const port = this.#port;
+    const hops = port.hops?.();
+    const fallback = isMessagePort(port) ? PORT_PROTECTION : UNKNOWN_PROTECTION;
+    if (!hops) return fallback;
+    return describeProtection(hops, port.endpoint?.(), port.binding?.());
+  }
+
+  getStream(id, sealed = false) {
+    if (sealed && !this.#router.isSealedStream(id)) {
+      throw sessionFailure('EPROTECTION');
+    }
+    return this.#router.getStream(this.#port, id);
+  }
+
+  createStream(name, size, id, options) {
+    return this.#router.createStream(this.#port, name, size, id, options);
+  }
+}
+
+class ProxyContext {
+  #port = null;
+  #local = null;
+  #sealed = false;
+
+  constructor(server, port, local, signal, sealed) {
+    const { client } = local.ports.get(port);
+    this.server = server;
+    this.client = client;
+    this.signal = signal;
+    this.peerId = client.id;
+    this.#port = port;
+    this.#local = local;
+    this.#sealed = sealed;
+  }
+
+  get protection() {
+    return this.client.protection;
+  }
+
+  // The call arrived sealed in the session of its port
+  get sealed() {
+    return this.#sealed;
+  }
+
+  // A sealed call reads only a stream that arrived sealed
+  getStream(id) {
+    return this.client.getStream(id, this.#sealed);
+  }
+
+  // A stream of a sealed call is sealed too
+  createStream(name, size, id) {
+    const protect = this.#sealed;
+    return this.client.createStream(name, size, id, { protect });
+  }
+
+  emit(name, data) {
+    this.client.emit(name, data);
+  }
+
+  // Ports that can not carry an event of their selection are skipped
+  broadcast(name, data) {
+    this.#local.broadcast(name, data, this.#port);
+  }
+}
+
+// Registered handlers shared by the peers of a host. Worker ports share
+// their invocation ids too, as they may use the same upstream.
+class LocalRouter {
+  static BAD_REQUEST = { message: 'Bad Request', code: 400 };
+  static DUPLICATE_CALL = { message: 'Duplicate call id', code: 409 };
+  static TOO_MANY_CALLS = { message: 'Too many calls', code: 429 };
+  static TOO_MANY_STREAMS = { message: 'Too many streams', code: 429 };
+  static PROTECTION_REQUIRED = {
+    message: 'Endpoint session required',
+    code: 'EPROTECTION',
+  };
+
+  static encodeCallback(id, result) {
+    const packet = { type: 'callback', id, result };
+    return JSON.stringify(packet);
+  }
+
+  // A port with no network behind it carries protected traffic as is: a
+  // MessagePort, or a port that describes a local link
+  static isLocalPort(port) {
+    if (isMessagePort(port)) return true;
+    const hops = port.hops?.();
+    return (
+      Array.isArray(hops) && hops.length > 0 && !hops.some((hop) => hop.network)
+    );
+  }
+
+  // A failed write cannot be answered on the same port.
+  static post(owner, port, data, broadcast = false) {
+    try {
+      port.postMessage(data);
+      return true;
+    } catch (error) {
+      if (!broadcast || error?.code !== 'EPROTECTION') emitError(owner, error);
+      return false;
+    }
+  }
+
+  units = new Map();
+  ports = new Map();
+  #owner;
+
+  constructor(owner) {
+    this.#owner = owner;
+  }
+
+  sendError(port, id, error) {
+    const packet = { type: 'callback', id, error };
+    LocalRouter.post(this.#owner, port, JSON.stringify(packet));
+    return null;
+  }
+
+  // Local method shadows server method with the same name,
+  // returns function that removes the methods registered by this call.
+  // A protected method runs only for calls that arrived sealed, or from a
+  // local port
+  register(unit, methods, options = {}) {
+    requirePublicAccess(options);
+    const protect = readProtectOption(options, 'Register');
+    const create = (handler) => ({ handler, protect });
+    return registerUnit(this.units, unit, methods, create);
+  }
+
+  // A port that can not carry an event of its selection is skipped
+  broadcast(name, data, except = null) {
+    const packet = encodeEvent(name, data);
+    for (const port of this.ports.keys()) {
+      if (port !== except) LocalRouter.post(this.#owner, port, packet, true);
+    }
+  }
+
+  attach(id, port, router, invocations = new Map()) {
+    const client = new RouterClient(id, port, router);
+    const entry = { id, client, invocations };
+    this.ports.set(port, entry);
+    return entry;
+  }
+
+  detach(port) {
+    const { invocations, client } = this.ports.get(port);
+    this.ports.delete(port);
+    const reason = resetReason('Peer disconnected');
+    for (const invocation of invocations.values()) {
+      if (invocation.port === port) invocation.controller.abort(reason);
+    }
+    return client;
+  }
+
+  cancel(port, id) {
+    const invocation = this.ports.get(port).invocations.get(id);
+    if (invocation?.port !== port) return false;
+    invocation.controller.abort(cancelReason());
+    return true;
+  }
+
+  // Only the worker router can look up a missing method upstream.
+  dispatch(port, packet, sealed, worker = null) {
+    const { BAD_REQUEST, PROTECTION_REQUIRED } = LocalRouter;
+    const { id, method, timeout } = packet;
+    const isValid = timeout === undefined || isTimeout(timeout);
+    if (typeof method !== 'string' || !isValid) {
+      return this.sendError(port, id, BAD_REQUEST);
+    }
+    const route = parseMethod(method);
+    const { unit, name } = route;
+    const entry = this.units.get(unit)?.get(name);
+    const needsSeal = !sealed && (entry?.protect || port.selects?.(method));
+    if (needsSeal && !LocalRouter.isLocalPort(port)) {
+      return this.sendError(port, id, PROTECTION_REQUIRED);
+    }
+    if (unit === 'system' && name === 'introspect') {
+      if (worker) return route;
+      if (port.discover) {
+        const result = this.describe(packet.args);
+        const data = LocalRouter.encodeCallback(id, result);
+        LocalRouter.post(this.#owner, port, data);
+        return null;
+      }
+    }
+    if (!entry) {
+      if (worker) return route;
+      return this.sendError(port, id, SERVICE_UNAVAILABLE);
+    }
+    this.#invoke(port, packet, entry.handler, sealed, worker);
+    return null;
+  }
+
+  describe(units, remote = null) {
+    const result = {};
+    if (!Array.isArray(units)) return result;
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
+      const methods = remote?.(unit);
+      const local = this.units.get(unit);
+      if (!methods && !local) continue;
+      const list = { ...methods };
+      if (local) for (const name of local.keys()) list[name] = {};
+      result[unit] = list;
+    }
+    return result;
+  }
+
+  async #invoke(port, packet, handler, sealed, worker) {
+    const { encodeCallback, DUPLICATE_CALL } = LocalRouter;
+    const { id, args } = packet;
+    const { invocations } = this.ports.get(port);
+    if (invocations.has(id) || worker?.calls.has(id)) {
+      return void this.sendError(port, id, DUPLICATE_CALL);
+    }
+    if (!worker && invocations.size >= port.maxCalls) {
+      return void this.sendError(port, id, LocalRouter.TOO_MANY_CALLS);
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const invocation = { port, controller };
+    invocations.set(id, invocation);
+    const server = worker?.server ?? null;
+    const context = new ProxyContext(server, port, this, signal, sealed);
+    try {
+      const result = await handler(args, context);
+      if (signal.aborted) return;
+      if (result instanceof Error) {
+        const code = result.code ?? 500;
+        return void this.sendError(port, id, { message: result.message, code });
+      }
+      LocalRouter.post(this.#owner, port, encodeCallback(id, result));
+    } catch (error) {
+      if (signal.aborted) return;
+      const code = codeOf(error, null);
+      const hidden = code === null && !LocalRouter.isLocalPort(port);
+      const message = hidden ? 'Internal Server Error' : error?.message;
+      if (hidden) emitError(this.#owner, error);
+      this.sendError(port, id, { message, code: code ?? 500 });
+    } finally {
+      invocations.delete(id);
+    }
+  }
+}
+
 // metacom.js
+
+const MAX_RTC_CALLS = 1024;
 
 const selectTransport = (url, options) => {
   if (options.transport) return options.transport;
@@ -5751,6 +6086,10 @@ class Metacom extends Emitter {
   #reconnectTimeout = 0;
   #reconnectTimer = null;
   #proxy = null;
+  #router = null;
+  #port = null;
+  #host = false;
+  #quota = null;
   #options = {};
   #protection = null;
   #link = null;
@@ -5774,7 +6113,7 @@ class Metacom extends Emitter {
     return this.#protection;
   }
 
-  constructor(url, transport, options = {}) {
+  constructor(url, transport, options = {}, host = null) {
     super();
     this.#callTimeout = options.callTimeout || CALL_TIMEOUT_MS;
     this.#reconnectTimeout = options.reconnectTimeout || RECONNECT_TIMEOUT_MS;
@@ -5784,6 +6123,12 @@ class Metacom extends Emitter {
     this.url = url;
     this.#transport = transport;
     this.#options = options;
+    if (transport instanceof ClientRtcTransport) {
+      this.#host = host !== null;
+      if (host && options.reconnectTimeout === 0) this.#reconnectTimeout = 0;
+      this.#router = host ?? new LocalRouter(this);
+      this.#quota = new StreamQuota(options);
+    }
     this.#link = this.#createLink(options.protection);
     this.#protection = describeProtection(transport.hops());
     this.#bindTransport();
@@ -5796,9 +6141,14 @@ class Metacom extends Emitter {
     if (this.#isRelayed && protection !== undefined) {
       throw new TypeError('Protection policy belongs to the upstream');
     }
-    const policy = createPolicy(protection, 'initiator');
+    const role = this.#host ? 'responder' : 'initiator';
+    const policy = createPolicy(protection, role);
+    const connection = this;
     return new ProtectedLink(policy, {
       duplex: transport.duplex,
+      get serves() {
+        return connection.#port !== null;
+      },
       write: (text) => transport.write(text),
       deliver: (data, packet, sealed) => this.#dispatch(data, packet, sealed),
       close: () => transport.close(),
@@ -5850,10 +6200,11 @@ class Metacom extends Emitter {
     });
 
     this.#transport.on('close', async () => {
-      const reading = this.#link.pendingReads();
-      if (reading) {
-        this.#closing = reading;
-        await reading;
+      // The last records may answer our calls, but cannot start new ones.
+      this.#closing = this.#link.pendingReads();
+      this.#detach();
+      if (this.#closing) {
+        await this.#closing;
         this.#closing = null;
       }
       this.#link.close();
@@ -5878,8 +6229,58 @@ class Metacom extends Emitter {
   }
 
   #release() {
+    if (this.#router) this.#attach();
     this.emit('open');
     this.#resume().catch((error) => this.#report(error));
+  }
+
+  register(unit, methods, options) {
+    if (!this.#router) throw new TypeError('Registration requires WebRTC');
+    return this.#router.register(unit, methods, options);
+  }
+
+  // One port per connection. A handler from a previous connection cannot
+  // open or claim a stream on its replacement.
+  #attach() {
+    const link = this.#link;
+    const { rtc, maxCalls = MAX_RTC_CALLS } = this.#options;
+    const port = {
+      maxCalls,
+      discover: this.#host,
+      postMessage: (data) => link.write(data),
+      selects: (name) => link.selects(name),
+      hops: () => this.#transport.hops(),
+      endpoint: () => link.endpoint,
+      binding: () => link.binding,
+    };
+    const check = () => {
+      if (this.#port !== port || !this.active) throw resetReason();
+    };
+    const streams = {
+      port: () => this.#port,
+      getStream: (_, id) => {
+        check();
+        return this.getStream(id);
+      },
+      isSealedStream: (id) => {
+        const stream = this.#streams.get(id);
+        return !this.#expected.has(id) && !this.#unsealed.has(stream);
+      },
+      createStream: (_, name, size, id, options) => {
+        check();
+        return this.#createStream(name, size, options, id);
+      },
+    };
+    this.#port = port;
+    this.#router.attach(rtc?.peerId ?? this.url, port, streams);
+  }
+
+  #detach() {
+    if (!this.#port) return;
+    const port = this.#port;
+    this.#port = null;
+    const client = this.#router.detach(port);
+    client.emit('close').catch((error) => this.#report(error));
   }
 
   #dispatch(data, packet, sealed) {
@@ -5911,8 +6312,8 @@ class Metacom extends Emitter {
   #terminateStreams() {
     for (const entry of this.#streams) {
       const id = entry[0];
-      if (this.#expected.has(id)) continue;
-      this.#streams.delete(id);
+      if (!this.#router && this.#expected.has(id)) continue;
+      this.#removeStream(id, entry[1]);
       entry[1].abort(new Error('Connection closed'));
     }
   }
@@ -5951,7 +6352,7 @@ class Metacom extends Emitter {
     if (!this.#transport.active) this.#link.reset();
     const refusal = this.#link.refusal();
     if (refusal) throw refusal;
-    const checking = checkIdentity(this.#link.policy);
+    const checking = this.#host ? null : checkIdentity(this.#link.policy);
     if (checking) await checking;
     if (this.#closes !== closes) throw new Error('Connection closed');
     Metacom.connections.add(this);
@@ -5961,7 +6362,7 @@ class Metacom extends Emitter {
       this.#scheduleReconnect();
       throw error;
     }
-    await this.#link.ready();
+    if (!this.#host) await this.#link.ready();
   }
 
   // The session ends here, before the transport reports its close: what
@@ -5972,6 +6373,7 @@ class Metacom extends Emitter {
     this.#reconnectTimer = null;
     this.#outbox = [];
     Metacom.connections.delete(this);
+    this.#detach();
     this.#expected.clear();
     this.#rejectCalls(false);
     this.#terminateStreams();
@@ -6174,18 +6576,32 @@ class Metacom extends Emitter {
 
   getStream(id) {
     const stream = this.#streams.get(id);
-    if (stream instanceof MetaReadable) return stream;
+    if (stream instanceof MetaReadable) {
+      stream.claim();
+      return stream;
+    }
     throw new Error(`Stream ${id} is not initialized`);
+  }
+
+  // Call ids are directional. A stream id names the same transfer on
+  // both ends, including when the receiver picks it before the call.
+  #streamId() {
+    const id = this.#generateId();
+    if (!this.#router) return id;
+    return this.#host ? `h:${id}` : `c:${id}`;
   }
 
   // A protected stream goes sealed, or EPROTECTION when no session can
   // carry it; a tab marks it protected for the router of its worker
   createStream(name, size, options = {}) {
+    return this.#createStream(name, size, options);
+  }
+
+  #createStream(name, size, options, id = this.#streamId()) {
     if (!isStreamMeta(name, size)) {
       throw new TypeError('Invalid stream metadata');
     }
     const protect = readProtectOption(options, 'Stream');
-    const id = this.#generateId();
     if (this.#streams.has(id)) throw new Error('Stream id already in use');
     const onClose = (stream) => this.#removeStream(id, stream);
     const transport = this.#streamTransport(protect);
@@ -6215,7 +6631,7 @@ class Metacom extends Emitter {
   // a protected one accepts only a sealed stream
   createReadable(options = {}) {
     const protect = readProtectOption(options, 'Stream');
-    const id = this.#generateId();
+    const id = this.#streamId();
     if (this.#streams.has(id)) throw new Error('Stream id already in use');
     const readable = this.#openReadable(id, '', 0);
     this.#expected.add(id);
@@ -6238,7 +6654,7 @@ class Metacom extends Emitter {
       if (!this.#link.protectable) throw sessionFailure('EPROTECTION');
       this.#link.expect(id);
     }
-    if (!announces(this.#transport)) return;
+    if (this.#host || !announces(this.#transport)) return;
     const packet = { type: 'metacom:stream', id };
     if (protect && isRelayed) packet.protect = true;
     this.#writePacket(packet);
@@ -6252,13 +6668,18 @@ class Metacom extends Emitter {
     this.#link.release(id);
   }
 
-  #openReadable(id, name, size) {
+  #openReadable(id, name, size, quota = null) {
     const cancel = (readable) => {
       this.#removeStream(id, readable);
       const packet = { type: 'stream', id, status: 'terminate' };
       if (this.active) this.#writePacket(packet);
     };
-    const readable = new MetaReadable(id, name, size, { cancel });
+    const timeout = this.#callTimeout;
+    const readable = new MetaReadable(id, name, size, {
+      cancel,
+      quota,
+      timeout,
+    });
     this.#streams.set(id, readable);
     return readable;
   }
@@ -6293,7 +6714,12 @@ class Metacom extends Emitter {
       if (proxy) proxy.packet(packet, data, sealed);
       return;
     }
-    if (!id) throw new Error('Packet structure error');
+    if (!isId(id)) throw new Error('Packet structure error');
+    if (type === 'call' || type === 'cancel') {
+      if (!this.#port) return;
+      if (type === 'cancel') return void this.#router.cancel(this.#port, id);
+      return void this.#router.dispatch(this.#port, packet, sealed);
+    }
     if (type === 'callback') {
       if (this.#calls.has(id)) return void this.#handleCallback(packet);
       const stream = this.#streams.get(id);
@@ -6348,9 +6774,18 @@ class Metacom extends Emitter {
       if (stream && !isForged) {
         throw new Error(`Stream ${name} is already initialized`);
       }
-      const readable = this.#openReadable(id, name, size);
+      if (isForged) {
+        this.#streams.delete(id);
+        stream.abort(sessionFailure('EPROTECTION'));
+      }
+      if (this.#quota?.accepts(id, name) === false) {
+        this.#link.release(id);
+        if (!this.#port) return;
+        this.#router.sendError(this.#port, id, LocalRouter.TOO_MANY_STREAMS);
+        return;
+      }
+      const readable = this.#openReadable(id, name, size, this.#quota);
       if (!sealed) this.#unsealed.add(readable);
-      if (isForged) stream.abort(sessionFailure('EPROTECTION'));
       return;
     }
     if (!stream) throw new Error(`Stream ${id} is not initialized`);
@@ -6406,7 +6841,7 @@ class Metacom extends Emitter {
   }
 
   #introspect(units) {
-    return this.#request('system/introspect', units);
+    return this.call('system', 'introspect', units);
   }
 
   // Server methods appear in loaded units after proxy reaches the server
@@ -6427,9 +6862,8 @@ class Metacom extends Emitter {
       for (let j = 0; j < methodNames.length; j++) {
         const methodName = methodNames[j];
         if (Object.hasOwn(methods, methodName)) continue;
-        const method = `${unit}/${methodName}`;
-        methods[methodName] = async (args = {}, options = {}) =>
-          this.#request(method, args, options);
+        methods[methodName] = (args, options) =>
+          this.call(unit, methodName, args, options);
       }
       this.api[unit] = methods;
     }
@@ -6437,10 +6871,12 @@ class Metacom extends Emitter {
 
   // A call the selection protects is sealed, waits for the session while
   // it is negotiated, or fails with EPROTECTION before anything is written
-  #request(method, args, options = {}) {
+  async call(unit, name, args = {}, options = {}) {
+    const method = `${unit}/${name}`;
     const settings = parseCallOptions(options, this.#callTimeout);
     settings.signal?.throwIfAborted();
     const id = this.#generateId();
+    if (this.#calls.has(id)) throw new MetacomError(LocalRouter.DUPLICATE_CALL);
     const packet = { type: 'call', id, method, args };
     if (options?.timeout !== undefined) packet.timeout = options.timeout;
     const data = JSON.stringify(packet);
@@ -6479,10 +6915,11 @@ Metacom.initialize();
 
 // router.js
 
+const { BAD_REQUEST, DUPLICATE_CALL, PROTECTION_REQUIRED } = LocalRouter;
+const { encodeCallback, isLocalPort } = LocalRouter;
+
 const SWEEP_INTERVAL_MS = 10 * 1000;
 const PROXY_QUEUE_SIZE = 1000;
-const BAD_REQUEST = { message: 'Bad Request', code: 400 };
-const DUPLICATE_CALL = { message: 'Duplicate call id', code: 409 };
 const UPSTREAM_REPLACED = {
   message: 'Upstream connection replaced',
   code: 503,
@@ -6495,38 +6932,6 @@ const PORT_STREAMS = 1024;
 // Finished uploads a port keeps routes for, to pass server errors; past it
 // the oldest is let go
 const FINISHED_ROUTES = 1024;
-const TOO_MANY_STREAMS = { message: 'Too many streams', code: 429 };
-const PROTECTION_REQUIRED = {
-  message: 'Endpoint session required',
-  code: 'EPROTECTION',
-};
-
-const sendError = (port, id, error) => {
-  const packet = { type: 'callback', id, error };
-  port.postMessage(JSON.stringify(packet));
-};
-
-const sendTerminate = (port, id) => {
-  const packet = { type: 'stream', id, status: 'terminate' };
-  port.postMessage(JSON.stringify(packet));
-};
-
-const encodeCallback = (id, result) => {
-  const packet = { type: 'callback', id, result };
-  return JSON.stringify(packet);
-};
-
-// Only a real MessagePort is known to have no network behind it
-const isMessagePort = (port) => {
-  const { MessagePort } = globalThis;
-  return typeof MessagePort === 'function' && port instanceof MessagePort;
-};
-
-// A stream past the share of its port: the port lets it go at once
-const refuseStream = (port, id) => {
-  sendError(port, id, TOO_MANY_STREAMS);
-  port.release?.(id);
-};
 
 // Routes by stream id: a port with a session learns when one is let go,
 // and routes that may go through an upstream are counted by port
@@ -6626,16 +7031,6 @@ const isOpenUpload = (route) => route?.upload === true && !route.finished;
 
 const isProtectionRefusal = (error) => error?.code === 'EPROTECTION';
 
-// A port with no network behind it carries protected traffic as is: a
-// MessagePort, or a port that describes a local link
-const isLocalPort = (port) => {
-  if (isMessagePort(port)) return true;
-  const hops = port.hops?.();
-  return (
-    Array.isArray(hops) && hops.length > 0 && !hops.some((hop) => hop.network)
-  );
-};
-
 // A route's init arrived sealed only when the port's session says so; a
 // tab, and only a tab, may also ask for its stream to be protected
 const protectRoute = (route, port, packet, sealed) => {
@@ -6661,29 +7056,12 @@ const postTo = (port, data, protect = false) => {
   }
 };
 
-const postSkipping = (port, data) => {
-  try {
-    port.postMessage(data);
-  } catch (error) {
-    if (!isProtectionRefusal(error)) throw error;
-  }
-};
-
 // Only a trusted worker port may share a connection. A network peer
 // terminates its calls and streams at its host.
 const requireLocalPort = (port) => {
   if (!isLocalPort(port)) {
     throw new TypeError('An upstream requires local ports');
   }
-};
-
-// Whether a call to a port must have arrived sealed: protected by its
-// registration or by the selection of the port's session
-const needsSeal = (port, method, entry, sealed) => {
-  if (sealed) return false;
-  const isProtected =
-    entry?.protect === true || port.selects?.(method) === true;
-  return isProtected && !isLocalPort(port);
 };
 
 // A given upstream already has its own protection policy
@@ -6703,110 +7081,17 @@ const isHalted = (upstream) => {
   return endpoint.state === 'failed' || endpoint.code === 'EUNENCRYPTED';
 };
 
-// Attached port seen by handlers, like server Client: events to this port,
-// its streams, and `close` when the port is detached
-class RouterClient extends Emitter {
-  #port = null;
-  #router = null;
-
-  constructor(id, port, router) {
-    super();
-    this.id = id;
-    this.#port = port;
-    this.#router = router;
-  }
-
-  emit(name, data) {
-    if (name === 'close') return super.emit(name, data);
-    const isAttached = this.#router.port(this.id) === this.#port;
-    if (isAttached) this.#port.postMessage(encodeEvent(name, data));
-    return Promise.resolve();
-  }
-
-  // A port that knows its link, like an RTC session, describes it with its
-  // endpoint session, a tab port is local, any other port is not known to be
-  get protection() {
-    const port = this.#port;
-    const hops = port.hops?.();
-    const fallback = isMessagePort(port) ? PORT_PROTECTION : UNKNOWN_PROTECTION;
-    if (!hops) return fallback;
-    return describeProtection(hops, port.endpoint?.(), port.binding?.());
-  }
-
-  getStream(id) {
-    return this.#router.getStream(this.#port, id);
-  }
-
-  createStream(name, size, id, options) {
-    return this.#router.createStream(this.#port, name, size, id, options);
-  }
-}
-
-class ProxyContext {
-  #port = null;
-  #ports = null;
-  #router = null;
-  #sealed = false;
-
-  constructor(server, port, ports, signal, sealed = false, router = null) {
-    const { client } = ports.get(port);
-    this.server = server;
-    this.client = client;
-    this.signal = signal;
-    this.peerId = client.id;
-    this.#port = port;
-    this.#ports = ports;
-    this.#router = router;
-    this.#sealed = sealed;
-  }
-
-  get protection() {
-    return this.client.protection;
-  }
-
-  // The call arrived sealed in the session of its port
-  get sealed() {
-    return this.#sealed;
-  }
-
-  // A sealed call reads only a stream that arrived sealed
-  getStream(id) {
-    const stream = this.client.getStream(id);
-    const isSealed = this.#router?.isSealedStream(id) === true;
-    if (this.#sealed && !isSealed) throw sessionFailure('EPROTECTION');
-    return stream;
-  }
-
-  // A stream of a sealed call is sealed too
-  createStream(name, size, id) {
-    const protect = this.#sealed;
-    return this.client.createStream(name, size, id, { protect });
-  }
-
-  emit(name, data) {
-    this.client.emit(name, data);
-  }
-
-  // Ports that can not carry an event of their selection are skipped
-  broadcast(name, data) {
-    const packet = encodeEvent(name, data);
-    for (const port of this.#ports.keys()) {
-      if (port !== this.#port) postSkipping(port, packet);
-    }
-  }
-}
-
 class MetacomRouter extends Emitter {
   #instance = generateUUID();
   #getClients = null;
   #localStreams = false;
   #localIntrospection = false;
-  #ports = new Map();
+  #local = new LocalRouter(this);
+  #ports = this.#local.ports;
   #peers = new Map();
   #calls = new Map();
   #invocations = new Map();
   #streams = new RouteTable();
-  #units = new Map();
   #interfaces = new Map();
   #upstream = null;
   #unlisten = null;
@@ -6939,14 +7224,17 @@ class MetacomRouter extends Emitter {
     for (const [id, { port, units }] of this.#calls) {
       this.#calls.delete(id);
       if (units) this.#sendInterface(port, id, units);
-      else sendError(port, id, UPSTREAM_REPLACED);
+      else this.#local.sendError(port, id, UPSTREAM_REPLACED);
     }
     for (const [id, stream] of this.#streams) {
       const { port, upload, expires, local, forwarded } = stream;
       if (local || (!forwarded && this.#localStreams)) continue;
       this.#streams.delete(id);
-      if (!upload) sendTerminate(port, id);
-      else if (expires === 0) sendError(port, id, UPSTREAM_REPLACED);
+      if (!upload) {
+        this.#sendTerminate(port, id);
+      } else if (expires === 0) {
+        this.#local.sendError(port, id, UPSTREAM_REPLACED);
+      }
     }
   }
 
@@ -6955,7 +7243,7 @@ class MetacomRouter extends Emitter {
     for (const [id, { port, units }] of this.#calls) {
       if (units || this.#upstream.queued(id)) continue;
       this.#calls.delete(id);
-      sendError(port, id, SERVICE_UNAVAILABLE);
+      this.#local.sendError(port, id, SERVICE_UNAVAILABLE);
     }
   }
 
@@ -6987,21 +7275,12 @@ class MetacomRouter extends Emitter {
     this.#upstream?.close();
   }
 
-  // Local method shadows server method with the same name,
-  // returns function that removes the methods registered by this call.
-  // A protected method runs only for calls that arrived sealed, or from a
-  // local port
-  register(unit, methods, options = {}) {
-    requirePublicAccess(options);
-    const protect = readProtectOption(options, 'Register');
-    const create = (handler) => ({ handler, protect });
-    return registerUnit(this.#units, unit, methods, create);
+  register(unit, methods, options) {
+    return this.#local.register(unit, methods, options);
   }
 
-  // A port that can not carry an event of its selection is skipped
   broadcast(name, data) {
-    const packet = encodeEvent(name, data);
-    for (const port of this.#ports.keys()) postSkipping(port, packet);
+    this.#local.broadcast(name, data);
   }
 
   #escalate(error) {
@@ -7019,7 +7298,7 @@ class MetacomRouter extends Emitter {
     const clientId = options.clientId ?? '';
     const callTimeout = options.callTimeout ?? this.#callTimeout;
     this.detach(id);
-    const client = new RouterClient(id, port, this);
+    const entry = this.#local.attach(id, port, this, this.#invocations);
     const units = new Set();
     // Only a port with a session marks what arrived sealed
     const onMessage = ({ data, sealed }) => {
@@ -7028,11 +7307,9 @@ class MetacomRouter extends Emitter {
     const onClose = () => this.#removePort(port);
     const listeners = { onMessage, onClose };
     const quota = new StreamQuota(this.#unclaimed);
-    this.#ports.set(port, {
-      id,
+    Object.assign(entry, {
       clientId,
       callTimeout,
-      client,
       units,
       listeners,
       quota,
@@ -7055,18 +7332,14 @@ class MetacomRouter extends Emitter {
   #removePort(port) {
     if (!this.#ports.has(port)) return;
     const { id, client, listeners } = this.#ports.get(port);
-    this.#ports.delete(port);
     this.#peers.delete(id);
     port.removeEventListener?.('message', listeners.onMessage);
     port.removeEventListener?.('close', listeners.onClose);
-    const reason = resetReason('Peer disconnected');
+    this.#local.detach(port);
     for (const [callId, call] of this.#calls) {
       if (call.port !== port) continue;
       this.#calls.delete(callId);
       this.#cancelUpstream(callId);
-    }
-    for (const invocation of this.#invocations.values()) {
-      if (invocation.port === port) invocation.controller.abort(reason);
     }
     for (const entry of this.#streams) {
       const streamId = entry[0];
@@ -7123,7 +7396,7 @@ class MetacomRouter extends Emitter {
       if (!isExpired) continue;
       this.#streams.delete(id);
       stream.readable?.abort(new Error('Stream expired'));
-      if (!upload) sendTerminate(port, id);
+      if (!upload) this.#sendTerminate(port, id);
     }
     this.#sweepClients().catch((error) => this.#escalate(error));
   }
@@ -7147,7 +7420,7 @@ class MetacomRouter extends Emitter {
     if (typeof name !== 'string') return;
     const { unit } = parseMethod(name);
     for (const [port, { units }] of this.#ports) {
-      if (units.has(unit)) port.postMessage(data);
+      if (units.has(unit)) LocalRouter.post(this, port, data, true);
     }
   }
 
@@ -7163,9 +7436,9 @@ class MetacomRouter extends Emitter {
   }
 
   #receivePacket(port, packet, data, sealed) {
-    if (!packet) return void sendError(port, '', BAD_REQUEST);
+    if (!packet) return void this.#local.sendError(port, '', BAD_REQUEST);
     const { type, id } = packet;
-    if (!isId(id)) return void sendError(port, '', BAD_REQUEST);
+    if (!isId(id)) return void this.#local.sendError(port, '', BAD_REQUEST);
     if (type === 'call') {
       return void this.#dispatchCall(port, packet, data, sealed);
     }
@@ -7177,15 +7450,12 @@ class MetacomRouter extends Emitter {
       const protect = packet.protect === true && isLocalPort(port);
       return void this.#expectStream(port, id, protect);
     }
-    sendError(port, id, BAD_REQUEST);
+    this.#local.sendError(port, id, BAD_REQUEST);
   }
 
   // Cancel stops the call of the same port only, other ids are ignored
   #cancel(port, id) {
-    const invocation = this.#invocations.get(id);
-    if (invocation?.port === port) {
-      return void invocation.controller.abort(cancelReason());
-    }
+    if (this.#local.cancel(port, id)) return;
     if (this.#calls.get(id)?.port !== port) return;
     this.#calls.delete(id);
     this.#cancelUpstream(id);
@@ -7193,47 +7463,18 @@ class MetacomRouter extends Emitter {
 
   // A peer serves local methods only. Workers may forward a missing method.
   #dispatchCall(port, packet, data, sealed) {
-    const { id, method, timeout } = packet;
-    const isValid = timeout === undefined || isTimeout(timeout);
-    if (typeof method !== 'string' || !isValid) {
-      return void sendError(port, id, BAD_REQUEST);
+    const worker = { server: this.server, calls: this.#calls };
+    const route = this.#local.dispatch(port, packet, sealed, worker);
+    if (!route) return;
+    const { unit, name } = route;
+    if (unit === 'system' && name === 'introspect') {
+      return void this.#introspect(port, packet, data);
     }
-    const { unit, name } = parseMethod(method);
-    const entry = this.#units.get(unit)?.get(name);
-    if (needsSeal(port, method, entry, sealed)) {
-      return void sendError(port, id, PROTECTION_REQUIRED);
+    const { id } = packet;
+    if (!this.#upstream) {
+      return void this.#local.sendError(port, id, SERVICE_UNAVAILABLE);
     }
-    const isIntrospect = unit === 'system' && name === 'introspect';
-    if (isIntrospect) return void this.#introspect(port, packet, data);
-    if (entry) return void this.#invoke(port, packet, entry.handler, sealed);
-    if (!this.#upstream) return void sendError(port, id, SERVICE_UNAVAILABLE);
     this.#forwardCall(port, packet, data, null);
-  }
-
-  async #invoke(port, packet, handler, sealed) {
-    const { id, args } = packet;
-    if (this.#isActive(id)) return void sendError(port, id, DUPLICATE_CALL);
-    const controller = new AbortController();
-    const { signal } = controller;
-    const invocation = { port, controller };
-    this.#invocations.set(id, invocation);
-    const server = this.server;
-    const ports = this.#ports;
-    const context = new ProxyContext(server, port, ports, signal, sealed, this);
-    try {
-      const result = await handler(args, context);
-      if (signal.aborted) return;
-      if (result instanceof Error) {
-        const code = result.code ?? 500;
-        return void this.#replyError(port, id, result.message, code);
-      }
-      if (this.#ports.has(port)) port.postMessage(encodeCallback(id, result));
-    } catch (error) {
-      if (signal.aborted) return;
-      this.#replyError(port, id, error?.message, codeOf(error));
-    } finally {
-      this.#invocations.delete(id);
-    }
   }
 
   #isActive(id) {
@@ -7241,7 +7482,8 @@ class MetacomRouter extends Emitter {
   }
 
   #replyError(port, id, message, code) {
-    if (this.#ports.has(port)) sendError(port, id, { message, code });
+    if (!this.#ports.has(port)) return;
+    this.#local.sendError(port, id, { message, code });
   }
 
   // Offline tab gets local and cached methods, the rest after reconnect
@@ -7251,7 +7493,8 @@ class MetacomRouter extends Emitter {
     const loaded = this.#ports.get(port).units;
     for (let i = 0; i < units.length; i++) loaded.add(units[i]);
     const allLocal =
-      this.#localIntrospection && units.every((unit) => this.#units.has(unit));
+      this.#localIntrospection &&
+      units.every((unit) => this.#local.units.has(unit));
     const isReachable = this.active || this.#connecting;
     if (allLocal) return void this.#sendInterface(port, id, units);
     if (isReachable) {
@@ -7262,7 +7505,7 @@ class MetacomRouter extends Emitter {
 
   #sendInterface(port, id, units) {
     const result = this.#describe(units);
-    port.postMessage(encodeCallback(id, result));
+    LocalRouter.post(this, port, encodeCallback(id, result));
   }
 
   // Introspection waits for the first connection attempt only
@@ -7277,17 +7520,7 @@ class MetacomRouter extends Emitter {
   }
 
   #describe(units) {
-    const result = {};
-    for (let i = 0; i < units.length; i++) {
-      const unit = units[i];
-      const remote = this.#interfaces.get(unit);
-      const local = this.#units.get(unit);
-      if (!remote && !local) continue;
-      const methods = { ...remote };
-      if (local) for (const name of local.keys()) methods[name] = {};
-      result[unit] = methods;
-    }
-    return result;
+    return this.#local.describe(units, (unit) => this.#interfaces.get(unit));
   }
 
   #mergeInterfaces(units, packet, data) {
@@ -7308,21 +7541,41 @@ class MetacomRouter extends Emitter {
   #forwardCall(port, packet, data, units) {
     const { id, timeout } = packet;
     const isTaken = this.#isActive(id) || this.#upstream.pending(id);
-    if (isTaken) return void sendError(port, id, DUPLICATE_CALL);
+    if (isTaken) return void this.#local.sendError(port, id, DUPLICATE_CALL);
     const lifetime = timeout ?? this.#ports.get(port).callTimeout;
     const expires = lifetime === 0 ? 0 : Date.now() + lifetime;
     this.#calls.set(id, { port, expires, units });
     const isRelayed = this.#upstream.relay(packet, data, false, lifetime);
     if (isRelayed || this.#calls.get(id)?.port !== port) return;
     this.#calls.delete(id);
-    sendError(port, id, PROTECTION_REQUIRED);
+    this.#local.sendError(port, id, PROTECTION_REQUIRED);
   }
 
-  // A stream the upstream can not protect is refused and terminated there
-  #refuseUpload(port, id, stream) {
-    if (this.#streams.get(id) === stream) this.#streams.delete(id);
-    sendError(port, id, PROTECTION_REQUIRED);
+  #sendTerminate(port, id) {
+    const packet = { type: 'stream', id, status: 'terminate' };
+    LocalRouter.post(this, port, JSON.stringify(packet));
+  }
+
+  // A stream past the share of its port: the port lets it go at once
+  #refuseStream(port, id) {
+    this.#local.sendError(port, id, LocalRouter.TOO_MANY_STREAMS);
+    port.release?.(id);
+  }
+
+  // A failed upload gives back its route even if the upstream stays open.
+  #relayUpload(id, stream, packet, data) {
+    let reason = PROTECTION_REQUIRED;
+    try {
+      if (this.#upstream.relay(packet, data, stream.protect)) return true;
+    } catch (error) {
+      this.#escalate(error);
+      reason = SERVICE_UNAVAILABLE;
+    }
+    if (this.#streams.get(id) !== stream) return false;
+    this.#streams.delete(id);
+    this.#local.sendError(stream.port, id, reason);
     if (stream.forwarded) this.#terminateUpstream(id);
+    return false;
   }
 
   // Whether a stream of a port arrived with a sealed init
@@ -7337,7 +7590,7 @@ class MetacomRouter extends Emitter {
     const { id, status } = packet;
     const existing = this.#streams.get(id);
     if (existing && existing.port !== port) {
-      return void sendError(port, id, BAD_REQUEST);
+      return void this.#local.sendError(port, id, BAD_REQUEST);
     }
     if (status === 'terminate' && existing && !existing.upload) {
       this.#streams.delete(id);
@@ -7350,16 +7603,18 @@ class MetacomRouter extends Emitter {
     }
     if (!this.active) {
       this.#streams.delete(id);
-      return void sendError(port, id, SERVICE_UNAVAILABLE);
+      return void this.#local.sendError(port, id, SERVICE_UNAVAILABLE);
     }
     const isInit = status === undefined;
     const invalidInit =
       isInit && (existing || !isStreamMeta(packet.name, packet.size));
     const isOpen = isOpenUpload(existing);
     const invalidEnd = !isInit && (!isOpen || !FINAL_STATUSES.includes(status));
-    if (invalidInit || invalidEnd) return void sendError(port, id, BAD_REQUEST);
+    if (invalidInit || invalidEnd) {
+      return void this.#local.sendError(port, id, BAD_REQUEST);
+    }
     if (isInit && this.#streams.isFull(port)) {
-      return void refuseStream(port, id);
+      return void this.#refuseStream(port, id);
     }
     const stream = existing ?? createRoute(port, true, 0, this.#upstream);
     if (isInit) {
@@ -7370,9 +7625,7 @@ class MetacomRouter extends Emitter {
       stream.expires = Date.now() + this.#ports.get(port).callTimeout;
       this.#streams.finish(id, stream);
     }
-    if (!this.#upstream.relay(packet, data, stream.protect)) {
-      this.#refuseUpload(port, id, stream);
-    }
+    this.#relayUpload(id, stream, packet, data);
   }
 
   // A local handler takes an upload of its port: it no longer goes
@@ -7444,11 +7697,11 @@ class MetacomRouter extends Emitter {
     let stream = this.#streams.get(id);
     if (status === undefined) {
       if (stream || !isStreamMeta(name, size)) {
-        return void sendError(port, id, BAD_REQUEST);
+        return void this.#local.sendError(port, id, BAD_REQUEST);
       }
       const { quota } = this.#ports.get(port);
       if (!quota.accepts(id, name) || this.#streams.isFull(port)) {
-        return void refuseStream(port, id);
+        return void this.#refuseStream(port, id);
       }
       const expires = Date.now() + this.#callTimeout;
       stream = createRoute(port, true, expires, this.#upstream);
@@ -7460,7 +7713,7 @@ class MetacomRouter extends Emitter {
       return;
     }
     if (!isOpenUpload(stream) || !FINAL_STATUSES.includes(status)) {
-      return void sendError(port, id, BAD_REQUEST);
+      return void this.#local.sendError(port, id, BAD_REQUEST);
     }
     if (stream.local || !this.#upstream) {
       const { readable } = stream;
@@ -7488,7 +7741,7 @@ class MetacomRouter extends Emitter {
     const cancel = () => {
       if (this.#streams.get(id) !== stream) return;
       this.#streams.delete(id);
-      sendTerminate(port, id);
+      this.#sendTerminate(port, id);
     };
     return new MetaReadable(id, name, size, { cancel, quota });
   }
@@ -7499,26 +7752,22 @@ class MetacomRouter extends Emitter {
     const isCurrent = stream.upstream === this.#upstream;
     if (!isCurrent || !this.active) {
       this.#streams.delete(id);
-      sendError(port, id, isCurrent ? SERVICE_UNAVAILABLE : UPSTREAM_REPLACED);
+      const error = isCurrent ? SERVICE_UNAVAILABLE : UPSTREAM_REPLACED;
+      this.#local.sendError(port, id, error);
       return false;
     }
     stream.readable?.abort();
     stream.readable = null;
-    const { protect } = stream;
-    const isInitSent =
-      stream.forwarded ||
-      this.#upstream.relay(stream.packet, stream.init, protect);
-    stream.forwarded = isInitSent;
-    if (isInitSent && this.#upstream.relay(packet, data, protect)) return true;
-    this.#refuseUpload(port, id, stream);
-    return false;
+    const { packet: init, init: initData } = stream;
+    stream.forwarded ||= this.#relayUpload(id, stream, init, initData);
+    return stream.forwarded && this.#relayUpload(id, stream, packet, data);
   }
 
   #localChunk(port, data) {
     const { id, payload } = chunkDecode(data);
     const stream = this.#streams.get(id);
     if (!isOpenUpload(stream) || stream.port !== port) {
-      return void sendError(port, id, BAD_REQUEST);
+      return void this.#local.sendError(port, id, BAD_REQUEST);
     }
     stream.expires = 0;
     if (stream.local || !this.#upstream) {
@@ -7540,11 +7789,9 @@ class MetacomRouter extends Emitter {
     const { id } = chunkDecode(data);
     const stream = this.#streams.get(id);
     if (!isOpenUpload(stream) || stream.port !== port) {
-      return void sendError(port, id, BAD_REQUEST);
+      return void this.#local.sendError(port, id, BAD_REQUEST);
     }
-    if (!this.#upstream.relay(null, data, stream.protect)) {
-      this.#refuseUpload(port, id, stream);
-    }
+    this.#relayUpload(id, stream, null, data);
   }
 
   // Tab creates download stream id before the call that fills the stream;
@@ -7552,7 +7799,7 @@ class MetacomRouter extends Emitter {
   #expectStream(port, id, protect) {
     if (this.#streams.has(id)) return;
     if (this.#streams.isFull(port)) {
-      return void refuseStream(port, id);
+      return void this.#refuseStream(port, id);
     }
     const { callTimeout } = this.#ports.get(port);
     const expires = Date.now() + 2 * callTimeout;
@@ -7578,7 +7825,7 @@ class MetacomRouter extends Emitter {
     if (stream.protect && !sealed && !this.#isLocalUpstream()) {
       // A protected download that arrived plain is ended on both sides
       this.#streams.delete(id);
-      sendError(stream.port, id, PROTECTION_REQUIRED);
+      this.#local.sendError(stream.port, id, PROTECTION_REQUIRED);
       return void this.#terminateUpstream(id);
     }
     if (isInit) {
@@ -7587,7 +7834,7 @@ class MetacomRouter extends Emitter {
     } else {
       this.#streams.delete(id);
     }
-    stream.port.postMessage(data);
+    LocalRouter.post(this, stream.port, data);
   }
 
   #isLocalUpstream() {
@@ -7602,19 +7849,20 @@ class MetacomRouter extends Emitter {
       this.#calls.delete(id);
       const { port, units } = call;
       const reply = units ? this.#mergeInterfaces(units, packet, data) : data;
-      port.postMessage(reply);
+      LocalRouter.post(this, port, reply);
       return;
     }
     const stream = this.#streams.get(id);
     if (stream && !stream.local && stream.upstream === this.#upstream) {
       if (packet.error) this.#streams.delete(id);
-      stream.port.postMessage(data);
+      LocalRouter.post(this, stream.port, data);
     }
   }
 
   #routeBinary(id, data) {
     const stream = this.#streams.get(id);
-    if (stream?.forwarded && !stream.upload) stream.port.postMessage(data);
+    if (!stream?.forwarded || stream.upload) return;
+    LocalRouter.post(this, stream.port, data);
   }
 
   // Server forgets streams on reconnect, expected downloads stay routed
@@ -7623,8 +7871,8 @@ class MetacomRouter extends Emitter {
       const id = entry[0];
       const { port, expires, upload, forwarded } = entry[1];
       if (expires !== 0 || !forwarded) continue;
-      if (upload) sendError(port, id, SERVICE_UNAVAILABLE);
-      else sendTerminate(port, id);
+      if (upload) this.#local.sendError(port, id, SERVICE_UNAVAILABLE);
+      else this.#sendTerminate(port, id);
       this.#streams.delete(id);
     }
   }
@@ -7646,8 +7894,8 @@ const failurePacket = (id, error) => {
 // Peer modes share one surface, each overrides what it supports
 class PeerMode {
   // eslint-disable-next-line class-methods-use-this
-  call() {
-    return Promise.reject(new Error('Port mode only'));
+  connection() {
+    throw new TypeError('Streams require WebRTC');
   }
 
   // eslint-disable-next-line class-methods-use-this
@@ -7860,7 +8108,10 @@ class PortLink extends PeerMode {
     try {
       this.#port.postMessage(packet);
     } catch (error) {
-      this.#port.postMessage(failurePacket(packet.id, error));
+      if (error?.name === 'DataCloneError' && !packet.error) {
+        return void this.#reply(failurePacket(packet.id, error));
+      }
+      emitError(this.#peer, error);
     }
   }
 }
@@ -7871,7 +8122,7 @@ class RtcHost extends PeerMode {
   #rtc;
   #router;
   #policy;
-  #reconnectTimeout;
+  #options;
   #sessions = new Map();
   #closed = true;
 
@@ -7880,22 +8131,45 @@ class RtcHost extends PeerMode {
     if (options.upstream !== undefined || options.url !== undefined) {
       throw new TypeError('An RTC host cannot have an upstream');
     }
-    const { rtc, callTimeout, protection } = options;
+    const { rtc, callTimeout, generateId, maxCalls, protection } = options;
     const { maxUnclaimedStreams, maxUnclaimedBytes } = options;
     this.#peer = peer;
     this.#rtc = rtc;
     this.#policy = createPolicy(protection, 'responder');
-    this.#reconnectTimeout = options.reconnectTimeout ?? RECONNECT_TIMEOUT_MS;
-    const routing = { callTimeout, maxUnclaimedStreams, maxUnclaimedBytes };
-    this.#router = new MetacomRouter({ ...routing, localStreams: true });
-    this.#router.on('error', (error) => this.#report(error));
+    this.#router = new LocalRouter(peer);
+    this.#options = {
+      callTimeout,
+      generateId,
+      maxCalls,
+      maxUnclaimedStreams,
+      maxUnclaimedBytes,
+      reconnectTimeout: options.reconnectTimeout,
+      protection: this.#policy,
+    };
   }
 
   get active() {
     for (const session of this.#sessions.values()) {
-      if (session.transport.active) return true;
+      if (session.active) return true;
     }
     return false;
+  }
+
+  connection(options) {
+    const { peerId } = options ?? {};
+    const id = peerId ?? this.#rtc.peerId;
+    const connection = this.#sessions.get(id);
+    if (connection?.active) return connection;
+    const required = this.#policy.session === 'required';
+    const state = connection?.protection.endpoint.state;
+    if (state === 'failed' || (connection && required)) {
+      throw sessionFailure('EPROTECTION');
+    }
+    throw new MetacomError(SERVICE_UNAVAILABLE);
+  }
+
+  async call(unit, name, args, options) {
+    return this.connection(options).call(unit, name, args, options);
   }
 
   register(unit, methods, options) {
@@ -7908,11 +8182,7 @@ class RtcHost extends PeerMode {
 
   // Description of the link to one RTC peer, null for a peer not listed
   protection(peerId) {
-    const session = this.#sessions.get(peerId);
-    if (!session) return null;
-    const hops = session.transport.hops();
-    const { endpoint, binding } = session.link;
-    return describeProtection(hops, endpoint, binding);
+    return this.#sessions.get(peerId)?.protection ?? null;
   }
 
   // Opening again restarts peers whose session failed. Peers listen for
@@ -7933,7 +8203,7 @@ class RtcHost extends PeerMode {
     const checking = checkIdentity(this.#policy);
     this.#closed = false;
     for (let i = 0; i < peers.length; i++) {
-      this.#connect(peers[i]).catch((error) => this.#report(error));
+      this.#connect(peers[i]);
     }
     if (!checking) return;
     try {
@@ -7946,83 +8216,26 @@ class RtcHost extends PeerMode {
 
   #restart() {
     for (const session of this.#sessions.values()) {
-      const { transport, link, rtc } = session;
-      if (!link.halted || transport.active) continue;
-      clearTimeout(session.timer);
-      session.timer = null;
-      link.reset();
-      transport.open({ rtc }).catch((error) => this.#report(error));
+      if (session.protection.endpoint.state !== 'failed') continue;
+      session.open().catch((error) => this.#report(error));
     }
   }
 
-  // The router sees the peer only once its session lets traffic through
-  async #connect(rtc) {
-    const transport = new ClientRtcTransport(rtc.peerId);
-    const session = { transport, link: null, timer: null, rtc };
-    const announce = () => {
-      const protection = this.protection(rtc.peerId);
-      this.#peer.emit('protection', { peerId: rtc.peerId, protection });
-    };
-    // The router writes through the link: what the session protects goes
-    // sealed, protect() seals or throws EPROTECTION, as does a held link;
-    // a failed one drops what is written
-    const write = (data, protect) => session.link.write(data, { protect });
-    const port = {
-      postMessage: (data) => write(data, false),
-      protect: (data) => write(data, true),
-      protects: (id) => session.link.protects(id),
-      release: (id) => session.link.release(id),
-      selects: (name) => session.link.selects(name),
-      hops: () => transport.hops(),
-      endpoint: () => session.link.endpoint,
-      binding: () => session.link.binding,
-      drain: () => session.link.drain(),
-      addEventListener: () => {},
-      start: () => {},
-      close: () => transport.close(),
-    };
-    const attach = () => {
-      this.#router.attach(port, { id: rtc.peerId });
-      this.#peer.emit('connect', rtc.peerId);
-    };
-    const link = new ProtectedLink(this.#policy, {
-      duplex: true,
-      write: (text) => transport.write(text),
-      deliver: (data, packet, sealed) =>
-        this.#router.receive(port, data, sealed, packet),
-      close: () => transport.close(),
-      drain: () => transport.drain(),
-      hops: () => transport.hops(),
-      audience: () => '',
-      change: announce,
-      established: attach,
-      fail: (error) => this.#report(error),
+  #connect(rtc) {
+    const { peerId } = rtc;
+    const transport = new ClientRtcTransport(peerId);
+    const options = { ...this.#options, rtc };
+    const session = new Metacom(peerId, transport, options, this.#router);
+    this.#sessions.set(peerId, session);
+    session.on('protection', (protection) => {
+      this.#peer.emit('protection', { peerId, protection });
     });
-    session.link = link;
-    this.#sessions.set(rtc.peerId, session);
-    const reconnect = () => {
-      session.timer = null;
-      transport.open({ rtc }).catch((error) => this.#report(error));
-    };
-    transport.on('protection', announce);
-    transport.on('message', (data) => link.receive(data));
-    transport.on('open', () => {
-      link.open();
-      announce();
-      if (!link.held) attach();
+    session.on('open', () => this.#peer.emit('connect', peerId));
+    session.on('close', () => {
+      if (!this.#closed) this.#peer.emit('disconnect', peerId);
     });
-    // A failed session does not reconnect until the application opens it
-    transport.on('close', () => {
-      link.close();
-      this.#router.detach(rtc.peerId);
-      if (this.#closed || session.timer) return;
-      if (!link.halted) {
-        session.timer = setTimeout(reconnect, this.#reconnectTimeout);
-      }
-      announce();
-      this.#peer.emit('disconnect', rtc.peerId);
-    });
-    await transport.open({ rtc });
+    session.on('error', (error) => this.#report(error));
+    session.open().catch((error) => this.#report(error));
   }
 
   #report(error) {
@@ -8032,12 +8245,8 @@ class RtcHost extends PeerMode {
   close() {
     if (this.#closed) return;
     this.#closed = true;
-    for (const { transport, timer } of this.#sessions.values()) {
-      clearTimeout(timer);
-      transport.close();
-    }
+    for (const session of this.#sessions.values()) session.close();
     this.#sessions.clear();
-    this.#router.close();
   }
 }
 
@@ -8060,6 +8269,18 @@ class MetacomPeer extends Emitter {
 
   call(unit, name, args, options) {
     return this.#mode.call(unit, name, args, options);
+  }
+
+  createStream(name, size, options) {
+    return this.#mode.connection(options).createStream(name, size, options);
+  }
+
+  createReadable(options) {
+    return this.#mode.connection(options).createReadable(options);
+  }
+
+  getStream(id, options) {
+    return this.#mode.connection(options).getStream(id);
   }
 
   send(unit, event, data) {
@@ -8102,8 +8323,12 @@ const CONTROL = {
   },
   'metacom:ping': (proxy, event) => {
     const port = proxy.port(event.data.id);
-    if (!port) return void event.source?.postMessage({ type: 'metacom:reset' });
-    port.postMessage({ type: 'metacom:pong', instance: proxy.instance });
+    const target = port ?? event.source;
+    if (!target) return;
+    const message = port
+      ? { type: 'metacom:pong', instance: proxy.instance }
+      : { type: 'metacom:reset' };
+    LocalRouter.post(proxy, target, message);
   },
   'metacom:disconnect': (proxy, event) => {
     proxy.detach(event.data.id);
@@ -8166,7 +8391,9 @@ class MetacomProxy extends MetacomRouter {
         handler(this, event);
       } catch (error) {
         event.ports[0]?.close();
-        event.source?.postMessage({ type: 'metacom:reset' });
+        if (event.source) {
+          LocalRouter.post(this, event.source, { type: 'metacom:reset' });
+        }
         throw error;
       }
     };
@@ -8179,7 +8406,7 @@ class MetacomProxy extends MetacomRouter {
     const { instance, active: connected } = this;
     const protection = this.server?.protection ?? null;
     const ready = { type: 'metacom:ready', instance, connected, protection };
-    port.postMessage(ready);
+    if (!LocalRouter.post(this, port, ready)) return void port.close();
     super.attach(port, options);
   }
 
@@ -8189,7 +8416,10 @@ class MetacomProxy extends MetacomRouter {
     this.#connected = connected;
     const protection = this.server?.protection ?? null;
     const message = { type: 'metacom:status', connected, protection };
-    for (const id of this.#tabs) this.port(id)?.postMessage(message);
+    for (const id of this.#tabs) {
+      const port = this.port(id);
+      if (port) LocalRouter.post(this, port, message);
+    }
   }
 
   // Disconnect goes through the port to follow packets sent before it
@@ -8311,6 +8541,7 @@ export {
   MetaReadable,
   MetaWritable,
   isStreamMeta,
+  LocalRouter,
   Metacom,
   MetacomRouter,
   MetacomPeer,

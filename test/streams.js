@@ -129,6 +129,25 @@ test('MetaWritable', async (t) => {
   });
 });
 
+test('Stream termination reports a failed write locally', async () => {
+  const failure = new Error('Connection lost');
+  const fail = () => {
+    throw failure;
+  };
+  const readable = new MetaReadable('r', 'file', 1, { cancel: fail });
+  const { writable } = createWritable('w', 'file', 1);
+  writable.transport.send = fail;
+  const errors = [];
+  for (const stream of [writable, readable]) {
+    stream.on('error', (error) => void errors.push(error));
+    await stream.terminate();
+    await stream.terminate();
+  }
+  assert.deepStrictEqual(errors, [failure, failure]);
+  assert.strictEqual(readable.status, 'terminated');
+  assert.throws(() => writable.write(Buffer.alloc(1)), failure);
+});
+
 test('MetaReadable', async (t) => {
   await t.test('iterates stream', async () => {
     const dataView = generateDataView();

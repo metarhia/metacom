@@ -81,6 +81,7 @@ const connect = (initiator, responder, options = {}) => {
   const serverPolicy = createPolicy(responder, 'responder');
   const { recordLimit, serverLimit = recordLimit } = options;
   const clientChannel = channelOf(client, server);
+  clientChannel.serves = options.serves;
   const serverChannel = channelOf(server, client);
   const { readerLimit } = options;
   const serverLimits = { recordLimit: serverLimit, readerLimit };
@@ -151,10 +152,27 @@ test('Link: a required initiator holds traffic until confirmed', async () => {
   assert.equal(client.link.held, true);
   assert.equal(ready, false);
   assert.equal(client.released, 0);
+  client.link.receive(call('reverse', 'plain/read'));
+  client.link.receive(wirePlainChunk(chunkEncode('u', new Uint8Array(1))));
+  assert.deepEqual(client.delivered, []);
   client.link.receive(held);
   await until(() => ready);
   assert.equal(client.link.held, false);
   assert.equal(client.released, 1);
+  assert.deepEqual(client.delivered, []);
+});
+
+test('Link: a client without handlers keeps no sealed calls', async () => {
+  const { client, server } = await setup({}, {}, { serves: false });
+  await until(() => client.link.endpoint.state === 'established');
+  server.link.write(call('reverse'), { protect: true });
+  server.link.write(reply('after'), { protect: true });
+  await until(() => client.delivered.length > 0);
+  assert.deepEqual(
+    client.delivered.map((item) => item.packet.id),
+    ['after'],
+  );
+  assert.equal(client.link.tracked.calls, 0);
 });
 
 test('Link: without a confirmation the initiator gives up', async () => {
