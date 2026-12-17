@@ -815,6 +815,39 @@ test('Link: plain chunks behind records keep order, stay plain', async () => {
   assert.equal(server.link.endpoint.state, 'established');
 });
 
+test('Link: a plain call that can not be written fails alone', async () => {
+  const { client, server, state } = await setup({
+    session: 'off',
+    protect: [],
+  });
+  const gate = Promise.withResolvers();
+  client.drain = () => gate.promise;
+  client.writable = false;
+  client.link.write(call('first'));
+  client.tap = (data) => {
+    if (data.includes('large')) throw new RangeError('Too large');
+    return data;
+  };
+  const failures = [];
+  const fail = (error) => failures.push(error.message);
+  client.link.write(call('large'), { id: 'large', fail });
+  client.link.write(call('next'), { id: 'next', fail });
+  client.writable = true;
+  gate.resolve();
+  await until(() => server.delivered.length === 2);
+  const ids = server.delivered.map(({ packet }) => packet.id);
+  assert.deepEqual(ids, ['first', 'next']);
+  assert.deepEqual(failures, ['Too large']);
+  assert.equal(state.closed, false);
+  // A lost chunk has nobody to settle it: the connection ends
+  client.tap = () => {
+    throw new RangeError('Too large');
+  };
+  client.writable = false;
+  client.drain = async () => {};
+  assert.throws(() => client.link.write(chunkEncode('s', new Uint8Array(1))));
+});
+
 test('Link: a record larger than the opening window is opened', async () => {
   const { client, server } = await setup();
   await until(() => client.link.endpoint.state === 'established');

@@ -26,6 +26,13 @@ export interface CallOptions {
   timeout?: number;
 }
 
+export interface RemoteCallOptions extends CallOptions {
+  // Ids of the uploads the call reads. A worker sends them to the server
+  // before the call, or fails all of them with it. They end with their
+  // connection, so offline such a call is rejected with 503, never queued
+  streams?: string[];
+}
+
 // Inbound streams of one peer that no handler claimed yet: how many are
 // open and how many bytes they hold, each its id, its name and 256 bytes
 // besides its chunks. A new one past either bound is refused with 429, a
@@ -487,7 +494,7 @@ export class Metacom extends Emitter {
     unit: string,
     name: string,
     args?: unknown,
-    options?: CallOptions,
+    options?: RemoteCallOptions,
   ): Promise<any>;
   // Direct WebRTC only. Other transports throw TypeError.
   register(
@@ -512,8 +519,9 @@ export class Metacom extends Emitter {
   // Forward a trusted local port's packet (null for a binary chunk).
   // The upstream seals selected traffic and packets of protected calls
   // and streams. Set protect to require sealing for this packet as well.
-  // Returns false if protection is unavailable. Queue failures and later
-  // refusals of calls are reported to the proxy.
+  // Returns false if protection is unavailable and throws when the packet
+  // is not taken for another reason. A call refused after it was queued is
+  // reported to the proxy.
   relay(
     packet: MetacomPacket | null,
     data: string | Uint8Array,
@@ -536,6 +544,8 @@ export class Metacom extends Emitter {
 export interface PacketProxy {
   packet(packet: MetacomPacket, data: string, sealed?: boolean): void;
   binary(id: string, data: Uint8Array, sealed?: boolean): void;
+  // A relayed or delivered call left the queue and was not written
+  refuse(id: string, error: { message: string; code: number | string }): void;
 }
 
 export interface MetacomOptions extends UnclaimedStreamOptions {
@@ -563,6 +573,10 @@ export interface MetacomProxyOptions extends MetacomOptions {
   ready?: () => Promise<void>;
   localStreams?: boolean;
   localIntrospection?: boolean;
+  // A call without a local method goes upstream only when this returns
+  // true, others are answered 503; by default every call goes. Called
+  // without a name it tells whether the unit may have methods there
+  forwards?: (unit: string, name?: string) => boolean;
   url?: string;
   sweepInterval?: number;
 }
@@ -717,7 +731,7 @@ export interface PeerTarget {
   peerId?: string;
 }
 
-export type PeerCallOptions = PeerTarget & CallOptions;
+export type PeerCallOptions = PeerTarget & RemoteCallOptions;
 export type PeerStreamOptions = PeerTarget & StreamProtection;
 
 export interface PeerProtectionEvent {
@@ -1183,6 +1197,8 @@ export interface CallPacket {
   args: object;
   // Read by routers only, ms, 0 means no timer
   timeout?: number;
+  // Read by routers only, ids of the uploads the call reads
+  streams?: string[];
 }
 
 export interface CancelPacket {

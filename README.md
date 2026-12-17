@@ -294,11 +294,9 @@ const metacom = await Metacom.connect('ws://example.com/api');
 const uploadFile = async (file) => {
   // createBlobUploader creates streamId and inits file reader for convenience
   const uploader = metacom.createBlobUploader(file);
-  // Prepare backend file consumer
-  await metacom.api.files.upload({
-    streamId: uploader.id,
-    name: file.name,
-  });
+  // Prepare backend file consumer, `streams` lists uploads the call reads
+  const args = { streamId: uploader.id, name: file.name };
+  await metacom.api.files.upload(args, { streams: [uploader.id] });
   // Start uploading stream and wait for its end
   await uploader.upload();
   return { uploadedFile: file };
@@ -361,6 +359,14 @@ async ({ name, streamId }) => {
 generates the id and the client reads the stream with
 `metacom.getStream(streamId)`. Through the service worker proxy the id must
 be created on the client, the worker routes streams by ids it has seen.
+
+Option `streams` of a call lists the ids of the uploads it reads. A direct
+server connection needs no list. A worker with `localStreams` sends these
+uploads to the server before the call; when one of them cannot go, all of
+them and the call fail. List them for handlers of the worker too: when the
+handler is missing, its uploads end with the call instead of filling the
+worker. Uploads end with their connection, so a call that lists them is
+answered `503` offline instead of waiting in the queue.
 
 If a stream cannot send its termination notice, `terminate()` still stops
 the stream and reports the failure to its `error` listeners.
@@ -717,17 +723,38 @@ Proxy options, all optional:
 | `sweepInterval`       | `10000`                 | Cleanup period, ms             |
 | `localStreams`        | `false`                 | Uploads may go to worker code  |
 | `localIntrospection`  | `false`                 | Local units answered locally   |
+| `forwards`            |                         | `(unit, name) => boolean`      |
 | `maxUnclaimedStreams` | `4096`                  | Untaken uploads of a tab       |
 | `maxUnclaimedBytes`   | `67108864`              | Their bytes, together          |
 
 With `localStreams` the init of an upload waits in the worker for a local
 handler that takes it with `context.client.getStream(id)`. Otherwise it
-goes to the server with its first chunk or its end.
-Uploads no handler took count against
+goes to the server with its first chunk or its end, or before a call to the
+server that lists its id in `streams`. Ids in the arguments of a call are
+never searched for. An upload no one takes expires after `callTimeout`
+unless it received chunks; a taken one has no deadline. Uploads no handler
+took count against
 `maxUnclaimedStreams` and `maxUnclaimedBytes` of their tab; past them a new
 one is answered `429`. A port can not stop reading: a local reader that
 falls 64 MiB behind fails its stream. An RTC host of `MetacomPeer` keeps
 all uploads local, with the same two options per peer.
+
+With `forwards` a call without a local method goes to the server only when
+`forwards(unit, name)` returns `true`; any other is answered `503` at once,
+and with `localStreams` the uploads it lists in `streams` fail with it.
+Introspection lists only the server methods it allows. With `localStreams`
+an upload then stays in the worker, also after its first chunk, until a call
+to the server lists it: make that call before writing to the upload. A call
+for an upload that already has chunks in the worker is answered `503`.
+
+A unit can have local and server methods, the local one wins for the same
+name and the server one is back once it is removed. `localIntrospection`
+answers units with local methods at once, with the server methods known so
+far. When `forwards(unit)`, called without a name, returns `true` for such a
+unit, the worker asks the server about it once for each connection. After
+the worker reaches the server or its upstream is replaced, tabs load their
+units again: methods that are gone disappear, event listeners stay.
+While the worker is offline tabs keep the methods they know.
 
 Handler context:
 
@@ -756,6 +783,10 @@ that were already written are answered `503`, as the server aborted them.
 A call that is still queued, also one that came while `restore` ran, waits for
 the reconnect and can still be cancelled.
 With `queueSize: 0`, an offline call fails immediately with `503`.
+When `restore` fails, calls that waited for it are answered `503` and the
+failure goes to `error`: they never run without the restored session. The
+connection stays open. A queued call that cannot be written fails alone,
+the ones behind it go on.
 The route of a call lives `callTimeout` ms (a tab may set its own); a call
 packet with `timeout` (an integer, 0 to 2147483647, else `400`) overrides it per
 call, and `timeout: 0` keeps the route

@@ -496,3 +496,72 @@ test('Cancel: HTTP cancel packet is answered 400 at once', async (t) => {
   });
   assert.ok(Date.now() - start < 1000);
 });
+
+test('Queue: one failed write rejects its call only', async (t) => {
+  const { client, transport } = await createOffline(t);
+  const write = transport.write.bind(transport);
+  transport.write = (data) => {
+    if (data.includes('broken')) throw new RangeError('Too large');
+    write(data);
+  };
+  transport.close();
+  const { signal } = new AbortController();
+  const options = { signal, timeout: 0 };
+  const call = (name) => client.call('unit', name, {}, options);
+  const first = call('first');
+  const broken = call('broken');
+  const last = call('last');
+  await client.open();
+  await assert.rejects(broken, { message: 'Too large' });
+  const calls = transport.sent.filter(({ type }) => type === 'call');
+  const names = calls.map(({ method }) => method);
+  assert.deepEqual(names, ['unit/first', 'unit/last'], 'in order, once');
+  for (const { id } of calls) {
+    const reply = { type: 'callback', id, result: id };
+    transport.emit('message', JSON.stringify(reply));
+  }
+  const results = await Promise.all([first, last]);
+  assert.deepEqual(
+    results,
+    calls.map(({ id }) => id),
+  );
+});
+
+test('Queue: a failed restore refuses what waited for it', async (t) => {
+  const failure = new Error('No session');
+  const gates = [];
+  const restore = () => {
+    const gate = Promise.withResolvers();
+    gates.push(gate);
+    return gate.promise;
+  };
+  const { client, transport } = await createOffline(t, { restore });
+  const errors = [];
+  client.on('error', (error) => errors.push(error));
+  const refused = [];
+  client.setProxy({ refuse: (id, error) => refused.push([id, error.code]) });
+  gates[0].resolve();
+  transport.close();
+  const { signal } = new AbortController();
+  const own = client.call('unit', 'run', {}, { signal, timeout: 0 });
+  assert.equal(client.deliver('{}', 0, 'routed'), true);
+  assert.equal(client.deliver('{}', 0, 'routed'), false, 'already queued');
+  await client.open();
+  gates[1].reject(failure);
+  await assert.rejects(own, { code: 503 });
+  assert.deepEqual(refused, [['routed', 503]]);
+  assert.deepEqual(errors, [failure]);
+  assert.deepEqual(transport.sent, []);
+});
+
+test('Queue: a call for uploads does not wait for a connection', async (t) => {
+  const { client, transport } = await createOffline(t);
+  await assert.rejects(client.call('unit', 'run', {}, { streams: [''] }), {
+    name: 'TypeError',
+  });
+  transport.close();
+  const call = client.call('unit', 'run', {}, { streams: ['s'] });
+  await assert.rejects(call, { code: 503 });
+  await client.open();
+  assert.deepEqual(transport.sent, []);
+});

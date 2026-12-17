@@ -416,7 +416,8 @@ const startWorkerTab = async (t, options = {}) => {
   });
   port2.start();
   const send = (packet) => port2.postMessage(JSON.stringify(packet));
-  const call = (id, method, args) => send({ type: 'call', id, method, args });
+  const call = (id, method, args, streams) =>
+    send({ type: 'call', id, method, args, streams });
   const chunk = (id, bytes) => port2.postMessage(chunkEncode(id, bytes));
   const reply = async (id) => {
     await until(() => replies.has(id), `No reply to ${id}`);
@@ -429,6 +430,37 @@ const readSize = async ({ id }, context) => {
   const blob = await context.getStream(id).toBlob();
   return blob.size;
 };
+
+test('Router: an upload with localStreams reaches the server', async (t) => {
+  const tab = await startWorkerTab(t);
+  const { server, router, send, call, chunk, reply } = tab;
+  let invoked = false;
+  server.register('files', {
+    upload: async ({ id }, context) => {
+      invoked = true;
+      const blob = await context.client.getStream(id).toBlob();
+      return blob.size;
+    },
+  });
+  server.register('other', { ping: () => 'pong' });
+  router.register('local', { read: readSize });
+  // The README flow: create the stream, call, then send the chunks
+  send({ type: 'stream', id: 's1', name: 'f', size: 3 });
+  call('c1', 'files/upload', { id: 's1' }, ['s1']);
+  await until(() => invoked);
+  chunk('s1', new Uint8Array([1, 2, 3]));
+  send({ type: 'stream', id: 's1', status: 'end' });
+  assert.equal((await reply('c1')).result, 3);
+  // A remote call that does not list a held stream leaves it local, even
+  // when its arguments have the same text
+  send({ type: 'stream', id: 's2', name: 'f', size: 2 });
+  call('c2', 'other/ping', { text: 's2' });
+  assert.equal((await reply('c2')).result, 'pong');
+  call('c3', 'local/read', { id: 's2' });
+  chunk('s2', new Uint8Array([4, 5]));
+  send({ type: 'stream', id: 's2', status: 'end' });
+  assert.equal((await reply('c3')).result, 2);
+});
 
 test('Router: unclaimed streams of a port are bounded', async (t) => {
   const tab = await startWorkerTab(t, { maxUnclaimedStreams: 2 });
@@ -447,4 +479,288 @@ test('Router: unclaimed streams of a port are bounded', async (t) => {
   init('s5');
   assert.equal((await reply('s5')).error.code, 429);
   assert.equal(replies.has('s4'), false);
+});
+
+const relayedTo = (t, upstream) => {
+  const relay = t.mock.method(upstream, 'relay');
+  return () => relay.mock.calls.map((call) => call.arguments[1]);
+};
+
+test('Router: forwards decides which calls go upstream', async (t) => {
+  const forwards = (unit, name) => unit === 'node' && name !== 'hidden';
+  const tab = await startWorkerTab(t, { forwards });
+  const { server, router, call, reply } = tab;
+  const reached = [];
+  const record = (name) => () => {
+    reached.push(name);
+    return 'node';
+  };
+  server.register('node', { ping: record('ping'), hidden: record('hidden') });
+  server.register('secret', { send: record('send') });
+  const relayed = relayedTo(t, router.server);
+  call('c1', 'secret/send', { text: 'secret' });
+  call('c2', 'node/hidden', {});
+  call('c3', 'node/ping', {});
+  assert.equal((await reply('c1')).error.code, 503);
+  assert.equal((await reply('c2')).error.code, 503);
+  assert.equal((await reply('c3')).result, 'node');
+  assert.deepEqual(reached, ['ping']);
+  assert.equal(relayed().length, 1);
+  call('i1', 'system/introspect', ['node', 'secret']);
+  assert.deepEqual((await reply('i1')).result, { node: { ping: {} } });
+  router.register('secret', { send: () => 'local' });
+  call('c4', 'secret/send', { text: 'secret' });
+  assert.equal((await reply('c4')).result, 'local');
+  call('i2', 'system/introspect', ['secret']);
+  assert.deepEqual((await reply('i2')).result, { secret: { send: {} } });
+});
+
+test('Router: with forwards an upload goes only with its call', async (t) => {
+  const forwards = (unit) => unit === 'files';
+  const tab = await startWorkerTab(t, { forwards });
+  const { server, router, replies, send, call, chunk, reply } = tab;
+  let invoked = false;
+  server.register('files', {
+    upload: async ({ id }, context) => {
+      invoked = true;
+      const blob = await context.client.getStream(id).toBlob();
+      return blob.size;
+    },
+  });
+  router.register('local', { read: readSize });
+  const relayed = relayedTo(t, router.server);
+  send({ type: 'stream', id: 's1', name: 'f', size: 3 });
+  call('c1', 'secret/put', { id: 's1' }, ['s1']);
+  assert.equal((await reply('c1')).error.code, 503);
+  assert.equal(replies.get('s1').error.code, 503);
+  chunk('s1', new Uint8Array([1, 2, 3]));
+  await until(() => replies.get('s1').error?.code === 400);
+  send({ type: 'stream', id: 's2', name: 'f', size: 2 });
+  chunk('s2', new Uint8Array([4, 5]));
+  send({ type: 'stream', id: 's2', status: 'end' });
+  call('c2', 'local/read', { id: 's2' });
+  assert.equal((await reply('c2')).result, 2);
+  assert.deepEqual(relayed(), []);
+  send({ type: 'stream', id: 's3', name: 'f', size: 3 });
+  call('c3', 'files/upload', { id: 's3' }, ['s3']);
+  await until(() => invoked);
+  chunk('s3', new Uint8Array([1, 2, 3]));
+  send({ type: 'stream', id: 's3', status: 'end' });
+  assert.equal((await reply('c3')).result, 3);
+});
+
+const initOf = (id, size = 1) => ({ type: 'stream', id, name: 'f', size });
+
+test('Router: a call goes with all uploads it lists or not', async (t) => {
+  const forwards = (unit) => unit === 'files';
+  const tab = await startWorkerTab(t, { forwards });
+  const { server, router, replies, send, call, chunk, reply } = tab;
+  const seen = [];
+  server.register('files', {
+    save: async ({ ids }, { client }) => {
+      seen.push(ids);
+      const streams = ids.map((id) => client.getStream(id));
+      const blobs = await Promise.all(streams.map((item) => item.toBlob()));
+      return blobs.map(({ size }) => size);
+    },
+  });
+  const other = new RouterPort();
+  router.attach(other, { id: 'other' });
+  router.receive(other, JSON.stringify(initOf('foreign')));
+  const relayed = relayedTo(t, router.server);
+  send(initOf('kept'));
+  for (const missing of ['unknown', 'foreign']) {
+    send(initOf('s1'));
+    call(missing, 'files/save', { ids: [] }, ['s1', missing]);
+    assert.equal((await reply(missing)).error.code, 503);
+    assert.equal(replies.get('s1').error.code, 503);
+    replies.delete('s1');
+  }
+  // Chunks held here would not follow the init
+  send(initOf('started', 2));
+  chunk('started', new Uint8Array([1]));
+  call('late', 'files/save', { ids: [] }, ['started']);
+  assert.equal((await reply('late')).error.code, 503);
+  assert.deepEqual(relayed(), [], 'nothing left the worker');
+  call('bad', 'files/save', { ids: [] }, 'kept');
+  assert.equal((await reply('bad')).error.code, 400);
+  assert.equal(replies.has('kept'), false);
+  send(initOf('s2'));
+  const ids = ['kept', 's2'];
+  call('both', 'files/save', { ids }, ids);
+  for (const id of ids) {
+    chunk(id, new Uint8Array([1]));
+    send({ type: 'stream', id, status: 'end' });
+  }
+  assert.deepEqual((await reply('both')).result, [1, 1]);
+  assert.deepEqual(seen, [ids]);
+  assert.deepEqual(other.packets, []);
+});
+
+test('Router: an upload prepared for a failed call is ended', async (t) => {
+  const transport = new RouterTransport('local');
+  const upstream = new Metacom('local', transport);
+  const router = new MetacomRouter({ upstream, localStreams: true });
+  t.after(() => router.close());
+  await router.open();
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const send = (packet) => router.receive(port, JSON.stringify(packet));
+  send(initOf('kept'));
+  send(initOf('a'));
+  send(initOf('b'));
+  t.mock.method(transport, 'write', (data) => {
+    if (data.includes('"id":"b"')) throw new Error('Write failed');
+    transport.sent.push(data);
+  });
+  const streams = ['a', 'b'];
+  send({ type: 'call', id: 'c', method: 'files/save', streams });
+  const errors = port.packets.map((data) => JSON.parse(data));
+  assert.deepEqual(
+    errors.map(({ id, error }) => [id, error.code]),
+    [
+      ['a', 503],
+      ['b', 503],
+      ['c', 503],
+    ],
+  );
+  const sent = transport.sent.map((data) => JSON.parse(data));
+  assert.deepEqual(sent, [
+    initOf('a'),
+    { type: 'stream', id: 'a', status: 'terminate' },
+  ]);
+});
+
+test('Router: an upload refused offline takes its call along', async (t) => {
+  const { server, port } = await startServer(t);
+  let calls = 0;
+  server.register('files', { save: () => void calls++ });
+  const url = `ws://127.0.0.1:${port}/`;
+  const upstream = await Metacom.connect(url, { queueSize: 4 });
+  const forwards = (unit) => unit === 'files';
+  const router = new MetacomRouter({ upstream, localStreams: true, forwards });
+  t.after(() => router.close());
+  const tab = new RouterPort();
+  router.attach(tab, { id: 'tab' });
+  const closed = upstream.toPromise('close');
+  upstream.close();
+  await closed;
+  const send = (packet) => router.receive(tab, JSON.stringify(packet));
+  send(initOf('s'));
+  const call = { type: 'call', method: 'files/save', args: {} };
+  send({ ...call, id: 'c', streams: ['s'] });
+  send({ ...call, id: 'next' });
+  const codes = () =>
+    tab.packets.map((data) => {
+      const { id, error } = JSON.parse(data);
+      return [id, error?.code];
+    });
+  const refused = [
+    ['s', 503],
+    ['c', 503],
+  ];
+  assert.deepEqual(codes(), refused);
+  await upstream.open();
+  await until(() => tab.packets.length === 3);
+  assert.deepEqual(codes(), [...refused, ['next', undefined]]);
+  assert.equal(calls, 1);
+});
+
+test('Router: a claimed upload outlives the unclaimed deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const options = { localStreams: true, callTimeout: 80, sweepInterval: 10 };
+  const router = new MetacomRouter(options);
+  t.after(() => router.close());
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const taken = [];
+  const take = ({ id }, context) => void taken.push(context.getStream(id));
+  router.register('files', { take });
+  const send = (packet) => router.receive(port, JSON.stringify(packet));
+  const call = (id) =>
+    send({ type: 'call', id: `c-${id}`, method: 'files/take', args: { id } });
+  send(initOf('claimed'));
+  send(initOf('unclaimed'));
+  call('claimed');
+  t.mock.timers.tick(200);
+  const [stream] = taken;
+  assert.equal(stream.streaming, true);
+  call('unclaimed');
+  assert.equal(taken.length, 1, 'expired');
+  router.receive(port, chunkEncode('claimed', Uint8Array.of(7)));
+  send({ type: 'stream', id: 'claimed', status: 'end' });
+  assert.equal((await stream.toBlob()).size, 1);
+});
+
+test('Router: a refused sealed call leaves the stream as it was', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const router = new MetacomRouter({
+    localStreams: true,
+    callTimeout: 80,
+    sweepInterval: 10,
+    maxUnclaimedStreams: 1,
+  });
+  t.after(() => router.close());
+  const port = new RouterPort();
+  router.attach(port, { id: 'tab' });
+  const seen = [];
+  const take = ({ id }, context) => {
+    try {
+      seen.push(context.getStream(id).claimed);
+    } catch (error) {
+      seen.push(error.code ?? error.message);
+    }
+  };
+  router.register('files', { take });
+  const send = (packet, sealed) =>
+    router.receive(port, JSON.stringify(packet), sealed);
+  const call = (id, streamId, sealed) => {
+    const args = { id: streamId };
+    send({ type: 'call', id, method: 'files/take', args }, sealed);
+  };
+  send(initOf('plain'), false);
+  call('c1', 'plain', true);
+  assert.deepEqual(seen, ['EPROTECTION']);
+  // It still fills the quota, belongs to nobody and expires
+  send(initOf('next'), false);
+  assert.equal(JSON.parse(port.packets.at(-1)).error.code, 429);
+  t.mock.timers.tick(70);
+  call('c2', 'plain', false);
+  assert.deepEqual(seen, ['EPROTECTION', true]);
+  send(initOf('again'), false);
+  call('c3', 'again', true);
+  t.mock.timers.tick(100);
+  call('c4', 'again', false);
+  assert.equal(seen.at(-2), 'EPROTECTION');
+  assert.equal(seen.at(-1), 'Local stream is not available');
+});
+
+test('Router: local and server methods of a unit coexist', async (t) => {
+  const tab = await startWorkerTab(t, {
+    localIntrospection: true,
+    forwards: (unit) => unit === 'notes',
+  });
+  const { server, router, call, reply } = tab;
+  const remove = server.register('notes', { read: () => 'server' });
+  server.register('notes', { list: () => [] });
+  const unregister = router.register('notes', { read: () => 'local' });
+  router.register('private', { open: () => true });
+  const relayed = relayedTo(t, router.server);
+  const load = async (id, ...units) => {
+    call(id, 'system/introspect', units);
+    return (await reply(id)).result;
+  };
+  assert.deepEqual(await load('i1', 'private'), { private: { open: {} } });
+  assert.equal(relayed().length, 0, 'the server does not learn of it');
+  const both = { notes: { read: {}, list: {} } };
+  assert.deepEqual(await load('i2', 'notes'), both);
+  assert.deepEqual(await load('i3', 'notes'), both);
+  assert.equal(relayed().length, 1, 'asked once for a connection');
+  call('c1', 'notes/read', {});
+  assert.equal((await reply('c1')).result, 'local');
+  unregister();
+  call('c2', 'notes/read', {});
+  assert.equal((await reply('c2')).result, 'server');
+  remove();
+  assert.deepEqual(await load('i4', 'notes'), { notes: { list: {} } });
 });

@@ -466,3 +466,116 @@ test('Client / HTTP rejects call on failed request', async (t) => {
   await assert.rejects(gateway.load('test'), { code: 502 });
   assert.ok(Date.now() - start < options.callTimeout);
 });
+
+test('Client / a late restore leaves the queue to the next', async (t) => {
+  const { startServer } = require('./helpers/server.js');
+  const { until } = require('./helpers/until.js');
+  const { server, port } = await startServer(t);
+  const sockets = [];
+  server.httpServer.on('upgrade', (req, socket) => sockets.push(socket));
+  const signedIn = new WeakSet();
+  const order = [];
+  server.register('auth', {
+    restore: (args, context) => void signedIn.add(context.client),
+  });
+  server.register('data', {
+    list: (args, context) => void order.push(signedIn.has(context.client)),
+  });
+  // Each run signs in, then holds until the test lets it end
+  const runs = [];
+  const restore = async (metacom) => {
+    const run = { gate: Promise.withResolvers(), held: false, done: false };
+    runs.push(run);
+    try {
+      await metacom.load('auth');
+      await metacom.api.auth.restore();
+      run.held = true;
+      await run.gate.promise;
+    } finally {
+      run.done = true;
+    }
+  };
+  const url = `ws://127.0.0.1:${port}/`;
+  const options = { reconnectTimeout: 10, queueSize: 10, restore };
+  const client = Metacom.create(url, options);
+  client.on('error', () => {});
+  t.after(() => client.close());
+  await client.open();
+  await until(() => runs[0]?.held);
+  sockets[0].destroy();
+  await until(() => runs[1]?.held);
+  const call = { type: 'call', id: 'q', method: 'data/list', args: {} };
+  assert.equal(client.deliver(JSON.stringify(call), 0, 'q'), true);
+  runs[0].gate.resolve();
+  await until(() => runs[0].done);
+  await timers.setImmediate();
+  assert.equal(client.queued('q'), true, 'the first run ended late');
+  runs[1].gate.resolve();
+  await until(() => order.length === 1);
+  assert.deepEqual(order, [true]);
+});
+
+test('Client / refresh replaces methods and keeps listeners', async (t) => {
+  const { Metacom } = require('../lib/metacom.js');
+  const { ClientTransport, TRANSPORTS } = require('../lib/client.js');
+  class TabTransport extends ClientTransport {
+    sent = [];
+    async open() {
+      this.active = true;
+      this.emit('open');
+    }
+    close() {
+      this.active = false;
+      this.emit('close');
+    }
+    // The worker negotiates for a tab
+    // eslint-disable-next-line class-methods-use-this
+    endpoint() {
+      return {};
+    }
+    write(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    reply(index, names) {
+      const methods = Object.fromEntries(names.map((name) => [name, {}]));
+      const { id } = this.sent[index];
+      const packet = { type: 'callback', id, result: { chat: methods } };
+      this.emit('message', JSON.stringify(packet));
+    }
+  }
+  TRANSPORTS.tabtest = TabTransport;
+  t.after(() => delete TRANSPORTS.tabtest);
+  const client = new Metacom('tab', new TabTransport('tab'));
+  t.after(() => client.close());
+  const transport = new TabTransport('tab');
+  const tab = new Metacom('tab', transport);
+  t.after(() => tab.close());
+  await tab.open();
+  const status = (connected, replaced = false) =>
+    transport.emit('status', { connected, replaced });
+  const names = () => Object.keys(tab.api.chat).sort();
+  status(true);
+  const loading = tab.load('chat');
+  transport.reply(0, ['old', 'send']);
+  await loading;
+  const events = [];
+  tab.api.chat.on('message', (data) => events.push(data));
+  status(true);
+  assert.equal(transport.sent.length, 1, 'only the protection changed');
+  // An offline worker knows a part of the unit: what is known stays
+  status(false);
+  const offline = tab.load('chat');
+  transport.reply(1, ['send', 'local']);
+  await offline;
+  assert.deepEqual(names(), ['local', 'old', 'send']);
+  status(true);
+  status(true, true);
+  assert.equal(transport.sent.length, 4);
+  transport.reply(3, ['send', 'fresh']);
+  transport.reply(2, ['send', 'stale']);
+  await timers.setImmediate();
+  assert.deepEqual(names(), ['fresh', 'send'], 'the older answer came late');
+  const event = { type: 'event', name: 'chat/message', data: 1 };
+  transport.emit('message', JSON.stringify(event));
+  assert.deepEqual(events, [1]);
+});

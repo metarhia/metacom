@@ -16,6 +16,23 @@
   for calls that wait in `proc.enter()`. `session.active` tells whether it
   is still held. `startSession`, `initializeSession` and `restoreSession`
   return `false` after the client disconnected.
+- Breaking change: call option and packet field `streams` lists uploads the
+  call reads. A worker with `localStreams` no longer searches call data for
+  stream ids: without the list a call goes before its upload. Listed uploads
+  and their call go to the server together or fail together, and such a call
+  is never queued for another connection.
+- A queued call that can not be written is rejected, later ones still go.
+  Calls that waited for a failed `restore` are answered `503` instead of
+  running without the session. `close()` answers queued calls of tabs.
+- `Metacom.relay` throws when it does not take a packet, and a custom
+  `setProxy` object needs `refuse(id, error)` for calls refused later.
+- A stream taken with `getStream` in a worker no longer expires before its
+  first chunk. A sealed call that asks for an unsealed stream leaves it
+  unclaimed.
+- Loaded units follow the server: a removed method disappears from `api`
+  after the next full introspection, and an older answer never replaces a
+  newer one. With `localIntrospection` a unit that `forwards` allows lists
+  local and server methods. A change of protection loads nothing again.
 - Limits count text in UTF-8 bytes. `StreamQuota.accepts(id, name)` replaces
   `isFull`: a stream whose id and name do not fit is refused.
 - Both ends of a direct WebRTC link can call at once. `MetacomPeer.call`
@@ -29,6 +46,13 @@
   at each end. A call over the limit gets `429`. Unclaimed uploads with
   no chunks expire after `callTimeout`.
 
+- `MetacomRouter` and `MetacomProxy` option `forwards(unit, name)`: a call
+  without a local method goes to the server only when it returns `true`,
+  any other is answered `503` at once and the held uploads it names are
+  terminated. Introspection lists only the server methods it allows. With
+  `localStreams` an upload stays in the worker until a call to the server
+  names it, not only until its first chunk. Without the option every call
+  goes, as before.
 - `Server` option `trustedProxies` lists addresses and subnets of HTTP
   proxies. On a connection from one of them `client.source` is the last
   address in `X-Forwarded-For` that is not a trusted proxy, over HTTP and
@@ -75,6 +99,8 @@
   A failed connection attempt leaves no handshake timer behind.
 - The link no longer keeps a table of plain inbound streams: test option
   `plainLimit` and `tracked.plain` are removed.
+- A `restore` that ends after the next connection started its own leaves
+  the queue of calls alone.
 - A session stays in memory while a client holds it and `finalizeSession`
   ends it for all. The session cookie is host-only, `HttpOnly`,
   `SameSite=Lax`, `Secure` over TLS and ends with the browser session.

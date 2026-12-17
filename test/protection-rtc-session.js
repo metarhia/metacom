@@ -529,3 +529,33 @@ test('RTC session: host calls, replies and streams are sealed', async (t) => {
   plain.terminate();
   await assert.rejects(host.call('private', 'read'), { code: 'EPROTECTION' });
 });
+
+test('RTC session: a refused sealed call leaves the stream', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const protection = { ...hostPolicy(keys), protect: ['files'] };
+  const { host } = startHost(t, signaling, protection);
+  const client = Metacom.create('rtc-host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+    protection: { session: 'required', trusted: [fingerprint] },
+    maxUnclaimedStreams: 1,
+  });
+  t.after(() => client.close());
+  const take = ({ id }, context) => context.getStream(id).claimed;
+  client.register('files', { take }, { protect: true });
+  client.register('open', { take });
+  await host.open();
+  await client.open();
+  const plain = host.createStream('plain', 1);
+  const { id } = plain;
+  const refusal = { code: 'EPROTECTION' };
+  await assert.rejects(host.call('files', 'take', { id }), refusal);
+  // It still fills the quota, so the next stream is refused
+  const next = host.createStream('next', 1);
+  const refused = host.call('open', 'take', { id: next.id });
+  await assert.rejects(refused);
+  assert.equal(await host.call('open', 'take', { id }), true);
+  const last = host.createStream('last', 1);
+  assert.equal(await host.call('open', 'take', { id: last.id }), true);
+});

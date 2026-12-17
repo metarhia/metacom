@@ -168,6 +168,12 @@ type _PeerCall = Assert<
 
 type _CallPacket = Assert<CallPacket['type'] extends 'call' ? true : false>;
 
+type _CallStreams = Assert<
+  Parameters<Metacom['call']>[3] extends { streams?: string[] } | undefined
+    ? true
+    : false
+>;
+
 type _TransportRegistry = Assert<
   TransportAdapter['capabilities'] extends TransportCapabilities ? true : false
 >;

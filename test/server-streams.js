@@ -150,3 +150,28 @@ test('Streams: a steady reader keeps many waiting chunks', async (t) => {
   assert.deepEqual(states, Array(5).fill('fulfilled'));
   assert.deepEqual(transport.events, ['pause', 'resume']);
 });
+
+test('Streams: a refused sealed call does not claim a stream', async () => {
+  const { Context } = require('../lib/server.js');
+  class Transport extends Emitter {
+    static capabilities = { duplex: true, streams: true, events: true };
+    source = 'test';
+    sent = [];
+    write(data) {
+      this.sent.push(data);
+    }
+  }
+  const client = new Client(new Transport(), { console: logger });
+  const { quota } = client;
+  const stream = new MetaReadable('s', 'f', 1, { quota });
+  client.streams.set('s', stream);
+  const { signal } = new AbortController();
+  const sealed = new Context(client, signal, true);
+  const before = { streams: quota.streams, bytes: quota.bytes };
+  assert.throws(() => sealed.getStream('s'), { code: 'EPROTECTION' });
+  assert.equal(stream.claimed, false);
+  assert.deepEqual({ streams: quota.streams, bytes: quota.bytes }, before);
+  assert.equal(new Context(client, signal).getStream('s'), stream);
+  assert.equal(stream.claimed, true);
+  assert.equal(quota.streams, 0);
+});
