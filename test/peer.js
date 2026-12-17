@@ -181,3 +181,30 @@ test('Peer: RTC caller close aborts the host handler', async (t) => {
   await delay(50);
   assert.equal(seen.reasons[0].code, 'ECONNRESET');
 });
+
+test('Peer: a returned Error fails the call in an RTC host', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const coded = (message, code) => Object.assign(new Error(message), { code });
+  host.register('test', {
+    refuse: () => coded('Not allowed', 403),
+    plain: () => new Error('Returned'),
+    slow: () => {
+      throw coded('Too slow', 'ETIMEOUT');
+    },
+  });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const { refuse, plain, slow } = client.api.test;
+  await assert.rejects(refuse(), { message: 'Not allowed', code: 403 });
+  await assert.rejects(plain(), { message: 'Returned', code: 500 });
+  await assert.rejects(slow(), { message: 'Too slow', code: 408 });
+});

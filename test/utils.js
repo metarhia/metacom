@@ -77,6 +77,22 @@ test('utils: internal entry factory is not exported', () => {
   assert.equal(typeof utils.registerUnit, 'function');
 });
 
+test('codeOf: numeric codes, a timeout and EPROTECTION, else 500', () => {
+  const { codeOf } = require('../lib/utils.js');
+  const coded = (code) => Object.assign(new Error('x'), { code });
+  assert.equal(codeOf(coded(403)), 403);
+  assert.equal(codeOf(coded('ETIMEOUT')), 408);
+  // The resolver of Node.js has the same code and names the host it asked
+  const lookup = Object.assign(coded('ETIMEOUT'), { syscall: 'queryA' });
+  assert.equal(codeOf(lookup), 500);
+  assert.equal(codeOf(lookup, null), null);
+  assert.equal(codeOf(coded('EPROTECTION')), 'EPROTECTION');
+  assert.equal(codeOf(coded('ENOENT')), 500);
+  assert.equal(codeOf(new Error('plain')), 500);
+  assert.equal(codeOf(null), 500);
+  assert.equal(codeOf('text'), 500);
+});
+
 test('Fifo: keeps order through shifts, unshift and removal', () => {
   const { Fifo } = require('../lib/utils.js');
   const queue = new Fifo();

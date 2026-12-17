@@ -863,6 +863,8 @@ export interface Options {
 export interface ErrorOptions {
   id?: string;
   error?: Error;
+  // The error is logged, the reply carries the status text of the code
+  hidden?: boolean;
 }
 
 export interface TransportOptions {
@@ -1242,7 +1244,7 @@ export declare function checkControl(frame: Frame): Result<boolean>;
 export declare function checkData(frame: Frame): Result<boolean>;
 
 export declare class Connection extends EventEmitter {
-  constructor(socket: Socket, head: Buffer, options?: ConnectionOptions);
+  constructor(socket: Socket, head: Buffer | null, options?: ConnectionOptions);
 
   send(data: string | ArrayBufferView): boolean;
   sendText(message: string): boolean;

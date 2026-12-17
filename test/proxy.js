@@ -852,3 +852,22 @@ test('MetacomProxy: a closed tab cancels its calls upstream', async (t) => {
   const cancels = getPackets(MockWebSocket.last, 'cancel');
   assert.deepStrictEqual(cancels, [{ type: 'cancel', id: packet.id }]);
 });
+
+const coded = (message, code) => Object.assign(new Error(message), { code });
+
+test('MetacomProxy: a returned Error fails the call', async (t) => {
+  const { proxy, connect } = await setup(t);
+  proxy.register('local', {
+    refuse: async () => coded('Not allowed', 403),
+    plain: async () => new Error('Returned'),
+    slow: async () => {
+      throw coded('Too slow', 'ETIMEOUT');
+    },
+  });
+  const tab = await connect('tab1');
+  await tab.load('local');
+  const { refuse, plain, slow } = tab.api.local;
+  await assert.rejects(refuse(), { message: 'Not allowed', code: 403 });
+  await assert.rejects(plain(), { message: 'Returned', code: 500 });
+  await assert.rejects(slow(), { message: 'Too slow', code: 408 });
+});

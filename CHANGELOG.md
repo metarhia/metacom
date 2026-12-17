@@ -2,6 +2,19 @@
 
 ## [Unreleased][unreleased]
 
+- A thrown `ETIMEOUT` of a system call, such as a DNS query, is hidden like other
+  errors: its text names the host that was asked.
+
+- A thrown error without a numeric `code`, `ETIMEOUT` or `EPROTECTION` is
+  answered `500` with the status text over HTTP and WebSocket, `503` from
+  `proc.enter()`, and its stack is logged. `client.error` takes `hidden`
+  for that. A returned `Error` without a code is answered `500`.
+- A worker and an RTC host answer a returned `Error` as a failed call, as
+  `Server` and a port do, and a thrown `ETIMEOUT` with `408`.
+- What a packet handler of `Server` throws is logged, the process goes on.
+  Frames that come with the WebSocket upgrade request are read once the
+  connection has its listeners. A malformed packet is answered with its id
+  when that is a string.
 - The link no longer keeps a table of plain inbound streams: test option
   `plainLimit` and `tracked.plain` are removed.
 - Queues of the link take from their head in constant time.

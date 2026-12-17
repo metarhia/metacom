@@ -136,6 +136,19 @@ A cancel packet posted to the HTTP `/api` is answered `400`: a request is one
 call and has nothing to cancel.
 `client.createContext(signal)` is the host side of it.
 
+### Errors
+
+A handler that returns an `Error` fails the call with its `message` and
+`code` (`500` when absent). A thrown error keeps its text when it has a
+numeric `code`, or `ETIMEOUT` (answered `408`) or `EPROTECTION`. Any other
+thrown error may describe the server, so its stack goes to the log and the
+call is answered `500` with the status text `Internal Server Error`, over
+HTTP and WebSocket alike; one thrown by `proc.enter()` is answered `503`
+with `Service Unavailable`. Give an error a numeric `code` for a text the
+caller should see. Calls to a worker (`MetacomProxy`), to an RTC host of
+`MetacomPeer` and over a `MetacomPeer` port keep the text of any error.
+The first two map codes as `Server` does, a port passes any code.
+
 ### Sending replies before shutdown
 
 Stop admitting calls in the host, then `await server.drain(remainingMs)`

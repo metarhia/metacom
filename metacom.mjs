@@ -109,6 +109,18 @@ class MetacomError extends Error {
   }
 }
 
+// Code of a call whose handler threw: its own numeric code, 408 for a
+// timeout, EPROTECTION as it is. Pass null to distinguish a private error
+// from a public 500. An error of a system call, such as a timeout of the
+// resolver, speaks of the host and is private.
+const codeOf = (error, fallback = 500) => {
+  const code = error?.code;
+  if (typeof code === 'number') return code;
+  const isSystem = error?.syscall !== undefined;
+  if (code === 'ETIMEOUT' && !isSystem) return 408;
+  return code === 'EPROTECTION' ? code : fallback;
+};
+
 // Signal reasons: the caller cancelled the call, the connection was lost
 const cancelReason = () =>
   new MetacomError({ message: 'Call canceled', code: 'ECANCELED' });
@@ -7032,13 +7044,14 @@ class MetacomRouter extends Emitter {
     try {
       const result = await handler(args, context);
       if (signal.aborted) return;
+      if (result instanceof Error) {
+        const code = result.code ?? 500;
+        return void this.#replyError(port, id, result.message, code);
+      }
       if (this.#ports.has(port)) port.postMessage(encodeCallback(id, result));
     } catch (error) {
       if (signal.aborted) return;
-      const isKnown =
-        typeof error.code === 'number' || isProtectionRefusal(error);
-      const code = isKnown ? error.code : 500;
-      this.#replyError(port, id, error.message, code);
+      this.#replyError(port, id, error?.message, codeOf(error));
     } finally {
       this.#invocations.delete(id);
     }
@@ -8018,6 +8031,7 @@ export {
   readProtectOption,
   registerUnit,
   MetacomError,
+  codeOf,
   cancelReason,
   resetReason,
   isTimeout,
