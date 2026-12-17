@@ -12,6 +12,7 @@
     "client.js",
     "rtc-bridge.js",
     "streams.js",
+    "local.js",
     "metacom.js",
     "router.js",
     "peer.js",
