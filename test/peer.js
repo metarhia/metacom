@@ -7,6 +7,7 @@ const {
   setImmediate: settle,
 } = require('node:timers/promises');
 const { Metacom, MetacomPeer } = require('../metacom.js');
+const { until } = require('./helpers/until.js');
 const { watcher } = require('./helpers/watcher.js');
 const { RtcMockPeer, rtcSignals, rtcOptions } = require('./helpers/rtc.js');
 
@@ -45,10 +46,13 @@ test('Peer: absent peers do not interrupt an established caller', async (t) => {
 test('Peer: local RPC, errors, events and bidirectional streams', async (t) => {
   const signaling = rtcSignals();
   const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const failure = new Error('local failure');
+  const errors = [];
+  host.on('error', (error) => void errors.push(error));
   host.register('test', {
     echo: (args) => args,
     fail: () => {
-      throw new Error('local failure');
+      throw failure;
     },
     event: (_args, context) => {
       context.emit('test/changed', 7);
@@ -75,7 +79,12 @@ test('Peer: local RPC, errors, events and bidirectional streams', async (t) => {
   await Promise.all([host.open(), client.open()]);
   await client.load('test');
   assert.deepEqual(await client.api.test.echo({ a: 1 }), { a: 1 });
-  await assert.rejects(client.api.test.fail(), /local failure/);
+  await assert.rejects(client.api.test.fail(), {
+    code: 500,
+    message: 'Internal Server Error',
+  });
+  assert.equal(errors[0], failure);
+  assert.match(errors[0].stack, /local failure\n\s+at /);
   const event = client.api.test.toPromise('changed');
   await client.api.test.event();
   assert.equal(await event, 7);
@@ -132,7 +141,15 @@ test('Peer: isolated clients share only local handlers', async (t) => {
     const peerId = index === 0 ? 'one' : 'two';
     assert.deepEqual(await client.api.local.who(), { peerId, server: null });
   }
+  for (const client of clients) {
+    client.register('local', { who: () => clients.indexOf(client) });
+  }
+  const who = (peerId) => host.call('local', 'who', {}, { peerId });
+  assert.equal(await who('two'), 1);
+  await assert.rejects(who('missing'), { code: 503 });
+  await assert.rejects(who(), { code: 503 });
   clients[0].close();
+  assert.equal(await who('two'), 1);
   assert.equal((await clients[1].api.local.who()).peerId, 'two');
 });
 
@@ -224,6 +241,13 @@ test('Peer: a broadcast passes a peer that broke its session', async (t) => {
   broken.write(JSON.stringify({ type: 'metacom:hello', junk }));
   await settle();
   assert.equal(host.protection('broken').endpoint.state, 'failed');
+  const peer = { peerId: 'broken' };
+  await assert.rejects(host.call('test', 'echo', {}, peer), {
+    code: 'EPROTECTION',
+  });
+  assert.throws(() => host.createStream('file', 1, peer), {
+    code: 'EPROTECTION',
+  });
   for (let i = 0; i < 3; i++) host.broadcast('test/tick', i);
   await settle();
   assert.equal(ticks, 3);
@@ -243,6 +267,12 @@ test('Peer: a returned Error fails the call in an RTC host', async (t) => {
     slow: () => {
       throw coded('Too slow', 'ETIMEOUT');
     },
+    coded: () => {
+      throw coded('Public', 500);
+    },
+    protected: () => {
+      throw coded('Session required', 'EPROTECTION');
+    },
   });
   const client = Metacom.create('host', {
     transport: 'webrtc',
@@ -258,6 +288,14 @@ test('Peer: a returned Error fails the call in an RTC host', async (t) => {
   await assert.rejects(refuse(), { message: 'Not allowed', code: 403 });
   await assert.rejects(plain(), { message: 'Returned', code: 500 });
   await assert.rejects(slow(), { message: 'Too slow', code: 408 });
+  await assert.rejects(client.api.test.coded(), {
+    message: 'Public',
+    code: 500,
+  });
+  await assert.rejects(client.api.test.protected(), {
+    message: 'Session required',
+    code: 'EPROTECTION',
+  });
 });
 
 // RTC host and one client with the given bounds of unclaimed streams
@@ -293,7 +331,6 @@ const startBounded = async (t, options) => {
 };
 
 test('Peer: an RTC host bounds the count of unclaimed streams', async (t) => {
-  const { until } = require('./helpers/until.js');
   const bounds = { maxUnclaimedStreams: 2 };
   const { client, open, refusals } = await startBounded(t, bounds);
   const first = open(2);
@@ -312,14 +349,232 @@ test('Peer: an RTC host bounds the count of unclaimed streams', async (t) => {
 });
 
 test('Peer: an RTC host bounds the bytes of unclaimed streams', async (t) => {
-  const { until } = require('./helpers/until.js');
   const bounds = { maxUnclaimedBytes: 1000 };
   const { open, refusals } = await startBounded(t, bounds);
   const first = open(2000);
   await first.write(new Uint8Array(600));
-  // 293 for each stream besides its chunks: past the bound with the second
+  // The second stream takes the total past the byte limit
   open(2000);
   const third = open(2000);
   await until(() => refusals.length === 1);
   assert.deepEqual(refusals, [[third.id, 429]]);
+});
+
+const openPeers = async (t, hostOptions = {}, clientOptions = {}) => {
+  const signaling = rtcSignals();
+  const rtc = rtcOptions(signaling, 'answerer');
+  const host = new MetacomPeer({ rtc, ...hostOptions });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+    ...clientOptions,
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  return { host, client };
+};
+
+test('Peer: simultaneous RTC calls with the same id', async (t) => {
+  const options = { generateId: () => 'same' };
+  const { host, client } = await openPeers(t, options, options);
+  const reply = Promise.withResolvers();
+  host.register('math', { double: () => reply.promise });
+  await client.load('math');
+  const { seen, run } = watcher();
+  client.register('math', { run });
+  const waiting = client.api.math.double();
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const call = host.call('math', 'run', {}, { peerId: 'caller', signal });
+  await until(() => seen.contexts.length === 1);
+  const [context] = seen.contexts;
+  assert.equal(context.peerId, 'host');
+  assert.equal(context.server, null);
+  assert.equal(context.sealed, false);
+  const reason = new Error('Stop');
+  controller.abort(reason);
+  await assert.rejects(call, (error) => error === reason);
+  await until(() => seen.reasons.length === 1);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+  reply.resolve(42);
+  assert.equal(await waiting, 42);
+  client.register('math', { add: (n) => n + 1 });
+  assert.deepEqual(
+    await Promise.all([client.api.math.double(), host.call('math', 'add', 6)]),
+    [42, 7],
+  );
+});
+
+test('Peer: RTC calls reach only methods registered here', async (t) => {
+  const { host, client } = await openPeers(t);
+  host.register('files', { list: () => 'remote' });
+  await client.load('files');
+  const packet = t.mock.fn();
+  client.setProxy({ packet });
+  const list = () => host.call('files', 'list');
+  await assert.rejects(list(), { code: 503 });
+  await assert.rejects(host.call('system', 'introspect', ['files']), {
+    code: 503,
+  });
+  const remove = client.register('files', { list: () => 'local' });
+  assert.equal(await list(), 'local');
+  remove();
+  await assert.rejects(list(), { code: 503 });
+  assert.equal(packet.mock.callCount(), 0);
+  const failure = Object.assign(new Error('Private path'), { code: 'ENOENT' });
+  const errors = [];
+  client.on('error', (error) => void errors.push(error));
+  client.register('files', {
+    list: () => Object.assign(new Error('Refused'), { code: 403 }),
+    fail: () => {
+      throw failure;
+    },
+  });
+  await assert.rejects(list(), { code: 403, message: 'Refused' });
+  await assert.rejects(host.call('files', 'fail'), {
+    code: 500,
+    message: 'Internal Server Error',
+  });
+  assert.equal(errors[0], failure);
+  assert.match(errors[0].stack, /Private path\n\s+at /);
+});
+
+test('Peer: RTC host timeout, abort before send and close', async (t) => {
+  const { host, client } = await openPeers(t);
+  const { seen, run } = watcher();
+  client.register('service', { run });
+  const call = (options) => host.call('service', 'run', {}, options);
+  await assert.rejects(call({ timeout: 0 }), TypeError);
+  await assert.rejects(call({ signal: AbortSignal.abort() }), {
+    name: 'AbortError',
+  });
+  await assert.rejects(call({ timeout: 25 }), { code: 'ETIMEOUT' });
+  await until(() => seen.reasons.length === 1);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+  const signal = new AbortController().signal;
+  const waiting = call({ timeout: 0, signal });
+  await until(() => seen.contexts.length === 2);
+  client.close();
+  await assert.rejects(waiting, { code: 'ECONNRESET' });
+  await until(() => seen.reasons.length === 2);
+  assert.equal(seen.reasons[1].code, 'ECONNRESET');
+});
+
+test('Peer: one busy RTC handler on each side', async (t) => {
+  const options = { maxCalls: 1 };
+  const { host, client } = await openPeers(t, options, options);
+  const { seen, run } = watcher();
+  const methods = { run, ping: () => true };
+  host.register('test', methods);
+  client.register('test', methods);
+  await client.load('test');
+  const first = host.call('test', 'run');
+  const second = client.api.test.run();
+  await until(() => seen.contexts.length === 2);
+  await assert.rejects(host.call('test', 'ping'), { code: 429 });
+  await assert.rejects(client.api.test.ping(), { code: 429 });
+  host.close();
+  await assert.rejects(first, { code: 'ECONNRESET' });
+  await assert.rejects(second, { code: 'ECONNRESET' });
+});
+
+test('Peer: RTC downloads choose ids together, one reader stops', async (t) => {
+  const options = { generateId: () => 'same' };
+  const { host, client } = await openPeers(t, options, options);
+  const writers = new Map();
+  const download = ({ id }, context) => {
+    const writable = context.createStream('file', 2, id);
+    writers.set(id, writable);
+    writable.write(Buffer.from('a'));
+  };
+  host.register('files', { download });
+  client.register('files', { download });
+  await client.load('files');
+  const peer = { peerId: 'caller' };
+  const first = host.createReadable(peer);
+  const second = client.createReadable();
+  assert.notEqual(first.id, second.id);
+  await Promise.all([
+    host.call('files', 'download', { id: first.id }, peer),
+    client.api.files.download({ id: second.id }),
+  ]);
+  const stopped = writers.get(first.id);
+  const closed = stopped.toPromise('close');
+  await first.terminate();
+  await closed;
+  assert.throws(() => stopped.write(Buffer.from('b')), /terminated/);
+  const other = writers.get(second.id);
+  other.write(Buffer.from('b'));
+  other.end();
+  assert.equal(await (await second.toBlob()).text(), 'ab');
+});
+
+test('Peer: RTC client bounds unclaimed streams and bytes', async (t) => {
+  const limits = { maxUnclaimedStreams: 2, maxUnclaimedBytes: 800 };
+  const { host, client } = await openPeers(t, {}, limits);
+  client.register('files', {
+    read: async ({ id }, context) =>
+      (await context.getStream(id).toBlob()).size,
+  });
+  const open = () => host.createStream('f', 600, { peerId: 'caller' });
+  const first = open();
+  const second = open();
+  assert.equal((await open().toPromise('error')).code, 429);
+  const reading = host.call('files', 'read', { id: first.id });
+  first.write(new Uint8Array(600));
+  first.end();
+  assert.equal(await reading, 600);
+  const overhead = 256 + second.id.length + second.name.length;
+  second.write(new Uint8Array(limits.maxUnclaimedBytes - overhead));
+  assert.equal((await open().toPromise('error')).code, 429);
+  second.terminate();
+  const last = open();
+  const accepted = host.call('files', 'read', { id: last.id });
+  last.write(new Uint8Array(600));
+  last.end();
+  assert.equal(await accepted, 600);
+});
+
+test('Peer: idle RTC uploads give back their slots on both ends', async (t) => {
+  const options = { maxUnclaimedStreams: 2, callTimeout: 100 };
+  const { host, client } = await openPeers(t, options, options);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const idle = host.createStream('idle', 1);
+  const other = client.createStream('idle', 1);
+  const started = host.createStream('started', 1);
+  started.write(Buffer.from('a'));
+  await settle();
+  t.mock.timers.tick(100);
+  await settle();
+  assert.throws(() => idle.write(Buffer.from('b')), /terminated/);
+  assert.throws(() => other.write(Buffer.from('c')), /terminated/);
+  const next = host.createStream('next', 1);
+  await settle();
+  assert.equal(client.getStream(next.id).name, 'next');
+  started.end();
+  assert.equal(await (await client.getStream(started.id).toBlob()).text(), 'a');
+});
+
+test('Peer: RTC handlers choose stream ids on both ends', async (t) => {
+  const options = { generateId: () => 'same' };
+  const { host, client } = await openPeers(t, options, options);
+  const send = (text, context) => {
+    const stream = context.createStream('file', text.length);
+    stream.write(Buffer.from(text));
+    stream.end();
+    return stream.id;
+  };
+  host.register('files', { send });
+  client.register('files', { send });
+  const peer = { peerId: 'caller' };
+  const [first, second] = await Promise.all([
+    host.call('files', 'send', 'a', peer),
+    client.call('files', 'send', 'b'),
+  ]);
+  assert.notEqual(first, second);
+  assert.equal(await (await host.getStream(first, peer).toBlob()).text(), 'a');
+  assert.equal(await (await client.getStream(second).toBlob()).text(), 'b');
 });

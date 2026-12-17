@@ -8,8 +8,10 @@ const { MessageChannel } = require('node:worker_threads');
 const { MetacomPeer } = require('../lib/peer.js');
 const { Metacom } = require('../lib/metacom.js');
 const { ClientRtcTransport } = require('../lib/client.js');
+const { ProtectedLink } = require('../lib/link.js');
 const { MetacomRouter } = require('../lib/router.js');
 const { createKeys } = require('./helpers/sealed.js');
+const { watcher } = require('./helpers/watcher.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
 const { RtcMockPeer, rtcSignals, rtcOptions, mockFingerprint } = helpers;
@@ -104,6 +106,8 @@ test('RTC session: the host attaches a peer only after it', async (t) => {
   const received = [];
   raw.on('message', (data) => void received.push(JSON.parse(data)));
   await raw.open({ rtc: rtcOptions(signaling) });
+  await assert.rejects(host.call('test', 'who'), { code: 'EPROTECTION' });
+  assert.throws(() => host.createReadable(), { code: 'EPROTECTION' });
   raw.write(JSON.stringify({ type: 'call', id: 'c1', method: 'test/who' }));
   await until(() => received.length === 1);
   assert.deepEqual(received[0], {
@@ -114,6 +118,98 @@ test('RTC session: the host attaches a peer only after it', async (t) => {
   assert.deepEqual(events.connect, []);
   await until(() => !raw.active, 'host closes after its timeout');
   assert.equal(host.protection('caller').endpoint.state, 'unavailable');
+});
+
+test('RTC session: a closed channel admits no sealed call', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const { host } = startHost(t, signaling, hostPolicy(keys));
+  const policy = {
+    session: 'required',
+    trusted: [fingerprint],
+    protect: ['test'],
+  };
+  const { client } = createClient(t, signaling, policy);
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  const created = t.mock.method(RtcMockPeer.prototype, 'createDataChannel');
+  const opened = t.mock.method(ProtectedLink.prototype, 'open');
+  await host.open();
+  await client.open();
+  const channel = created.mock.calls[0].result.other;
+  channel.addEventListener('message', () => channel.close());
+  const links = opened.mock.calls.map((entry) => entry.this);
+  const link = links.find((item) => item.endpoint.role === 'responder');
+  const close = link.close.bind(link);
+  let calls;
+  t.mock.method(link, 'close', () => {
+    calls = link.tracked.calls;
+    close();
+  });
+  const disconnected = host.toPromise('disconnect');
+  client.send({ type: 'call', id: 'sealed', method: 'test/run' });
+  await disconnected;
+  assert.equal(calls, 0);
+  assert.equal(seen.contexts.length, 0);
+});
+
+test('RTC session: a closing peer takes no calls or broadcasts', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const peers = ['one', 'two'];
+  const host = new MetacomPeer({
+    rtc: peers.map((peerId) => ({
+      ...rtcOptions(signaling, 'answerer'),
+      peerId,
+    })),
+    protection: hostPolicy(keys),
+    maxUnclaimedStreams: 1,
+  });
+  const run = t.mock.fn();
+  host.register('test', { run });
+  const errors = [];
+  host.on('error', (error) => void errors.push(error));
+  const [one, two] = peers.map((localId) =>
+    Metacom.create('host', {
+      transport: 'webrtc',
+      rtc: { ...rtcOptions(signaling), localId },
+      protection: {
+        session: 'required',
+        trusted: [fingerprint],
+        protect: ['secure'],
+      },
+    }),
+  );
+  t.after(() => {
+    one.close();
+    two.close();
+    host.close();
+  });
+  const created = t.mock.method(RtcMockPeer.prototype, 'createDataChannel');
+  await host.open();
+  await one.open();
+  await two.open();
+  await two.load('test');
+  const ticks = [];
+  two.api.test.on('tick', (value) => void ticks.push(value));
+  const channel = created.mock.calls[0].result.other;
+  const disconnected = host.toPromise('disconnect');
+  let messages = 0;
+  channel.addEventListener('message', () => {
+    if (++messages === 4) channel.close();
+  });
+  // The plain call and both stream inits wait for the first record to open.
+  one.send({ type: 'event', name: 'secure/tick' });
+  one.send({ type: 'call', id: 'late', method: 'test/run' });
+  one.createStream('a', 1);
+  one.createStream('b', 1);
+  await one.toPromise('close');
+  host.broadcast('test/tick', 1);
+  assert.equal(await disconnected, 'one');
+  await two.call('test', 'run');
+  assert.equal(run.mock.callCount(), 1);
+  assert.deepEqual(ticks, [1]);
+  assert.deepEqual(errors, []);
 });
 
 test('RTC session: a refused record stops later calls', async (t) => {
@@ -385,4 +481,51 @@ test('RTC session: a late verdict stays with its connection', async (t) => {
   assert.equal(seen.state, 'established');
   assert.equal(seen.peer.fingerprint, clientKeys.fingerprint);
   assert.deepEqual(events.errors, []);
+});
+
+test('RTC session: host calls, replies and streams are sealed', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const protection = { ...hostPolicy(keys), protect: ['files'] };
+  const { host } = startHost(t, signaling, protection);
+  const policy = { session: 'required', trusted: [fingerprint] };
+  const { client } = createClient(t, signaling, policy);
+  const copy = async ({ input, output }, context) => {
+    const source = context.getStream(input);
+    const target = context.createStream('copy', source.size, output);
+    for await (const chunk of source) target.write(chunk);
+    target.end();
+    return context.sealed;
+  };
+  const { seen, run } = watcher();
+  client.register('files', { copy, run }, { protect: true });
+  client.register('private', { read: () => true }, { protect: true });
+  await host.open();
+  await client.open();
+  const write = t.mock.method(ClientRtcTransport.prototype, 'write');
+  const options = { peerId: 'caller', protect: true };
+  const upload = host.createStream('original', 3, options);
+  const download = host.createReadable(options);
+  const args = { input: upload.id, output: download.id };
+  const call = host.call('files', 'copy', args, options);
+  upload.write(Buffer.from('abc'));
+  upload.end();
+  assert.equal(await call, true);
+  assert.equal(await (await download.toBlob()).text(), 'abc');
+  const controller = new AbortController();
+  const waiting = host.call('files', 'run', {}, { signal: controller.signal });
+  await until(() => seen.contexts.length === 1);
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  await until(() => seen.reasons.length === 1);
+  assert.equal(seen.reasons[0].code, 'ECANCELED');
+  const data = write.mock.calls.map((entry) => entry.arguments[0]);
+  const text = data.filter((item) => typeof item === 'string');
+  assert.equal(text.length, 8);
+  for (const item of text) assert.equal(JSON.parse(item).type, 'sealed');
+  const plain = host.createStream('original', 1);
+  const refused = host.call('files', 'copy', { input: plain.id });
+  await assert.rejects(refused, { code: 'EPROTECTION' });
+  plain.terminate();
+  await assert.rejects(host.call('private', 'read'), { code: 'EPROTECTION' });
 });

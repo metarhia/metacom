@@ -2,6 +2,17 @@
 
 ## [Unreleased][unreleased]
 
+- Both ends of a direct WebRTC link can call at once. `MetacomPeer.call`
+  targets one `peerId`, with `timeout` and `signal`. The client serves
+  only handlers installed with `Metacom.register`. Other client transports
+  ignore incoming calls. `Metacom.call` calls a known method without
+  `load`. Older RTC clients ignore calls from the host.
+- RTC hosts have `createStream`, `createReadable` and `getStream` per peer.
+  Both ends apply endpoint protection and the same limits on unclaimed
+  streams and bytes. `maxCalls` defaults to 1024 active handlers per link
+  at each end. A call over the limit gets `429`. Unclaimed uploads with
+  no chunks expire after `callTimeout`.
+
 - `MetacomRouter` and `MetacomProxy` option `forwards(unit, name)`: a call
   without a local method goes to the server only when it returns `true`,
   any other is answered `503` at once and the held uploads it names are
@@ -16,11 +27,14 @@
   peer's `remoteAddress` stays the TCP address. The list is empty by
   default. An invalid entry throws when the server is created.
 - A thrown error without a numeric `code`, `ETIMEOUT` or `EPROTECTION` is
-  answered `500` with the status text over HTTP and WebSocket, `503` from
-  `proc.enter()`, and its stack is logged. `client.error` takes `hidden`
-  for that. A returned `Error` without a code is answered `500`.
-- A worker and an RTC host answer a returned `Error` as a failed call, as
-  `Server` and a port do, and a thrown `ETIMEOUT` with `408`.
+  answered `500 Internal Server Error` over HTTP, WebSocket and in both
+  directions over WebRTC. The server logs the stack and answers `503` for
+  an unexpected error in `proc.enter()`. `client.error` takes `hidden` for
+  that. RTC peers report the original error locally through `error`. Local
+  tab and worker calls and `MessagePort` peers keep the message.
+- A worker and both ends of a direct RTC link answer a returned `Error`
+  with its message and code (`500` by default), and a thrown `ETIMEOUT`
+  with `408`.
 - What a packet handler of `Server` throws is logged, the process goes on.
   Frames that come with the WebSocket upgrade request are read once the
   connection has its listeners. A malformed packet is answered with its id
@@ -42,8 +56,15 @@
 - `Listener.listen()` starts the `headersTimeout` and `requestTimeout`
   checks of the HTTP servers behind it.
 - A failed link closes its transport after one second when the peer does
-  not read the alert. An RTC host writes to a peer through its link only,
-  so a held or failed peer no longer stops a broadcast to the others.
+  not read the alert. A closed RTC channel stops accepting calls immediately,
+  even while its last replies are opening. A discarded sealed call leaves
+  no pending id.
+- A failed reply or broadcast write is reported locally. Broadcasts skip
+  unavailable peers and continue to the others. Stream termination reports
+  a failed write through `error`. A worker releases a failed upload route
+  and answers `503` when the upstream write throws.
+- A failed worker heartbeat write closes the tab connection or RTC bridge.
+  A failed connection attempt leaves no handshake timer behind.
 - The link no longer keeps a table of plain inbound streams: test option
   `plainLimit` and `tracked.plain` are removed.
 - A `restore` that ends after the next connection started its own leaves

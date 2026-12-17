@@ -51,6 +51,8 @@ export interface ReadableOptions {
   cancel?: (readable: MetaReadable) => void | Promise<void>;
   // The stream counts against it until claim()
   quota?: StreamQuota;
+  // With a quota, terminate after this many ms without a claim or a chunk.
+  timeout?: number;
 }
 
 export class MetaReadable extends Emitter {
@@ -78,6 +80,7 @@ export class MetaReadable extends Emitter {
   pipe(writable: Writable): Writable;
   toBlob(type?: string): Promise<Blob>;
   close(): Promise<void>;
+  // A failed cancellation is reported through 'error'.
   terminate(): Promise<void>;
   read(): Promise<ArrayBufferView | null>;
   [Symbol.asyncIterator](): AsyncIterableIterator<ArrayBufferView>;
@@ -268,6 +271,7 @@ export class MetaWritable extends Emitter {
   drain(): Promise<void>;
   removeListener(event: EventName, listener: (data: unknown) => void): this;
   end(): void;
+  // A failed termination notice is reported through 'error'.
   terminate(): void;
 }
 
@@ -478,6 +482,18 @@ export class Metacom extends Emitter {
   // Ends the endpoint session at once, then closes the transport
   close(): void;
   load(...units: Array<string>): Promise<void>;
+  call(
+    unit: string,
+    name: string,
+    args?: unknown,
+    options?: CallOptions,
+  ): Promise<any>;
+  // Direct WebRTC only. Other transports throw TypeError.
+  register(
+    unit: string,
+    methods: Record<string, ProxyHandler>,
+    options?: HostlessRegisterOptions,
+  ): Unregister;
   getStream(id: string): MetaReadable;
   createStream(
     name: string,
@@ -521,7 +537,9 @@ export interface PacketProxy {
   binary(id: string, data: Uint8Array, sealed?: boolean): void;
 }
 
-export interface MetacomOptions {
+export interface MetacomOptions extends UnclaimedStreamOptions {
+  // Direct WebRTC only, per connection. Default 1024.
+  maxCalls?: number;
   rtc?: RtcOptions;
   bridge?: RtcBridgeOptions;
   transport?: string;
@@ -532,6 +550,7 @@ export interface MetacomOptions {
   restore?: (metacom: Metacom) => Promise<void>;
   worker?: ServiceWorker;
   container?: ServiceWorkerContainer;
+  // A failed heartbeat write drops the worker connection.
   pingInterval?: number;
   pongTimeout?: number;
   handshakeTimeout?: number;
@@ -539,8 +558,7 @@ export interface MetacomOptions {
   protection?: ProtectionPolicy;
 }
 
-export interface MetacomProxyOptions
-  extends MetacomOptions, UnclaimedStreamOptions {
+export interface MetacomProxyOptions extends MetacomOptions {
   ready?: () => Promise<void>;
   localStreams?: boolean;
   localIntrospection?: boolean;
@@ -574,7 +592,8 @@ export interface ProxyContext {
   // Protection of the port the call came from
   readonly protection: Protection;
   // Aborts with ECANCELED when the port cancels the call, with ECONNRESET
-  // when the port is detached or the router closes
+  // when the port is detached or the router closes. An RTC channel detaches
+  // before its last received records finish opening.
   signal: AbortSignal;
   // The call arrived sealed in the endpoint session of its port; false
   // from a local port
@@ -599,6 +618,9 @@ export interface HostlessRegisterOptions {
   protect?: boolean;
 }
 
+// Over WebRTC a thrown error without a numeric code, ETIMEOUT or EPROTECTION
+// gives the caller 500 Internal Server Error. The local 'error' listener
+// receives the original error. Local worker calls keep the message.
 export type ProxyHandler = (
   args: any,
   context: ProxyContext,
@@ -640,6 +662,7 @@ export class MetacomRouter extends Emitter {
     methods: Record<string, ProxyHandler>,
     options?: HostlessRegisterOptions,
   ): Unregister;
+  // A failed write is reported through 'error' and the other ports continue.
   broadcast(name: string, data?: unknown): void;
   attach(
     port: MessagePort,
@@ -656,6 +679,9 @@ export class MetacomRouter extends Emitter {
 
 export interface PeerOptions extends UnclaimedStreamOptions {
   rtc: RtcOptions | RtcOptions[];
+  // Concurrent incoming handlers per peer. Default 1024.
+  maxCalls?: number;
+  generateId?: () => string;
   callTimeout?: number;
   reconnectTimeout?: number;
   // Responder policy for every RTC peer
@@ -687,7 +713,13 @@ export type PeerPortHandler = (
   context: PeerPortContext,
 ) => unknown | Promise<unknown>;
 
-export type PeerCallOptions = CallOptions;
+export interface PeerTarget {
+  // Required when the RTC host was configured with an array of peers
+  peerId?: string;
+}
+
+export type PeerCallOptions = PeerTarget & CallOptions;
+export type PeerStreamOptions = PeerTarget & StreamProtection;
 
 export interface PeerProtectionEvent {
   peerId: string;
@@ -712,6 +744,7 @@ export class MetacomPeer extends Emitter {
   ): Unregister;
   open(): Promise<void>;
   close(): void;
+  // A failed write is reported through 'error' and the other peers continue.
   broadcast(name: string, data?: unknown): void;
   call(
     unit: string,
@@ -719,6 +752,14 @@ export class MetacomPeer extends Emitter {
     args?: unknown,
     options?: PeerCallOptions,
   ): Promise<any>;
+  // RTC only. Pass the stream id in the arguments of the call.
+  createStream(
+    name: string,
+    size: number,
+    options?: PeerStreamOptions,
+  ): MetaWritable;
+  createReadable(options?: PeerStreamOptions): MetaReadable;
+  getStream(id: string, options?: PeerTarget): MetaReadable;
   send(unit: string, event: string, data?: unknown): void;
   subscribe(unit: string, event: string, handler: (data: any) => void): void;
   unsubscribe(unit: string, event: string, handler: (data: any) => void): void;
@@ -750,6 +791,7 @@ export interface ClientInfo {
 }
 
 export interface RtcBridgeOwnerOptions extends RtcOptions {
+  // A failed heartbeat write closes the bridge.
   pingInterval?: number;
   pongTimeout?: number;
 }

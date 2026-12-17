@@ -133,6 +133,31 @@ test('Port: unknown unit and method', async () => {
   await right.close();
 });
 
+test('Port: a failed reply after a clone error is reported', async (t) => {
+  const { port1, port2 } = new MessageChannel();
+  const peer = new MetacomPeer({ port: port2 });
+  t.after(() => {
+    peer.close();
+    port1.close();
+  });
+  peer.register('test', { run: () => () => {} });
+  await peer.open();
+  const call = { type: 'call', id: '1', method: 'test/run' };
+  const reply = once(port1, 'message');
+  port1.postMessage(call);
+  const [packet] = await reply;
+  assert.match(packet.error.message, /clone/);
+  const failure = new Error('Port closed');
+  const post = t.mock.method(port2, 'postMessage', (packet) => {
+    structuredClone(packet);
+    throw failure;
+  });
+  const reported = peer.toPromise('error');
+  port1.postMessage(call);
+  assert.equal(await reported, failure);
+  assert.equal(post.mock.callCount(), 2);
+});
+
 test('Port: timeout ignores a late reply', async () => {
   const { left, right } = await openPair({ callTimeout: 1000 });
   right.register('slow', {

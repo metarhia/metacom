@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { setImmediate: settle } = require('node:timers/promises');
 const { MetacomRouter, Metacom, ClientTransport } = require('../metacom.js');
 const { RtcTarget } = require('./helpers/rtc.js');
 const { chunkEncode } = require('../lib/chunks-browser.js');
@@ -65,6 +66,78 @@ test('Router: only local ports can share an upstream', async (t) => {
   host.receive(peer, JSON.stringify(call));
   assert.equal(JSON.parse(peer.packets[0]).error.code, 503);
   assert.deepEqual(RouterTransport.last.sent, []);
+});
+
+test('Router: one failed port does not stop a broadcast', (t) => {
+  const router = new MetacomRouter();
+  t.after(() => router.close());
+  const broken = new RouterPort();
+  const good = new RouterPort();
+  const failure = new Error('Write failed');
+  broken.postMessage = () => {
+    throw failure;
+  };
+  const errors = [];
+  router.on('error', (error) => void errors.push(error));
+  router.attach(broken);
+  router.attach(good);
+  router.broadcast('test/tick', 42);
+  assert.equal(JSON.parse(good.packets[0]).data, 42);
+  assert.deepEqual(errors, [failure]);
+});
+
+test('Router: reports failed call and stream replies once', async (t) => {
+  const router = new MetacomRouter({ localStreams: true });
+  t.after(() => router.close());
+  const port = new RouterPort();
+  const failure = new Error('Write failed');
+  const post = t.mock.method(port, 'postMessage', () => {
+    throw failure;
+  });
+  const errors = [];
+  router.on('error', (error) => void errors.push(error));
+  router.attach(port);
+  router.register('test', { run: () => 42 });
+  const send = (packet) => router.receive(port, JSON.stringify(packet));
+  send({ type: 'call', id: '1', method: 'test/run' });
+  send({ type: 'stream', id: '2', name: 'file', size: 1 });
+  send({ type: 'stream', id: '2', status: 'end' });
+  await settle();
+  assert.equal(post.mock.callCount(), 2);
+  assert.deepEqual(errors, [failure, failure]);
+});
+
+test('Router: a failed upload write releases its route', async (t) => {
+  const transport = new RouterTransport('local');
+  const upstream = new Metacom('local', transport);
+  const router = new MetacomRouter({ upstream });
+  t.after(() => router.close());
+  const errors = [];
+  router.on('error', (error) => void errors.push(error));
+  await router.open();
+  const port = new RouterPort();
+  router.attach(port);
+  const init = JSON.stringify({
+    type: 'stream',
+    id: 'u',
+    name: 'file',
+    size: 1,
+  });
+  router.receive(port, init);
+  const failure = new Error('Write failed');
+  t.mock.method(
+    transport,
+    'write',
+    () => {
+      throw failure;
+    },
+    { times: 1 },
+  );
+  router.receive(port, chunkEncode('u', Uint8Array.of(1)));
+  assert.deepEqual(errors, [failure]);
+  assert.equal(JSON.parse(port.packets[0]).error.code, 503);
+  router.receive(port, init);
+  assert.equal(transport.sent.at(-1), init);
 });
 
 test('Router: colliding call IDs cannot steal callbacks', async (t) => {
