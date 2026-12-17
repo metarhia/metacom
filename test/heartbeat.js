@@ -33,7 +33,7 @@ const connect = async (t, answers) => {
   if (answers) client.on('ping', (payload) => client.sendFrame(0xa, payload));
   await new Promise((resolve) => void client.on('open', resolve));
   const socket = await accepted;
-  return { socket, state };
+  return { socket, state, client };
 };
 
 test('Heartbeat: a paused connection is not taken for dead', async (t) => {
@@ -52,5 +52,24 @@ test('Heartbeat: a dead peer is found after a pause', async (t) => {
   await delay(PING_MS * 6);
   assert.equal(state.closed, false);
   socket.resume();
+  await until(() => state.closed);
+});
+
+test('Heartbeat: pongs nobody asked for keep no peer alive', async (t) => {
+  const { state, client } = await connect(t, false);
+  const timer = setInterval(() => {
+    client.sendFrame(0xa, Buffer.from('unasked'));
+  }, PING_MS / 5);
+  t.after(() => clearInterval(timer));
+  await until(() => state.closed);
+});
+
+test('Heartbeat: a pong with another payload does not count', async (t) => {
+  const { state, client } = await connect(t, false);
+  client.on('ping', (payload) => {
+    const other = Buffer.from(payload);
+    other[0] ^= 1;
+    client.sendFrame(0xa, other);
+  });
   await until(() => state.closed);
 });

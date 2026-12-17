@@ -466,3 +466,51 @@ test('Client / HTTP rejects call on failed request', async (t) => {
   await assert.rejects(gateway.load('test'), { code: 502 });
   assert.ok(Date.now() - start < options.callTimeout);
 });
+
+test('Client / a late restore leaves the queue to the next', async (t) => {
+  const { startServer } = require('./helpers/server.js');
+  const { until } = require('./helpers/until.js');
+  const { server, port } = await startServer(t);
+  const sockets = [];
+  server.httpServer.on('upgrade', (req, socket) => sockets.push(socket));
+  const signedIn = new WeakSet();
+  const order = [];
+  server.register('auth', {
+    restore: (args, context) => void signedIn.add(context.client),
+  });
+  server.register('data', {
+    list: (args, context) => void order.push(signedIn.has(context.client)),
+  });
+  // Each run signs in, then holds until the test lets it end
+  const runs = [];
+  const restore = async (metacom) => {
+    const run = { gate: Promise.withResolvers(), held: false, done: false };
+    runs.push(run);
+    try {
+      await metacom.load('auth');
+      await metacom.api.auth.restore();
+      run.held = true;
+      await run.gate.promise;
+    } finally {
+      run.done = true;
+    }
+  };
+  const url = `ws://127.0.0.1:${port}/`;
+  const options = { reconnectTimeout: 10, queueSize: 10, restore };
+  const client = Metacom.create(url, options);
+  client.on('error', () => {});
+  t.after(() => client.close());
+  await client.open();
+  await until(() => runs[0]?.held);
+  sockets[0].destroy();
+  await until(() => runs[1]?.held);
+  const call = { type: 'call', id: 'q', method: 'data/list', args: {} };
+  assert.equal(client.deliver(JSON.stringify(call), 0, 'q'), true);
+  runs[0].gate.resolve();
+  await until(() => runs[0].done);
+  await timers.setImmediate();
+  assert.equal(client.queued('q'), true, 'the first run ended late');
+  runs[1].gate.resolve();
+  await until(() => order.length === 1);
+  assert.deepEqual(order, [true]);
+});

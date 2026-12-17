@@ -7,7 +7,7 @@ import {
 } from 'node:http';
 import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import { Server as HttpsServer } from 'node:https';
-import { Socket } from 'node:net';
+import { BlockList, Socket } from 'node:net';
 import type { SecureContext } from 'node:tls';
 import { Writable } from 'node:stream';
 import { Emitter } from 'metautil';
@@ -26,8 +26,31 @@ export interface CallOptions {
   timeout?: number;
 }
 
+// Inbound streams of one peer that no handler claimed yet: how many are
+// open and how many bytes they hold, each its id, its name and 256 bytes
+// besides its chunks. A new one past either bound is refused with 429, a
+// chunk past maxBytes fails its stream
+export class StreamQuota {
+  streams: number;
+  bytes: number;
+  maxStreams: number;
+  maxBytes: number;
+  // Defaults: 4096 streams and 64 MiB
+  constructor(options?: UnclaimedStreamOptions);
+  readonly isFull: boolean;
+}
+
+export interface UnclaimedStreamOptions {
+  maxUnclaimedStreams?: number;
+  maxUnclaimedBytes?: number;
+}
+
 export interface ReadableOptions {
   highWaterMark?: number;
+  // Called by terminate()
+  cancel?: (readable: MetaReadable) => void | Promise<void>;
+  // The stream counts against it until claim()
+  quota?: StreamQuota;
 }
 
 export class MetaReadable extends Emitter {
@@ -39,12 +62,17 @@ export class MetaReadable extends Emitter {
   status: string;
   bytesRead: number;
   highWaterMark: number;
+  // A handler took the stream with getStream()
+  readonly claimed: boolean;
+  // Chunks that wait for the reader to take what is queued
+  readonly waiting: number;
   constructor(
     id: string,
     name: string,
     size: number,
     options?: ReadableOptions,
   );
+  claim(): void;
   push(data: ArrayBufferView): Promise<ArrayBufferView>;
   finalize(writable: Writable): Promise<void>;
   pipe(writable: Writable): Writable;
@@ -274,6 +302,8 @@ export interface TransportAttachOptions {
   maxMessageSize?: number;
   path?: string;
   verifyClient?: (info: { req: IncomingMessage }) => boolean;
+  // Built from the trustedProxies option of Server, null when it is empty
+  trustedProxies?: BlockList | null;
 }
 
 export function registerTransport(
@@ -509,7 +539,8 @@ export interface MetacomOptions {
   protection?: ProtectionPolicy;
 }
 
-export interface MetacomProxyOptions extends MetacomOptions {
+export interface MetacomProxyOptions
+  extends MetacomOptions, UnclaimedStreamOptions {
   ready?: () => Promise<void>;
   localStreams?: boolean;
   localIntrospection?: boolean;
@@ -620,7 +651,7 @@ export class MetacomRouter extends Emitter {
   receive(port: MessagePort, data: unknown): void;
 }
 
-export interface PeerOptions {
+export interface PeerOptions extends UnclaimedStreamOptions {
   rtc: RtcOptions | RtcOptions[];
   callTimeout?: number;
   reconnectTimeout?: number;
@@ -734,6 +765,7 @@ export class MetacomRtcBridge {
 }
 
 export class ServerTransport extends Emitter {
+  // Address of the visitor, see the trustedProxies option of Server
   source: string;
   constructor(source: string);
   close(): void;
@@ -780,7 +812,11 @@ export class ServerWsTransport extends ServerTransport {
   static capabilities: TransportCapabilities;
   readonly peer: WebSocketPeerInfo;
   connection: Connection;
-  constructor(req: IncomingMessage, connection: Connection);
+  constructor(
+    req: IncomingMessage,
+    connection: Connection,
+    options?: Pick<TransportOptions, 'trustedProxies'>,
+  );
   write(data: string | Buffer): boolean;
   pause(): void;
   resume(): void;
@@ -836,7 +872,7 @@ export interface ServerRequest {
   res: ServerResponse;
 }
 
-export interface Options {
+export interface Options extends UnclaimedStreamOptions {
   host: string;
   port: number;
   kind?: 'server' | 'balancer';
@@ -858,17 +894,27 @@ export interface Options {
   maxMessageSize?: number;
   // Responder policy for every client
   protection?: ProtectionPolicy;
+  // Addresses and subnets of HTTP proxies, such as '10.0.0.1', '10.0.0.0/8'
+  // or 'fd00::/8'. Only on a connection from one of them client.source is
+  // read from X-Forwarded-For. Empty by default, an invalid entry throws
+  trustedProxies?: string[];
+  // Bytes waiting to be sent to a client above which its connection is no
+  // longer read, 16 MiB by default
+  maxUnsentBytes?: number;
 }
 
 export interface ErrorOptions {
   id?: string;
   error?: Error;
+  // The error is logged, the reply carries the status text of the code
+  hidden?: boolean;
 }
 
 export interface TransportOptions {
   headers?: Record<string, string>;
   maxBodySize?: number;
   generateId?: () => string;
+  trustedProxies?: BlockList | null;
 }
 
 export interface Auth {
@@ -884,6 +930,8 @@ export interface Auth {
 export type EventName = PropertyKey;
 
 export class Client extends Emitter {
+  // Address of the visitor: the TCP peer, or behind a trusted proxy the
+  // address it forwarded. connection.remoteAddress stays the TCP peer
   source: string;
   readonly connection: WebSocketPeerInfo | null;
   // Facts about the link of this client, fixed for the connection
@@ -900,7 +948,13 @@ export class Client extends Emitter {
   constructor(
     transport: ServerTransport,
     context: ApplicationContext,
-    options?: { generateId?: () => string },
+    options?: Pick<
+      Options,
+      | 'generateId'
+      | 'maxUnsentBytes'
+      | 'maxUnclaimedStreams'
+      | 'maxUnclaimedBytes'
+    >,
   );
   error(code: number, options?: ErrorOptions): void;
   // Answers a call that needed an endpoint session with EPROTECTION
@@ -919,16 +973,28 @@ export class Client extends Emitter {
   selects(name: string): boolean;
   // Whether a stream of this client travels sealed
   protects(id: string): boolean;
+  // Inbound streams of this client that no handler claimed yet
+  readonly quota: StreamQuota;
+  // Claims an inbound stream
   getStream(id: string): MetaReadable | MetaWritable;
+  // Gives a chunk to an inbound stream; while a claimed reader can not take
+  // it the connection is not read. A reader that takes nothing for 30 s
+  // fails the stream
+  push(stream: MetaReadable, payload: Uint8Array): Promise<unknown>;
   createStream(
     name: string,
     size: number,
     id?: string,
     options?: StreamProtection,
   ): MetaWritable;
+  // A session stays in memory while a client holds it
   initializeSession(token: string, data?: object): boolean;
+  // Ends the session for every client: none restores it any more
   finalizeSession(): boolean;
+  // Also sets the token cookie over HTTP: host-only, HttpOnly,
+  // SameSite=Lax, Secure over TLS, ending with the browser session
   startSession(token: string, data?: object): boolean;
+  // A session another client of this process holds
   restoreSession(token: string): boolean;
   // Ends the endpoint session at once, then closes the transport
   close(): void;
@@ -1242,7 +1308,7 @@ export declare function checkControl(frame: Frame): Result<boolean>;
 export declare function checkData(frame: Frame): Result<boolean>;
 
 export declare class Connection extends EventEmitter {
-  constructor(socket: Socket, head: Buffer, options?: ConnectionOptions);
+  constructor(socket: Socket, head: Buffer | null, options?: ConnectionOptions);
 
   send(data: string | ArrayBufferView): boolean;
   sendText(message: string): boolean;

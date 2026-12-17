@@ -2,7 +2,10 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { setTimeout: delay } = require('node:timers/promises');
+const {
+  setTimeout: delay,
+  setImmediate: settle,
+} = require('node:timers/promises');
 const { Metacom, MetacomPeer } = require('../metacom.js');
 const { watcher } = require('./helpers/watcher.js');
 const { RtcMockPeer, rtcSignals, rtcOptions } = require('./helpers/rtc.js');
@@ -180,4 +183,143 @@ test('Peer: RTC caller close aborts the host handler', async (t) => {
   await assert.rejects(call, { code: 'ECONNRESET' });
   await delay(50);
   assert.equal(seen.reasons[0].code, 'ECONNRESET');
+});
+
+test('Peer: a broadcast passes a peer that broke its session', async (t) => {
+  const { ClientRtcTransport } = require('../lib/client.js');
+  const signaling = rtcSignals();
+  const peers = ['broken', 'good'];
+  const host = new MetacomPeer({
+    rtc: peers.map((peerId) => ({
+      ...rtcOptions(signaling, 'answerer'),
+      peerId,
+    })),
+  });
+  host.on('error', () => {});
+  host.register('test', { echo: (args) => args });
+  const created = t.mock.method(RtcMockPeer.prototype, 'createDataChannel');
+  const broken = new ClientRtcTransport('host');
+  const good = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: { ...rtcOptions(signaling), localId: 'good' },
+  });
+  good.on('error', () => {});
+  t.after(() => {
+    broken.close();
+    good.close();
+    host.close();
+  });
+  await host.open();
+  await broken.open({ rtc: { ...rtcOptions(signaling), localId: 'broken' } });
+  await good.open();
+  await good.load('test');
+  let ticks = 0;
+  good.api.test.on('tick', () => void ticks++);
+  // The host can not write to the broken peer any more
+  const ownChannel = created.mock.calls[0].result;
+  const hostChannel = ownChannel.other;
+  Object.defineProperty(hostChannel, 'bufferedAmount', { value: 1e9 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const junk = 'x'.repeat(200_000);
+  broken.write(JSON.stringify({ type: 'metacom:hello', junk }));
+  await settle();
+  assert.equal(host.protection('broken').endpoint.state, 'failed');
+  for (let i = 0; i < 3; i++) host.broadcast('test/tick', i);
+  await settle();
+  assert.equal(ticks, 3);
+  assert.equal(hostChannel.readyState, 'open', 'the alert may still leave');
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.equal(hostChannel.readyState, 'closed');
+});
+
+test('Peer: a returned Error fails the call in an RTC host', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const coded = (message, code) => Object.assign(new Error(message), { code });
+  host.register('test', {
+    refuse: () => coded('Not allowed', 403),
+    plain: () => new Error('Returned'),
+    slow: () => {
+      throw coded('Too slow', 'ETIMEOUT');
+    },
+  });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const { refuse, plain, slow } = client.api.test;
+  await assert.rejects(refuse(), { message: 'Not allowed', code: 403 });
+  await assert.rejects(plain(), { message: 'Returned', code: 500 });
+  await assert.rejects(slow(), { message: 'Too slow', code: 408 });
+});
+
+// RTC host and one client with the given bounds of unclaimed streams
+const startBounded = async (t, options) => {
+  const signaling = rtcSignals();
+  const rtc = rtcOptions(signaling, 'answerer');
+  const host = new MetacomPeer({ rtc, ...options });
+  host.on('error', () => {});
+  host.register('test', {
+    read: async ({ id }, context) => {
+      const blob = await context.getStream(id).toBlob();
+      return blob.size;
+    },
+  });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  client.on('error', () => {});
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  await Promise.all([host.open(), client.open()]);
+  await client.load('test');
+  const refusals = [];
+  const open = (size) => {
+    const writable = client.createStream('f', size);
+    writable.on('error', (error) => refusals.push([writable.id, error.code]));
+    return writable;
+  };
+  return { client, open, refusals };
+};
+
+test('Peer: an RTC host bounds the count of unclaimed streams', async (t) => {
+  const { until } = require('./helpers/until.js');
+  const bounds = { maxUnclaimedStreams: 2 };
+  const { client, open, refusals } = await startBounded(t, bounds);
+  const first = open(2);
+  open(2);
+  const third = open(2);
+  await until(() => refusals.length === 1);
+  assert.deepEqual(refusals, [[third.id, 429]]);
+  const reading = client.api.test.read({ id: first.id });
+  await first.write(new Uint8Array([1, 2]));
+  await first.end();
+  assert.equal(await reading, 2);
+  open(2);
+  const fifth = open(2);
+  await until(() => refusals.length === 2);
+  assert.deepEqual(refusals[1], [fifth.id, 429]);
+});
+
+test('Peer: an RTC host bounds the bytes of unclaimed streams', async (t) => {
+  const { until } = require('./helpers/until.js');
+  const bounds = { maxUnclaimedBytes: 1000 };
+  const { open, refusals } = await startBounded(t, bounds);
+  const first = open(2000);
+  await first.write(new Uint8Array(600));
+  // 293 for each stream besides its chunks: past the bound with the second
+  open(2000);
+  const third = open(2000);
+  await until(() => refusals.length === 1);
+  assert.deepEqual(refusals, [[third.id, 429]]);
 });

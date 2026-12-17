@@ -2,6 +2,54 @@
 
 ## [Unreleased][unreleased]
 
+- `Server` option `trustedProxies` lists addresses and subnets of HTTP
+  proxies. On a connection from one of them `client.source` is the last
+  address in `X-Forwarded-For` that is not a trusted proxy, over HTTP and
+  for the WebSocket upgrade. Other connections ignore the header, and the
+  peer's `remoteAddress` stays the TCP address. The list is empty by
+  default. An invalid entry throws when the server is created.
+- A thrown error without a numeric `code`, `ETIMEOUT` or `EPROTECTION` is
+  answered `500` with the status text over HTTP and WebSocket, `503` from
+  `proc.enter()`, and its stack is logged. `client.error` takes `hidden`
+  for that. A returned `Error` without a code is answered `500`.
+- A worker and an RTC host answer a returned `Error` as a failed call, as
+  `Server` and a port do, and a thrown `ETIMEOUT` with `408`.
+- What a packet handler of `Server` throws is logged, the process goes on.
+  Frames that come with the WebSocket upgrade request are read once the
+  connection has its listeners. A malformed packet is answered with its id
+  when that is a string.
+- Options `maxUnclaimedStreams` (4096) and `maxUnclaimedBytes` (64 MiB) of
+  `Server`, `MetacomProxy`, `MetacomRouter` and `MetacomPeer` bound the
+  inbound streams of a connection or port that no handler took with
+  `getStream`; a stream past them is answered `429`. `StreamQuota` and
+  `MetaReadable` `claim()`, `claimed` and `waiting` carry it.
+  `client.getStream` claims a stream. While a claimed reader is behind, the
+  server stops reading its WebSocket; a reader that takes nothing for
+  30 seconds fails its stream.
+- Option `maxUnsentBytes` (16 MiB) of `Server`: above it a connection is
+  not read until a quarter of it is left, and closed with alert `limit`
+  once it takes nothing for 30 seconds. The WebSocket heartbeat counts
+  only a pong that echoes the random payload of its ping.
+- A WebSocket message counts 256 bytes for each fragment against
+  `maxMessageSize`, and empty fragments are not kept.
+- `Listener.listen()` starts the `headersTimeout` and `requestTimeout`
+  checks of the HTTP servers behind it.
+- A failed link closes its transport after one second when the peer does
+  not read the alert. An RTC host writes to a peer through its link only,
+  so a held or failed peer no longer stops a broadcast to the others.
+- The link no longer keeps a table of plain inbound streams: test option
+  `plainLimit` and `tracked.plain` are removed.
+- A `restore` that ends after the next connection started its own leaves
+  the queue of calls alone.
+- With `localStreams` a call that goes to the server takes the held inits
+  of the streams it names before it.
+- A session stays in memory while a client holds it and `finalizeSession`
+  ends it for all. The session cookie is host-only, `HttpOnly`,
+  `SameSite=Lax`, `Secure` over TLS and ends with the browser session.
+- The RTC bridge bounds its queue by bytes, counting 256 for each packet,
+  instead of 1024 packets, and a packet past it closes the bridge. A
+  failed RTC attempt closes the connection only while it is the current one.
+- Queues of the link take from their head in constant time.
 - Breaking change for RTC hosts. `MetacomPeer` serves registered methods
   locally and rejects `upstream` and top-level `url`.
   Only local ports may share an upstream through `MetacomRouter`.

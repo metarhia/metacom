@@ -224,3 +224,59 @@ test('MetaReadable', async (t) => {
     assert.deepStrictEqual(Buffer.concat(chunks), data);
   });
 });
+
+test('StreamQuota: a stream counts until claimed or finished', async () => {
+  const { StreamQuota } = require('../lib/streams.js');
+  const quota = new StreamQuota({ maxUnclaimedStreams: 2 });
+  assert.strictEqual(quota.maxBytes, 64 * 1024 * 1024);
+  const first = new MetaReadable('a', 'f', 10, { quota });
+  const second = new MetaReadable('bb', 'f', 10, { quota });
+  assert.strictEqual(quota.streams, 2);
+  assert.strictEqual(quota.isFull, true);
+  // Id, name and 256 bytes for each
+  assert.strictEqual(quota.bytes, 1 + 1 + 256 + 2 + 1 + 256);
+  await first.push(new Uint8Array(4));
+  assert.strictEqual(quota.bytes, 1 + 1 + 256 + 4 + 2 + 1 + 256);
+  first.claim();
+  assert.strictEqual(first.claimed, true);
+  assert.strictEqual(quota.streams, 1);
+  assert.strictEqual(quota.bytes, 2 + 1 + 256);
+  await first.push(new Uint8Array(4));
+  assert.strictEqual(quota.bytes, 2 + 1 + 256, 'claimed bytes not counted');
+  second.abort();
+  assert.deepStrictEqual([quota.streams, quota.bytes], [0, 0]);
+  first.claim();
+  assert.deepStrictEqual([quota.streams, quota.bytes], [0, 0]);
+});
+
+test('StreamQuota: bytes of unclaimed streams have one bound', async () => {
+  const { StreamQuota } = require('../lib/streams.js');
+  const quota = new StreamQuota({ maxUnclaimedBytes: 1000 });
+  const first = new MetaReadable('a', 'f', 2000, { quota });
+  const second = new MetaReadable('b', 'f', 2000, { quota });
+  await first.push(new Uint8Array(400));
+  await assert.rejects(second.push(new Uint8Array(300)), {
+    message: 'Stream overflow occurred',
+  });
+  await second.push(new Uint8Array(30));
+  assert.strictEqual(quota.isFull, false);
+  await first.push(new Uint8Array(30));
+  assert.strictEqual(quota.bytes, 2 * 258 + 460);
+  const third = new MetaReadable('c', 'f', 2000, { quota });
+  assert.strictEqual(quota.isFull, true, 'past the bytes no stream more');
+  third.abort();
+  first.claim();
+  assert.strictEqual(quota.isFull, false);
+});
+
+test('MetaReadable: waiting counts chunks over highWaterMark', async () => {
+  const stream = new MetaReadable('id', 'name', 10, { highWaterMark: 1 });
+  await stream.push(new Uint8Array(1));
+  await stream.push(new Uint8Array(1));
+  const third = stream.push(new Uint8Array(1));
+  assert.strictEqual(stream.waiting, 1);
+  await stream.read();
+  await third;
+  assert.strictEqual(stream.waiting, 0);
+  assert.strictEqual(stream.bytesRead, 1);
+});

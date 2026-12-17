@@ -82,8 +82,8 @@ const connect = (initiator, responder, options = {}) => {
   const { recordLimit, serverLimit = recordLimit } = options;
   const clientChannel = channelOf(client, server);
   const serverChannel = channelOf(server, client);
-  const { readerLimit, plainLimit } = options;
-  const serverLimits = { recordLimit: serverLimit, readerLimit, plainLimit };
+  const { readerLimit } = options;
+  const serverLimits = { recordLimit: serverLimit, readerLimit };
   client.link = new ProtectedLink(clientPolicy, clientChannel, { recordLimit });
   server.link = new ProtectedLink(serverPolicy, serverChannel, serverLimits);
   return {
@@ -596,7 +596,6 @@ test('Link: a plain init held for a stream expected protected', async () => {
   assert.ok(server.delivered.every(({ sealed }) => sealed));
   server.link.release('r');
   assert.equal(server.link.tracked.streams, 0);
-  assert.equal(server.link.tracked.plain, 0);
   client.link.write(chunkEncode('r', new Uint8Array([2])));
   const echo = call('after');
   client.link.write(echo);
@@ -604,12 +603,12 @@ test('Link: a plain init held for a stream expected protected', async () => {
   assert.equal(server.delivered[3].packet.id, 'after');
 });
 
-test('Link: past the plain bound the oldest stream is forgotten', async () => {
-  const pair = await setup({}, {}, { plainLimit: 4 });
+test('Link: chunks of plain streams stay plain, whatever bytes', async () => {
+  const pair = await setup();
   const { client, server } = pair;
   await until(() => client.link.endpoint.state === 'established');
   for (let i = 0; i < 5; i++) client.link.write(streamPacket(`p${i}`));
-  // Record-shaped bytes stay plain for a forgotten stream too
+  // Record-shaped bytes of a plain stream stay plain
   const marked = new Uint8Array(32).fill(1);
   client.link.write(chunkEncode('p0', marked));
   client.link.write(chunkEncode('p4', marked));
@@ -625,11 +624,10 @@ test('Link: past the plain bound the oldest stream is forgotten', async () => {
   assert.ok(server.delivered.every(({ sealed }) => !sealed));
   assert.equal(client.delivered.length, 0, 'nothing refused');
   assert.equal(server.link.endpoint.state, 'established');
-  assert.equal(server.link.tracked.plain, 4);
 });
 
 test('Link: streams this side terminates leave the tables', async () => {
-  const pair = await setup({}, {}, { plainLimit: 4, readerLimit: 4 });
+  const pair = await setup({}, {}, { readerLimit: 4 });
   const { client, server } = pair;
   await until(() => client.link.endpoint.state === 'established');
   // More than the bounds, each terminated by this side as it comes
@@ -646,7 +644,6 @@ test('Link: streams this side terminates leave the tables', async () => {
     calls: 0,
     streams: 0,
     ended: ids.length,
-    plain: 0,
   });
   client.link.write(chunkEncode('sa', new Uint8Array([1])));
   client.link.write(streamPacket('honest'));
@@ -767,4 +764,35 @@ test('Link: a sealed chunk is not copied as plain first', async () => {
   plain.client.link.write(chunkEncode('p', new Uint8Array([1])));
   await until(() => plain.server.delivered.length === 1);
   assert.equal(wireCopies.count, before + 1);
+});
+
+test('Link: plain chunks behind records keep order, stay plain', async () => {
+  const pair = await setup();
+  const { client, server } = pair;
+  await until(() => client.link.endpoint.state === 'established');
+  const held = [];
+  client.tap = (data) => {
+    held.push(data);
+    return null;
+  };
+  // Starting with the byte of a record
+  const marked = new Uint8Array(32).fill(1);
+  client.link.write(call('s1'));
+  client.link.write(streamPacket('p'));
+  client.link.write(call('s2'));
+  client.link.write(chunkEncode('p', marked));
+  client.link.write(chunkEncode('unknown', marked));
+  client.link.write(call('s3'));
+  await until(() => held.length === 6);
+  for (const data of held) server.link.receive(data);
+  await until(() => server.delivered.length === 6);
+  const kinds = server.delivered.map(({ packet, data }) => {
+    if (packet) return packet.id;
+    return chunkDecode(data).id;
+  });
+  assert.deepEqual(kinds, ['s1', 'p', 's2', 'p', 'unknown', 's3']);
+  const sealed = server.delivered.map((item) => item.sealed);
+  assert.deepEqual(sealed, [true, false, true, false, false, true]);
+  assert.deepEqual(chunkDecode(server.delivered[3].data).payload, marked);
+  assert.equal(server.link.endpoint.state, 'established');
 });

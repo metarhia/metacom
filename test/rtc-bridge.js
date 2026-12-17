@@ -454,3 +454,89 @@ test('RTC bridge: owner facts never make WebRTC local', async (t) => {
   assert.notEqual(upstream.ordinary, 'local');
   assert.notEqual(upstream.selected, 'local');
 });
+
+// Host, owner tab and worker client of one bridge
+const startBridge = async (t, methods) => {
+  const { worker } = bridgeWorker(t);
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  host.on('error', () => {});
+  host.register('test', methods);
+  const client = Metacom.create('bridge:host', {
+    transport: 'rtc-bridge',
+    callTimeout: 5000,
+    bridge: { peerId: 'host', authorize: () => true },
+  });
+  client.on('error', () => {});
+  const opening = client.open();
+  await host.open();
+  const owner = MetacomRtcBridge.attach(worker, rtcOptions(signaling));
+  t.after(() => {
+    client.close();
+    owner.close();
+    host.close();
+  });
+  await owner.ready;
+  await opening;
+  await client.load('test');
+  return { client, owner };
+};
+
+test('RTC bridge: a burst of events reaches the worker', async (t) => {
+  const count = 2000;
+  const { client } = await startBridge(t, {
+    burst: (args, context) => {
+      for (let i = 0; i < count; i++) context.emit('test/tick', i);
+      return count;
+    },
+  });
+  const ticks = [];
+  client.api.test.on('tick', (i) => void ticks.push(i));
+  assert.equal(await client.api.test.burst(), count);
+  await until(() => ticks.length === count);
+  assert.deepEqual(
+    ticks,
+    Array.from({ length: count }, (_, i) => i),
+  );
+});
+
+test('RTC bridge: more than the owner can queue closes it', async (t) => {
+  const big = 'x'.repeat(1024 * 1024);
+  const { client, owner } = await startBridge(t, {
+    flood: (args, context) => {
+      for (let i = 0; i < 40; i++) context.emit('test/big', big);
+    },
+  });
+  const closing = t.mock.method(owner, 'close');
+  const flooding = client.api.test.flood();
+  flooding.catch(() => {});
+  await until(() => owner.closed && !client.active);
+  await assert.rejects(flooding, { code: 'ECONNRESET' });
+  const reason = closing.mock.calls[0].arguments[0];
+  assert.equal(reason.message, 'RTC bridge queue limit exceeded');
+});
+
+test('RTC: open after close while connecting', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  host.on('error', () => {});
+  host.register('test', { echo: (args) => args });
+  const client = Metacom.create('rtc:host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  client.on('error', () => {});
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  const first = client.open();
+  first.catch(() => {});
+  client.close();
+  const second = client.open();
+  await host.open();
+  await second;
+  await client.load('test');
+  assert.equal(await client.api.test.echo(5), 5);
+  assert.equal(client.active, true);
+});

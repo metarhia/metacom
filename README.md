@@ -135,6 +135,59 @@ A cancel packet posted to the HTTP `/api` is answered `400`: a request is one
 call and has nothing to cancel.
 `client.createContext(signal)` is the host side of it.
 
+### Errors
+
+A handler that returns an `Error` fails the call with its `message` and
+`code` (`500` when absent). A thrown error keeps its text when it has a
+numeric `code`, or `ETIMEOUT` (answered `408`) or `EPROTECTION`. Any other
+thrown error may describe the server, so its stack goes to the log and the
+call is answered `500` with the status text `Internal Server Error`, over
+HTTP and WebSocket alike; one thrown by `proc.enter()` is answered `503`
+with `Service Unavailable`. Give an error a numeric `code` for a text the
+caller should see. Calls to a worker (`MetacomProxy`), to an RTC host of
+`MetacomPeer` and over a `MetacomPeer` port keep the text of any error.
+The first two map codes as `Server` does, a port passes any code.
+
+### Sessions
+
+`client.startSession(token, data)` keeps a session in the memory of the
+process and, over HTTP, sets the `token` cookie: `Path=/`, `HttpOnly`,
+`SameSite=Lax`, `Secure` over TLS, without `Domain`, so it goes to this
+host only, and without `Expires`, so it ends with the browser session.
+`client.restoreSession(token)` attaches a session that another client of
+the process holds. A session stays in memory while a client holds it; the
+last one that closes or starts another session lets it go, and
+`finalizeSession()` ends it for every client. An HTTP request is one
+client, so a session it starts ends with its response unless a WebSocket
+client holds it. Keep sessions that outlive connections in the
+application, for example in its database.
+
+### Limits of a connection
+
+- A reply waits in memory while the socket is full. Above `maxUnsentBytes`
+  (16 MiB by default) the server stops reading that connection, so it
+  sends no more calls, and reads again below a quarter of it. A connection
+  above the mark that takes nothing for 30 seconds, no queued reply and no
+  drain of its socket, is closed with alert `limit`; a slow client that
+  keeps reading stays. Progress within one write is not seen, so a single
+  reply the client needs more than 30 seconds to read counts as none.
+- The WebSocket heartbeat pings every 10 seconds with a random payload and
+  closes a connection that has not echoed the last one by the next ping.
+- A stream that a client opened and no handler took with `getStream` is
+  unclaimed. A connection holds at most `maxUnclaimedStreams` (4096) of
+  them, together at most `maxUnclaimedBytes` (64 MiB), each counting its
+  id, its name and 256 bytes besides its chunks. A stream past either
+  bound is answered `429`, a chunk past the bytes fails its stream with
+  `400`. A stream may still arrive before the call that reads it.
+- While a claimed stream has more chunks than its reader took (its
+  `highWaterMark`, 32 chunks), the server stops reading the connection,
+  so other calls of the connection wait as well. A stream whose reader
+  takes nothing for 30 seconds fails with `400`; a slow reader that keeps
+  taking chunks does not, however many wait. At most 64 MiB of one stream
+  waits for its reader.
+- A WebSocket message counts 256 bytes for each of its fragments against
+  `maxMessageSize`.
+
 ### Sending replies before shutdown
 
 Stop admitting calls in the host, then `await server.drain(remainingMs)`
@@ -147,6 +200,49 @@ The result is `true` on completion or `false` when the budget expires
 (default 5000 ms). A zero budget allows only an immediate check. Expiry
 leaves calls and connections alone. Calling `close()` directly can discard
 unsent replies.
+
+### Behind an HTTP proxy
+
+`client.source` is the address of the visitor, used in logs and by hosts
+for limits by address. By default it is the address of the TCP connection,
+so behind a proxy such as nginx every visitor has the proxy's address.
+List the proxies in `trustedProxies`: addresses and subnets in CIDR
+notation, IPv4 or IPv6.
+
+```js
+const server = new Server(application, {
+  host,
+  port,
+  protocol: 'http',
+  trustedProxies: ['127.0.0.1', '10.0.0.0/8', 'fd00::/8'],
+});
+```
+
+- `X-Forwarded-For` is read only when the TCP connection comes from a
+  listed address. From any other address the header is ignored, so a
+  visitor cannot choose its own `source`.
+- Each proxy appends the address it received the request from. Metacom
+  walks the list from its end and takes the first address that is not a
+  trusted proxy. Entries the visitor wrote stay to the left of it. When
+  every entry is a trusted proxy, the leftmost is taken.
+- Several `X-Forwarded-For` headers count as one list in their order.
+  Entries may carry a port, as in `203.0.113.7:4711` or `[2001:db8::7]:443`.
+  The port is dropped. A malformed entry, such as `unknown`, stops the walk:
+  `source` is then the trusted proxy that wrote it.
+- An IPv4-mapped IPv6 address, such as `::ffff:10.0.0.1`, matches an IPv4
+  entry and the other way round.
+- The same rules apply to HTTP requests and to the WebSocket upgrade.
+  `client.connection.remoteAddress` of a WebSocket client and the hop in
+  `client.protection` keep the address of the TCP connection. The
+  `Forwarded` header is not read.
+- The list is checked when the `Server` is created. An entry with a port,
+  a zone, a prefix out of range or any other text throws a `TypeError`.
+  The default is an empty list, which trusts no proxy.
+
+The proxy must append the address it sees or replace the header with it.
+A proxy that passes the visitor's header on unchanged lets the visitor
+choose `source`. For nginx use
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
 
 ## Listener
 
@@ -171,6 +267,12 @@ const listener = new Listener({
 });
 await listener.listen();
 ```
+
+An HTTP server behind `Listener` does not listen itself. `listen()` starts
+its `headersTimeout` and `requestTimeout` checks as `server.listen()` would,
+so a request that takes longer than `requestTimeout` (300 seconds by
+default in Node.js) is answered `408`. Raise it on the server where longer
+uploads are valid.
 
 ## Streams over Websocket
 
@@ -454,10 +556,12 @@ its state. The runnable example contains both sides of this setup.
 
 The owner holds the peer connection. The bridge uses generation and worker
 instance IDs, heartbeats, bounded message-port queues, and credits that are
-acknowledged after downstream drain. Its fixed bounds are 16 MiB per packet,
-32 MiB queued per direction, and 1024 queued packets. Worker `bridge` options
-and owner RTC options support `handshakeTimeout`, `pingInterval`, and
-`pongTimeout`; bridge defaults are 15 seconds, 1 second, and 5 seconds.
+acknowledged after downstream drain. Its fixed bounds are 16 MiB per packet
+and 32 MiB queued per direction, each packet counted with 256 bytes more. A
+packet of the owner's connection past them closes the bridge. Worker
+`bridge` options and owner RTC options support `handshakeTimeout`,
+`pingInterval`, and `pongTimeout`; bridge defaults are 15 seconds, 1
+second, and 5 seconds.
 
 The owner reports its WebRTC hop to the worker (kind `facts`, bridge version
 2), so the worker connection and its tabs describe `rtc-bridge` followed by
@@ -541,15 +645,28 @@ metacom.on('status', ({ connected }) => {
 
 Proxy options, all optional:
 
-| Option             | Default                 | Description                    |
-| ------------------ | ----------------------- | ------------------------------ |
-| `url`              | `ws(s)://<worker host>` | Server url, `ws` or `http`     |
-| `callTimeout`      | `7000`                  | Route lifetime for a call, ms  |
-| `reconnectTimeout` | `2000`                  | Delay between connect attempts |
-| `queueSize`        | `1000`                  | Calls kept while offline       |
-| `restore`          |                         | `async (server) => {}` hook    |
-| `generateId`       | `generateUUID`          | Id generator for worker calls  |
-| `sweepInterval`    | `10000`                 | Cleanup period, ms             |
+| Option                | Default                 | Description                    |
+| --------------------- | ----------------------- | ------------------------------ |
+| `url`                 | `ws(s)://<worker host>` | Server url, `ws` or `http`     |
+| `callTimeout`         | `7000`                  | Route lifetime for a call, ms  |
+| `reconnectTimeout`    | `2000`                  | Delay between connect attempts |
+| `queueSize`           | `1000`                  | Calls kept while offline       |
+| `restore`             |                         | `async (server) => {}` hook    |
+| `generateId`          | `generateUUID`          | Id generator for worker calls  |
+| `sweepInterval`       | `10000`                 | Cleanup period, ms             |
+| `localStreams`        | `false`                 | Uploads may go to worker code  |
+| `localIntrospection`  | `false`                 | Local units answered locally   |
+| `maxUnclaimedStreams` | `4096`                  | Untaken uploads of a tab       |
+| `maxUnclaimedBytes`   | `67108864`              | Their bytes, together          |
+
+With `localStreams` the init of an upload waits in the worker for a local
+handler that takes it with `context.client.getStream(id)`. Otherwise it
+goes to the server with its first chunk or its end, or before a call to the
+server that names its id. Uploads no handler took count against
+`maxUnclaimedStreams` and `maxUnclaimedBytes` of their tab; past them a new
+one is answered `429`. A port can not stop reading: a local reader that
+falls 64 MiB behind fails its stream. An RTC host of `MetacomPeer` keeps
+all uploads local, with the same two options per peer.
 
 Handler context:
 
@@ -935,10 +1052,7 @@ const download = metacom.createReadable({ protect: true });
 - A connection tracks at most 4,096 inbound protected streams the host has
   not let go; past it the oldest ended one is only remembered among the
   ended ids, and a peer with more streams still open is closed with alert
-  `limit`. A connection remembers at most 65,536 plain streams of the
-  peer, only so that their chunks need not wait for a record ahead that
-  might protect them; past it the oldest is forgotten, and its chunks stay
-  plain.
+  `limit`.
 - Records take their sequence numbers as they arrive and are delivered in
   order. At most 256 of them, or 8 MiB, are being opened or wait opened for
   delivery; the rest wait unopened. At most 256 MiB, counting 256 bytes for
@@ -948,7 +1062,8 @@ const download = metacom.createReadable({ protect: true });
   the WebSocket server transport does, reading pauses while more than
   16 MiB waits and resumes below 4 MiB, so a client uploading faster than
   the server opens waits for `drain`. The server's heartbeat takes a
-  paused connection for alive and pings it again once reading resumes. A
+  paused connection for alive and pings it again once reading resumes;
+  the pause has its own bounds (see Limits of a connection). A
   browser, the WebSocket of Node.js, a WebRTC channel and a service worker
   port can not stop reading: there the bound and the close remain.
 - Records are AES-256-GCM with keys of the current session only, one key
