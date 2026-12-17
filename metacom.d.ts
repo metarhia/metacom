@@ -13,9 +13,19 @@ import { Writable } from 'node:stream';
 import { Emitter } from 'metautil';
 
 export class MetacomError extends Error {
-  code: number;
-  constructor(options: { message: string; code: number });
+  code: number | string;
+  constructor(
+    error: { message: string; code: number | string },
+    options?: ErrorOptions,
+  );
 }
+
+// Whether the code, one of text such as 'ETIMEOUT' or 'EPROTECTION', and the
+// message of an error are ones Metacom writes itself: the message can be shown
+// to a client. True also for such an error of another thread or server, if it
+// kept its code: a server answers a thrown 'ETIMEOUT' with the code 408.
+// MetacomError does not tell: a reply with any message makes one
+export function isMetacomError(error: unknown): boolean;
 
 export interface ReadableOptions {
   highWaterMark?: number;
@@ -758,6 +768,9 @@ export interface WebsocketServerOptions {
   pingInterval?: number;
   maxBuffer?: number;
   closeTimeout?: number;
+  // Milliseconds in which a message that has begun has to end or to bring
+  // 64 KiB more, 30000 by default
+  messageTimeout?: number;
   path?: string;
   verifyClient?: (info: VerifyClientInfo) => boolean;
 }
@@ -779,6 +792,9 @@ export interface ConnectionOptions {
   isClient?: boolean;
   maxBuffer?: number;
   closeTimeout?: number;
+  // Milliseconds in which a message that has begun has to end or to bring
+  // 64 KiB more, 30000 by default
+  messageTimeout?: number;
 }
 
 export interface Result<T> {
@@ -851,7 +867,7 @@ export declare function checkControl(frame: Frame): Result<boolean>;
 export declare function checkData(frame: Frame): Result<boolean>;
 
 export declare class Connection extends EventEmitter {
-  constructor(socket: Socket, head: Buffer, options?: ConnectionOptions);
+  constructor(socket: Socket, head: Buffer | null, options?: ConnectionOptions);
 
   send(data: string | ArrayBufferView): boolean;
   sendText(message: string): boolean;
@@ -861,6 +877,10 @@ export declare class Connection extends EventEmitter {
   sendClose(reason?: string, code?: number): void;
   drain(): Promise<void>;
   terminate(): void;
+  // All that was read from the peer, parts of an unfinished frame included
+  readonly bytesReceived: number;
+  // Bytes a message may have, asked when a frame of one arrives
+  limitMessages(limit: (isBinary: boolean) => number): void;
 
   on(
     event: 'message',
@@ -869,4 +889,9 @@ export declare class Connection extends EventEmitter {
   on(event: 'error', listener: (error: Error) => void): this;
   on(event: 'close', listener: () => void): this;
   on(event: 'pong', listener: (payload: Buffer) => void): this;
+  // Before the error of a connection closed for a limit, with 1008 or 1009
+  on(
+    event: 'refuse',
+    listener: (refusal: { code: number; reason: string }) => void,
+  ): this;
 }

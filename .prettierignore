@@ -1,3 +1,6 @@
 package.json
 package-lock.json
 .example
+.agents
+.plan
+metacom.mjs

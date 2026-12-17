@@ -11,6 +11,7 @@ class MockSocket extends EventEmitter {
     this.writtenData = [];
     this.ended = false;
     this.destroyed = false;
+    this.writableLength = 0;
   }
 
   cork() {

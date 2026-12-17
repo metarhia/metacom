@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
+const { once } = require('node:events');
 
 const { WebsocketServer } = require('#ws');
 const { ProtocolClient } = require('./protocolClient.js');
@@ -14,9 +15,7 @@ test('WebsocketServer: accepts new connection after socket error', async () => {
     pingInterval: 50,
   });
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const first = new ProtocolClient(`ws://localhost:${port}`);

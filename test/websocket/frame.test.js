@@ -42,6 +42,24 @@ test('Frame: maskPayload does not modify the caller buffer', () => {
   assert.deepStrictEqual(frame.payload, data);
 });
 
+test('Frame: a payload at any offset and length is masked by bytes', () => {
+  const mask = Buffer.from([0x11, 0x82, 0xf3, 0x04]);
+  const lengths = [0, 1, 5, 67, 4095, 4096, 4097, 4098, 4099, 9001];
+  for (let offset = 0; offset < 5; offset++) {
+    for (const length of lengths) {
+      const source = crypto.randomBytes(offset + length + 5);
+      const expected = Buffer.from(source);
+      for (let i = 0; i < length; i++) expected[offset + i] ^= mask[i % 4];
+      const memory = new Uint8Array(source).buffer;
+      const payload = Buffer.from(memory, offset, length);
+      const frame = new Frame(true, OPCODES.BINARY, true, payload, mask);
+      frame.unmaskPayload();
+      const message = `offset ${offset}, length ${length}`;
+      assert.deepStrictEqual(Buffer.from(memory), expected, message);
+    }
+  }
+});
+
 test('Frame: create binary frame', () => {
   const data = crypto.randomBytes(10);
   const frame = Frame.binary(data);
@@ -50,6 +68,19 @@ test('Frame: create binary frame', () => {
 
   assert.strictEqual(parsedFrame.opcode, OPCODES.BINARY);
   assert.deepStrictEqual(parsedFrame.payload, data);
+});
+
+test('Frame: a binary frame carries the bytes of any view', () => {
+  const memory = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]).buffer;
+  const views = [
+    new Uint8Array(memory, 2, 4),
+    new Uint16Array(memory, 2, 2),
+    new DataView(memory, 2, 4),
+  ];
+  for (const view of views) {
+    const { payload } = Frame.binary(view);
+    assert.deepStrictEqual(payload, Buffer.from([2, 3, 4, 5]));
+  }
 });
 
 test('Frame: extended 16-bit length', () => {
