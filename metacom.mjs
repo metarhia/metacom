@@ -6754,6 +6754,7 @@ class MetacomRouter extends Emitter {
   #getClients = null;
   #localStreams = false;
   #localIntrospection = false;
+  #forwards = null;
   #ports = new Map();
   #peers = new Map();
   #calls = new Map();
@@ -6793,6 +6794,7 @@ class MetacomRouter extends Emitter {
     this.#unclaimed = { maxUnclaimedStreams, maxUnclaimedBytes };
     this.#localStreams = options.localStreams ?? false;
     this.#localIntrospection = options.localIntrospection ?? false;
+    this.#forwards = options.forwards ?? null;
     this.#getClients = options.getClients ?? null;
     this.#upstream = createUpstream(options);
     if (this.#upstream) this.#unlisten = this.#listen(this.#upstream);
@@ -7144,7 +7146,8 @@ class MetacomRouter extends Emitter {
     this.#cancelUpstream(id);
   }
 
-  // A peer serves local methods only. Workers may forward a missing method.
+  // A peer serves local methods only. Workers may forward a missing method
+  // that forwards allows
   #dispatchCall(port, packet, data, sealed) {
     const { id, method, timeout } = packet;
     const isValid = timeout === undefined || isTimeout(timeout);
@@ -7160,8 +7163,21 @@ class MetacomRouter extends Emitter {
     if (isIntrospect) return void this.#introspect(port, packet, data);
     if (entry) return void this.#invoke(port, packet, entry.handler, sealed);
     if (!this.#upstream) return void sendError(port, id, SERVICE_UNAVAILABLE);
+    if (!this.#isForwarded(unit, name)) {
+      return void this.#refuseCall(port, id, data);
+    }
     if (this.#localStreams) this.#forwardNamedInits(port, data);
     this.#forwardCall(port, packet, data, null);
+  }
+
+  #isForwarded(unit, name) {
+    return this.#forwards === null || this.#forwards(unit, name) === true;
+  }
+
+  // A call that may not go upstream ends the held uploads it names
+  #refuseCall(port, id, data) {
+    if (this.#localStreams) this.#endNamedInits(port, data);
+    sendError(port, id, SERVICE_UNAVAILABLE);
   }
 
   async #invoke(port, packet, handler, sealed) {
@@ -7234,7 +7250,7 @@ class MetacomRouter extends Emitter {
     const result = {};
     for (let i = 0; i < units.length; i++) {
       const unit = units[i];
-      const remote = this.#interfaces.get(unit);
+      const remote = this.#remoteMethods(unit);
       const local = this.#units.get(unit);
       if (!remote && !local) continue;
       const methods = { ...remote };
@@ -7242,6 +7258,22 @@ class MetacomRouter extends Emitter {
       result[unit] = methods;
     }
     return result;
+  }
+
+  // Upstream methods of a unit that calls may go to, null for none
+  #remoteMethods(unit) {
+    const remote = this.#interfaces.get(unit) ?? null;
+    if (!remote || this.#forwards === null) return remote;
+    const target = parseMethod(unit).unit;
+    const isForwarded = (name) => this.#isForwarded(target, name);
+    const names = Object.keys(remote).filter(isForwarded);
+    if (names.length === 0) return null;
+    const methods = {};
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      methods[name] = remote[name];
+    }
+    return methods;
   }
 
   #mergeInterfaces(units, packet, data) {
@@ -7391,7 +7423,8 @@ class MetacomRouter extends Emitter {
   }
 
   // An init waits with its readable for a local handler or, behind an
-  // upstream, for its first chunk or a call that names it to go there.
+  // upstream, for its first chunk or a call that names it to go there;
+  // with forwards only for that call.
   // Past the streams of its port that no handler took it is refused
   #localStream(port, packet, data, sealed) {
     const { id, name, size, status } = packet;
@@ -7416,7 +7449,7 @@ class MetacomRouter extends Emitter {
     if (!isOpenUpload(stream) || !FINAL_STATUSES.includes(status)) {
       return void sendError(port, id, BAD_REQUEST);
     }
-    if (stream.local || !this.#upstream) {
+    if (this.#holdsUpload(stream)) {
       const { readable } = stream;
       const isEnd = status === 'end';
       if (!isEnd) {
@@ -7478,14 +7511,41 @@ class MetacomRouter extends Emitter {
   // upstream and names them, as the call may read them there. Their routes
   // then live as forwarded ones do, until the end of the stream
   #forwardNamedInits(port, data) {
+    const named = this.#namedInits(port, data);
+    for (let i = 0; i < named.length; i++) {
+      const id = named[i][0];
+      const stream = named[i][1];
+      if (this.#forwardInit(port, id, stream)) stream.expires = 0;
+    }
+  }
+
+  #endNamedInits(port, data) {
+    const named = this.#namedInits(port, data);
+    for (let i = 0; i < named.length; i++) {
+      const id = named[i][0];
+      this.#streams.delete(id);
+      named[i][1].readable.abort();
+      sendTerminate(port, id);
+    }
+  }
+
+  // Inits of the port held for a local handler that the call data names
+  #namedInits(port, data) {
+    const named = [];
     for (const entry of this.#streams) {
-      const id = entry[0];
       const stream = entry[1];
       const isHeld = stream.port === port && stream.readable !== null;
       if (!isHeld || stream.local) continue;
-      const isNamed = data.includes(JSON.stringify(id));
-      if (isNamed && this.#forwardInit(port, id, stream)) stream.expires = 0;
+      if (data.includes(JSON.stringify(entry[0]))) named.push(entry);
     }
+    return named;
+  }
+
+  // An upload stays in the worker until a local handler takes it or, when
+  // forwards limits the calls, until a call that goes upstream names it
+  #holdsUpload(stream) {
+    if (stream.local || !this.#upstream) return true;
+    return this.#forwards !== null && !stream.forwarded;
   }
 
   #localChunk(port, data) {
@@ -7495,7 +7555,7 @@ class MetacomRouter extends Emitter {
       return void sendError(port, id, BAD_REQUEST);
     }
     stream.expires = 0;
-    if (stream.local || !this.#upstream) {
+    if (this.#holdsUpload(stream)) {
       const { readable } = stream;
       readable.push(payload).catch((error) => {
         if (this.#streams.get(id) !== stream) return;

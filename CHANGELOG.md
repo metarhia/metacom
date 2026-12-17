@@ -2,6 +2,13 @@
 
 ## [Unreleased][unreleased]
 
+- `MetacomRouter` and `MetacomProxy` option `forwards(unit, name)`: a call
+  without a local method goes to the server only when it returns `true`,
+  any other is answered `503` at once and the held uploads it names are
+  terminated. Introspection lists only the server methods it allows. With
+  `localStreams` an upload stays in the worker until a call to the server
+  names it, not only until its first chunk. Without the option every call
+  goes, as before.
 - `Server` option `trustedProxies` lists addresses and subnets of HTTP
   proxies. On a connection from one of them `client.source` is the last
   address in `X-Forwarded-For` that is not a trusted proxy, over HTTP and

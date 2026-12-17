@@ -544,6 +544,9 @@ export interface MetacomProxyOptions
   ready?: () => Promise<void>;
   localStreams?: boolean;
   localIntrospection?: boolean;
+  // A call without a local method goes upstream only when this returns
+  // true, others are answered 503; by default every call goes
+  forwards?: (unit: string, name: string) => boolean;
   url?: string;
   sweepInterval?: number;
 }

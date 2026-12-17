@@ -405,3 +405,71 @@ test('Router: unclaimed streams of a port are bounded', async (t) => {
   assert.equal((await reply('s5')).error.code, 429);
   assert.equal(replies.has('s4'), false);
 });
+
+const relayedTo = (t, upstream) => {
+  const relay = t.mock.method(upstream, 'relay');
+  return () => relay.mock.calls.map((call) => call.arguments[1]);
+};
+
+test('Router: forwards decides which calls go upstream', async (t) => {
+  const forwards = (unit, name) => unit === 'node' && name !== 'hidden';
+  const tab = await startWorkerTab(t, { forwards });
+  const { server, router, call, reply } = tab;
+  const reached = [];
+  const record = (name) => () => {
+    reached.push(name);
+    return 'node';
+  };
+  server.register('node', { ping: record('ping'), hidden: record('hidden') });
+  server.register('secret', { send: record('send') });
+  const relayed = relayedTo(t, router.server);
+  call('c1', 'secret/send', { text: 'secret' });
+  call('c2', 'node/hidden', {});
+  call('c3', 'node/ping', {});
+  assert.equal((await reply('c1')).error.code, 503);
+  assert.equal((await reply('c2')).error.code, 503);
+  assert.equal((await reply('c3')).result, 'node');
+  assert.deepEqual(reached, ['ping']);
+  assert.equal(relayed().length, 1);
+  call('i1', 'system/introspect', ['node', 'secret']);
+  assert.deepEqual((await reply('i1')).result, { node: { ping: {} } });
+  router.register('secret', { send: () => 'local' });
+  call('c4', 'secret/send', { text: 'secret' });
+  assert.equal((await reply('c4')).result, 'local');
+  call('i2', 'system/introspect', ['secret']);
+  assert.deepEqual((await reply('i2')).result, { secret: { send: {} } });
+});
+
+test('Router: with forwards an upload goes only with its call', async (t) => {
+  const forwards = (unit) => unit === 'files';
+  const tab = await startWorkerTab(t, { forwards });
+  const { server, router, replies, send, call, chunk, reply } = tab;
+  let invoked = false;
+  server.register('files', {
+    upload: async ({ id }, context) => {
+      invoked = true;
+      const blob = await context.client.getStream(id).toBlob();
+      return blob.size;
+    },
+  });
+  router.register('local', { read: readSize });
+  const relayed = relayedTo(t, router.server);
+  send({ type: 'stream', id: 's1', name: 'f', size: 3 });
+  call('c1', 'secret/put', { id: 's1' });
+  assert.equal((await reply('c1')).error.code, 503);
+  assert.equal(replies.get('s1').status, 'terminate');
+  chunk('s1', new Uint8Array([1, 2, 3]));
+  await until(() => replies.get('s1').error?.code === 400);
+  send({ type: 'stream', id: 's2', name: 'f', size: 2 });
+  chunk('s2', new Uint8Array([4, 5]));
+  send({ type: 'stream', id: 's2', status: 'end' });
+  call('c2', 'local/read', { id: 's2' });
+  assert.equal((await reply('c2')).result, 2);
+  assert.deepEqual(relayed(), []);
+  send({ type: 'stream', id: 's3', name: 'f', size: 3 });
+  call('c3', 'files/upload', { id: 's3' });
+  await until(() => invoked);
+  chunk('s3', new Uint8Array([1, 2, 3]));
+  send({ type: 'stream', id: 's3', status: 'end' });
+  assert.equal((await reply('c3')).result, 3);
+});
