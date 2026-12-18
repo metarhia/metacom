@@ -13,12 +13,6 @@ const { WebsocketServer } = require('#ws');
 const { Metacom } = require('../lib/metacom.js');
 const { chunkEncode, chunkDecode } = require('../lib/chunks-node.js');
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 const createWsServer = () => {
   const httpServer = http.createServer();
   const wsServer = new WebsocketServer({ server: httpServer });
@@ -66,10 +60,10 @@ test('Client / calls', async (t) => {
     connection.on('message', async (raw) => {
       const packet = metautil.jsonParse(raw.toString()) || {};
       const { type, id, method } = packet;
+      if (type !== 'call') return;
       const route = method.split('/');
       const unit = route[0];
       const name = route[1];
-      if (type !== 'call') return;
       try {
         const result = await api[unit][name].handler();
         connection.send(JSON.stringify({ type: 'callback', id, result }));
@@ -186,25 +180,15 @@ test('Client / stale callback', async (t) => {
 
   t.after(() => void httpServer.close());
 
-  await t.test('throws on stale callback for unknown id', async () => {
+  await t.test('drops a late callback for an unknown id', async () => {
     const client = await Metacom.connect('ws://localhost:8010/');
-    const promise1 = new Promise((resolve) => {
-      client.once('error', (error) => {
-        assert.match(error.message, /Callback stale-id-not-in-calls not found/);
-        resolve(error);
-      });
-      client.on('error', () => {});
-    });
-    const promise2 = new Promise((resolve) => {
-      client.once('error', resolve);
-    });
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
     await client.load('test');
     const result = await client.api.test.test();
     assert.deepStrictEqual(result, { success: true });
-    const error = await promise1;
-    assert.match(error.message, /Callback stale-id-not-in-calls not found/);
-    const error2 = await promise2;
-    assert.match(error2.message, /Callback stale-id-not-in-calls not found/);
+    await timers.setTimeout(20);
+    assert.deepStrictEqual(errors, []);
     client.close();
   });
 });
@@ -412,10 +396,10 @@ test('Client / different ID generation strategies', async (t) => {
     connection.on('message', async (raw) => {
       const packet = metautil.jsonParse(raw.toString()) || {};
       const { type, id, method } = packet;
+      if (type !== 'call') return;
       const route = method.split('/');
       const unit = route[0];
       const name = route[1];
-      if (type !== 'call') return;
       try {
         const result = await api[unit][name].handler();
         connection.send(JSON.stringify({ type: 'callback', id, result }));
@@ -481,4 +465,52 @@ test('Client / HTTP rejects call on failed request', async (t) => {
   await assert.rejects(unreachable.load('test'), { code: 503 });
   await assert.rejects(gateway.load('test'), { code: 502 });
   assert.ok(Date.now() - start < options.callTimeout);
+});
+
+test('Client / a late restore leaves the queue to the next', async (t) => {
+  const { startServer } = require('./helpers/server.js');
+  const { until } = require('./helpers/until.js');
+  const { server, port } = await startServer(t);
+  const sockets = [];
+  server.httpServer.on('upgrade', (req, socket) => sockets.push(socket));
+  const signedIn = new WeakSet();
+  const order = [];
+  server.register('auth', {
+    restore: (args, context) => void signedIn.add(context.client),
+  });
+  server.register('data', {
+    list: (args, context) => void order.push(signedIn.has(context.client)),
+  });
+  // Each run signs in, then holds until the test lets it end
+  const runs = [];
+  const restore = async (metacom) => {
+    const run = { gate: Promise.withResolvers(), held: false, done: false };
+    runs.push(run);
+    try {
+      await metacom.load('auth');
+      await metacom.api.auth.restore();
+      run.held = true;
+      await run.gate.promise;
+    } finally {
+      run.done = true;
+    }
+  };
+  const url = `ws://127.0.0.1:${port}/`;
+  const options = { reconnectTimeout: 10, queueSize: 10, restore };
+  const client = Metacom.create(url, options);
+  client.on('error', () => {});
+  t.after(() => client.close());
+  await client.open();
+  await until(() => runs[0]?.held);
+  sockets[0].destroy();
+  await until(() => runs[1]?.held);
+  const call = { type: 'call', id: 'q', method: 'data/list', args: {} };
+  assert.equal(client.deliver(JSON.stringify(call), 0, 'q'), true);
+  runs[0].gate.resolve();
+  await until(() => runs[0].done);
+  await timers.setImmediate();
+  assert.equal(client.queued('q'), true, 'the first run ended late');
+  runs[1].gate.resolve();
+  await until(() => order.length === 1);
+  assert.deepEqual(order, [true]);
 });

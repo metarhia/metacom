@@ -12,9 +12,12 @@ const path = require('node:path');
 const { Duplex } = require('node:stream');
 const { test } = require('node:test');
 const tls = require('node:tls');
+const v8 = require('node:v8');
+const vm = require('node:vm');
 
 const { Listener, matchDomain } = require('../lib/listener.js');
 const metacom = require('../metacom.js');
+const { until } = require('./helpers/until.js');
 const { ProtocolClient } = require('./websocket/protocolClient.js');
 
 const TIMEOUT = { timeout: 5000 };
@@ -1372,6 +1375,47 @@ test('no server name is unrecognized_name', TIMEOUT, async () => {
   }
 });
 
+test('contexts are released with their connections', TIMEOUT, async () => {
+  const names = [];
+  const contexts = [];
+  const listener = new Listener(
+    tlsOptions({
+      domains: ['*.example.com'],
+      secureContext: (servername) => {
+        const context = tls.createSecureContext({
+          key: TLS_KEY,
+          cert: TLS_CERT,
+        });
+        names.push(servername);
+        contexts.push(new WeakRef(context));
+        return context;
+      },
+      handlers: { 'http/1.1': echoServer() },
+    }),
+  );
+  v8.setFlagsFromString('--expose-gc');
+  const collect = vm.runInNewContext('gc');
+  try {
+    await listener.listen();
+    const { port } = endpoint(listener, 'tcp');
+    for (let i = 0; i < 4; i++) {
+      const servername = `tab${i}.example.com`;
+      const options = { port, servername, rejectUnauthorized: false };
+      const socket = tls.connect({ host: '127.0.0.1', ...options });
+      await once(socket, 'secureConnect');
+      socket.destroy();
+      await once(socket, 'close');
+    }
+    assert.strictEqual(new Set(names).size, 4);
+    await until(() => {
+      collect();
+      return contexts.every((context) => context.deref() === undefined);
+    });
+  } finally {
+    await listener.close();
+  }
+});
+
 test('a Host outside domains gets 421', TIMEOUT, async () => {
   let called = false;
   const httpServer = http.createServer((req, res) => {
@@ -1545,5 +1589,107 @@ test('close resolves twice for tls and http2', TIMEOUT, async () => {
     await listener.close();
     await stopServer(server);
     await stopServer(standalone);
+  }
+});
+
+const UNFINISHED = {
+  headers: 'GET / HTTP/1.1\r\nHost: localhost\r\nX-A: ',
+  body: 'POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{',
+};
+
+// Short checks of Node: the headers and the whole request
+const limitRequests = (httpServer) => {
+  httpServer.connectionsCheckingInterval = 50;
+  httpServer.headersTimeout = 200;
+  httpServer.requestTimeout = 400;
+  return httpServer;
+};
+
+// First line of the answer to an unfinished request, '' when closed
+const answerOf = async (socket, request) => {
+  const chunks = [];
+  socket.on('data', (chunk) => chunks.push(chunk));
+  socket.on('error', () => {});
+  socket.write(request);
+  await once(socket, 'close');
+  return Buffer.concat(chunks).toString().split('\r\n')[0];
+};
+
+const openSecure = (port, alpn) =>
+  new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host: '127.0.0.1',
+      port,
+      servername: 'localhost',
+      rejectUnauthorized: false,
+      ALPNProtocols: alpn,
+    });
+    socket.once('secureConnect', () => resolve(socket));
+    socket.once('error', reject);
+  });
+
+const expectTimeouts = async (open) => {
+  const headers = await answerOf(await open(), UNFINISHED.headers);
+  assert.strictEqual(headers, 'HTTP/1.1 408 Request Timeout');
+  const body = await answerOf(await open(), UNFINISHED.body);
+  assert.strictEqual(body, 'HTTP/1.1 408 Request Timeout');
+};
+
+test('HTTP timeouts run behind a plain listener', TIMEOUT, async () => {
+  const httpServer = limitRequests(http.createServer());
+  const listener = new Listener(
+    optionsFor({
+      transports: ['tcp'],
+      handlers: { 'http/1.1': httpServer },
+    }),
+  );
+  try {
+    await listener.listen();
+    assert.strictEqual(httpServer.listening, false);
+    const bound = endpoint(listener, 'tcp');
+    const open = () => connect(bound.port, '127.0.0.1');
+    const body = await answerOf(await open(), UNFINISHED.body);
+    assert.strictEqual(body, 'HTTP/1.1 408 Request Timeout');
+  } finally {
+    await listener.close();
+  }
+});
+
+test('HTTP timeouts run behind a TLS listener', TIMEOUT, async () => {
+  const httpServer = limitRequests(http.createServer());
+  const listener = new Listener(
+    tlsOptions({
+      protocols: ['http/1.1'],
+      handlers: { 'http/1.1': httpServer },
+    }),
+  );
+  try {
+    await listener.listen();
+    const bound = endpoint(listener, 'tcp');
+    await expectTimeouts(() => openSecure(bound.port, ['http/1.1']));
+  } finally {
+    await listener.close();
+  }
+});
+
+test('HTTP timeouts run for the HTTP/1.1 side of h2', TIMEOUT, async () => {
+  const server = metacomServer();
+  serveEcho(server);
+  limitRequests(server.httpServer);
+  const listener = new Listener(
+    tlsOptions({
+      protocols: ['h2'],
+      handlers: { h2: server },
+    }),
+  );
+  try {
+    await listener.listen();
+    const bound = endpoint(listener, 'tcp');
+    await expectTimeouts(() => openSecure(bound.port, ['http/1.1']));
+    const text = await postH2(bound.port, 'h2');
+    assert.strictEqual(text, 'h2');
+  } finally {
+    await listener.close();
+    await stopServer(server);
   }
 });

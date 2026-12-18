@@ -70,3 +70,63 @@ test('encodeEvent: frozen data is serialized once per event name', () => {
   const event = { type: 'event', name: 'chat/log', data: { value: 1 } };
   assert.deepEqual(JSON.parse(packet), event);
 });
+
+test('utils: internal entry factory is not exported', () => {
+  const utils = require('../lib/utils.js');
+  assert.equal(utils.createEntry, undefined);
+  assert.equal(typeof utils.registerUnit, 'function');
+});
+
+test('codeOf: numeric codes, a timeout and EPROTECTION, else 500', () => {
+  const { codeOf } = require('../lib/utils.js');
+  const coded = (code) => Object.assign(new Error('x'), { code });
+  assert.equal(codeOf(coded(403)), 403);
+  assert.equal(codeOf(coded('ETIMEOUT')), 408);
+  assert.equal(codeOf(coded('EPROTECTION')), 'EPROTECTION');
+  assert.equal(codeOf(coded('ENOENT')), 500);
+  assert.equal(codeOf(new Error('plain')), 500);
+  assert.equal(codeOf(null), 500);
+  assert.equal(codeOf('text'), 500);
+});
+
+test('Fifo: keeps order through shifts, unshift and removal', () => {
+  const { Fifo } = require('../lib/utils.js');
+  const queue = new Fifo();
+  assert.equal(queue.length, 0);
+  assert.equal(queue.shift(), null);
+  for (let i = 0; i < 5; i++) queue.push(i);
+  assert.equal(queue.shift(), 0);
+  assert.equal(queue.shift(), 1);
+  queue.unshift('head');
+  assert.equal(queue.length, 4);
+  assert.equal(queue.at(0), 'head');
+  assert.equal(
+    queue.findIndex((item) => item === 3),
+    2,
+  );
+  assert.equal(
+    queue.findIndex((item) => item === 9),
+    -1,
+  );
+  queue.remove(2);
+  const rest = [];
+  while (queue.length > 0) rest.push(queue.shift());
+  assert.deepEqual(rest, ['head', 2, 4]);
+  queue.unshift('only');
+  assert.equal(queue.shift(), 'only');
+  assert.equal(queue.length, 0);
+});
+
+test('Fifo: a long queue compacts and stays in order', () => {
+  const { Fifo } = require('../lib/utils.js');
+  const queue = new Fifo();
+  const count = 10000;
+  for (let i = 0; i < count; i++) queue.push(i);
+  for (let i = 0; i < count / 2; i++) assert.equal(queue.shift(), i);
+  for (let i = count; i < count + 100; i++) queue.push(i);
+  assert.equal(queue.length, count / 2 + 100);
+  assert.equal(queue.at(0), count / 2);
+  let expected = count / 2;
+  while (queue.length > 0) assert.equal(queue.shift(), expected++);
+  assert.equal(expected, count + 100);
+});

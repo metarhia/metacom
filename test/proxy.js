@@ -5,6 +5,9 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 class MockWebSocket {
+  static OPEN = 1;
+  readyState = 0;
+  bufferedAmount = 0;
   static last = null;
   static autoOpen = true;
   static respond = null;
@@ -22,12 +25,19 @@ class MockWebSocket {
     else this.listeners.set(type, [listener]);
   }
 
+  removeEventListener(type, listener) {
+    const listeners = this.listeners.get(type) || [];
+    const index = listeners.indexOf(listener);
+    if (index !== -1) listeners.splice(index, 1);
+  }
+
   emit(type, payload) {
     const listeners = this.listeners.get(type) || [];
     for (const listener of listeners) listener(payload);
   }
 
   open() {
+    this.readyState = MockWebSocket.OPEN;
     this.emit('open');
   }
 
@@ -42,6 +52,7 @@ class MockWebSocket {
   }
 
   close() {
+    this.readyState = 3;
     this.emit('close');
   }
 }
@@ -51,12 +62,7 @@ globalThis.WebSocket = MockWebSocket;
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
-
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
+const { until } = require('./helpers/until.js');
 
 const URL = 'ws://localhost:8020';
 const DELIVERY_MS = 30;
@@ -147,6 +153,11 @@ const getCalls = (socket) => {
   return calls.filter((packet) => packet.method !== INTROSPECT);
 };
 
+const getPackets = (socket, type) => {
+  const packets = socket.sent.filter((data) => data.startsWith('{'));
+  return packets.map((data) => JSON.parse(data)).filter((p) => p.type === type);
+};
+
 const setup = async (t, options = {}) => {
   const environment = createEnvironment();
   globalThis.self = environment;
@@ -189,6 +200,32 @@ test('MetacomProxy: throws when not in Service Worker context', () => {
     () => new MetacomProxy(),
     /MetacomProxy must run in ServiceWorker context/,
   );
+});
+
+test('worker startup extends the connect event', async (t) => {
+  const startup = Promise.withResolvers();
+  const ready = () => startup.promise;
+  const { environment } = await setup(t, { ready });
+  const channel = new MessageChannel();
+  t.after(() => channel.port2.close());
+  const messages = [];
+  channel.port2.on('message', (event) => messages.push(event.type));
+  let lifetime;
+  environment.dispatch({
+    data: { type: 'metacom:connect', id: 'waiting' },
+    source: { id: 'waiting' },
+    ports: [channel.port1],
+    waitUntil: (task) => {
+      lifetime = task;
+    },
+  });
+  assert.ok(lifetime instanceof Promise);
+  await timers.setImmediate();
+  assert.deepEqual(messages, []);
+  startup.resolve();
+  await lifetime;
+  await timers.setTimeout(DELIVERY_MS);
+  assert.equal(messages[0], 'metacom:ready');
 });
 
 test('MetacomProxy: control messages online and offline', async (t) => {
@@ -273,14 +310,21 @@ test('MetacomProxy: rejects invalid packet from tab', async (t) => {
   tab.send({ type: 'unknown', id: 'id1' });
   await timers.setTimeout(DELIVERY_MS);
   assert.strictEqual(MockWebSocket.last.sent.length, sentBefore);
-  assert.deepStrictEqual(errors, [
-    'Packet structure error',
-    'Callback id1 not found',
-  ]);
+  assert.deepStrictEqual(errors, ['Packet structure error']);
 });
 
-test('MetacomProxy: reports connection status to tabs', async (t) => {
-  const { connect } = await setup(t);
+test('MetacomProxy: other tabs get status past a broken port', async (t) => {
+  const { environment, proxy, connect } = await setup(t);
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => port2.close());
+  proxy.attach(port1, { id: 'broken' });
+  const failure = new Error('Port closed');
+  t.mock.method(port1, 'postMessage', () => {
+    throw failure;
+  });
+  const errors = [];
+  proxy.on('error', (error) => void errors.push(error));
+  environment.dispatch({ data: { type: 'metacom:ping', id: 'broken' } });
   const tab = await connect('tab1');
   const statuses = [];
   tab.on('status', ({ connected }) => statuses.push(connected));
@@ -288,6 +332,7 @@ test('MetacomProxy: reports connection status to tabs', async (t) => {
   socket.open();
   await timers.setTimeout(DELIVERY_MS);
   assert.deepStrictEqual(statuses, [false, true]);
+  assert.deepStrictEqual(errors, [failure, failure, failure]);
   assert.strictEqual(tab.active, true);
 });
 
@@ -373,14 +418,13 @@ test('MetacomProxy: drops expired calls on flush', async (t) => {
 test('MetacomProxy: answers stream packets with 503 offline', async (t) => {
   const { connect } = await setup(t);
   const tab = await connect('tab1');
-  const errors = [];
-  tab.on('error', (error) => errors.push(error.message));
   const socket = await goOffline();
   const stream = tab.createStream('file', 4);
+  const failure = stream.toPromise('error');
   stream.write(new Uint8Array([1, 2, 3, 4]));
-  await timers.setTimeout(DELIVERY_MS);
+  const error = await failure;
+  assert.strictEqual(error.code, 503);
   assert.strictEqual(socket.sent.length, 0);
-  assert.deepStrictEqual(errors, [`Callback ${stream.id} not found`]);
 });
 
 test('MetacomProxy: local unit is handled in the worker', async (t) => {
@@ -510,6 +554,26 @@ test('ClientEventTransport: close during handshake', async () => {
   await assert.rejects(opening, /Connection closed/);
 });
 
+test('ClientEventTransport: a failed write clears the handshake', async (t) => {
+  const { environment } = await setup(t);
+  const worker = createWorker(environment, 'tab1');
+  const transport = new ClientEventTransport(URL);
+  t.after(() => transport.close());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(
+    worker,
+    'postMessage',
+    () => {
+      throw new Error('Worker gone');
+    },
+    { times: 1 },
+  );
+  await assert.rejects(transport.open({ worker }), /Worker gone/);
+  await transport.open({ worker });
+  t.mock.timers.tick(5000);
+  assert.strictEqual(transport.active, true);
+});
+
 test('ClientEventTransport: pagehide preserves packet order', async (t) => {
   const { environment, proxy } = await setup(t);
   const window = createContainer();
@@ -571,6 +635,22 @@ test('ClientEventTransport: pagehide without port uses worker', async (t) => {
     'metacom:connect',
     'metacom:disconnect',
   ]);
+});
+
+test('MetacomProxy: a failed heartbeat drops the worker port', async (t) => {
+  const { environment, connect } = await setup(t);
+  const worker = createWorker(environment, 'tab1');
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const tab = await connect('tab1', { worker, pingInterval: 20 });
+  const failure = new Error('Worker gone');
+  worker.postMessage = () => {
+    throw failure;
+  };
+  const errors = [];
+  tab.on('error', (error) => void errors.push(error));
+  t.mock.timers.tick(20);
+  assert.strictEqual(tab.active, false);
+  assert.deepStrictEqual(errors, [failure]);
 });
 
 test('MetacomProxy: heartbeat keeps tab connected', async (t) => {
@@ -701,14 +781,15 @@ test('MetacomProxy: reconnected tab replaces its port', async (t) => {
 
 test('MetacomProxy: removes closed tab and its routes', async (t) => {
   const { environment, proxy, connect } = await setup(t, { sweepInterval: 30 });
-  environment.clients = { matchAll: async () => [{ id: 'tab2' }] };
   const tab1 = await connect('tab1');
   const tab2 = await connect('tab2');
   await tab2.load('test');
   const stream = tab1.createStream('file', 8);
+  await until(() => getPackets(MockWebSocket.last, 'stream').length === 1);
   const disconnected = [];
   proxy.on('disconnect', (id) => disconnected.push(id));
-  await timers.setTimeout(100);
+  environment.clients = { matchAll: async () => [{ id: 'tab2' }] };
+  await until(() => disconnected.length > 0);
   assert.strictEqual(disconnected.length, 1);
   const terminate = { type: 'stream', id: stream.id, status: 'terminate' };
   const sent = MockWebSocket.last.sent.at(-1);
@@ -732,4 +813,110 @@ test('Metacom.create: callers share one Metacom over worker', () => {
   const second = Metacom.create(URL, { worker, callTimeout: 100 });
   ClientEventTransport.instance = null;
   assert.strictEqual(first, second);
+});
+
+// Server that never answers calls of the test unit, others as echo
+const silentServer = (socket, data) => {
+  const packet = JSON.parse(data);
+  if (packet.method === 'test/echo') return;
+  echoServer(socket, data);
+};
+
+test('MetacomProxy: tab abort cancels the call on the server', async (t) => {
+  const { connect } = await setup(t);
+  const tab = await connect('tab1');
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const controller = new AbortController();
+  const call = tab.api.test.echo({ order: 1 }, { signal: controller.signal });
+  await timers.setTimeout(DELIVERY_MS);
+  const [packet] = getCalls(MockWebSocket.last);
+  assert.equal(getPackets(MockWebSocket.last, 'cancel').length, 0);
+  controller.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  await timers.setTimeout(DELIVERY_MS);
+  const cancels = getPackets(MockWebSocket.last, 'cancel');
+  assert.deepStrictEqual(cancels, [{ type: 'cancel', id: packet.id }]);
+});
+
+test('MetacomProxy: another tab cannot cancel the call', async (t) => {
+  const { connect } = await setup(t);
+  const owner = await connect('tab1');
+  const other = await connect('tab2');
+  await owner.load('test');
+  MockWebSocket.respond = silentServer;
+  const call = owner.api.test.echo({ order: 1 });
+  call.catch(() => {});
+  await timers.setTimeout(DELIVERY_MS);
+  const [packet] = getCalls(MockWebSocket.last);
+  other.send({ type: 'cancel', id: packet.id });
+  await timers.setTimeout(DELIVERY_MS);
+  assert.equal(getPackets(MockWebSocket.last, 'cancel').length, 0);
+  const reply = { type: 'callback', id: packet.id, result: 'late' };
+  MockWebSocket.last.dispatchMessage(JSON.stringify(reply));
+  assert.strictEqual(await call, 'late');
+});
+
+test('MetacomProxy: timeout 0 call outlives the route lifetime', async (t) => {
+  const callTimeout = 40;
+  const { connect } = await setup(t, { callTimeout, sweepInterval: 10 });
+  const tab = await connect('tab1', { callTimeout });
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const controller = new AbortController();
+  const options = { timeout: 0, signal: controller.signal };
+  const call = tab.api.test.echo({ order: 1 }, options);
+  const short = tab.api.test.echo({ order: 2 });
+  await assert.rejects(short, { code: 'ETIMEOUT' });
+  await timers.setTimeout(callTimeout * 3);
+  const calls = getCalls(MockWebSocket.last);
+  assert.strictEqual(calls[0].timeout, 0);
+  const reply = { type: 'callback', id: calls[0].id, result: 'long' };
+  MockWebSocket.last.dispatchMessage(JSON.stringify(reply));
+  assert.strictEqual(await call, 'long');
+});
+
+test('MetacomProxy: upstream close answers sent calls 503', async (t) => {
+  const { connect } = await setup(t);
+  const tab = await connect('tab1');
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const call = tab.api.test.echo({ order: 1 });
+  await timers.setTimeout(DELIVERY_MS);
+  MockWebSocket.last.close();
+  await assert.rejects(call, { code: 503 });
+});
+
+test('MetacomProxy: a closed tab cancels its calls upstream', async (t) => {
+  const { connect } = await setup(t);
+  const tab = await connect('tab1');
+  await tab.load('test');
+  MockWebSocket.respond = silentServer;
+  const call = tab.api.test.echo({ order: 1 });
+  call.catch(() => {});
+  await timers.setTimeout(DELIVERY_MS);
+  const [packet] = getCalls(MockWebSocket.last);
+  tab.close();
+  await timers.setTimeout(DELIVERY_MS);
+  const cancels = getPackets(MockWebSocket.last, 'cancel');
+  assert.deepStrictEqual(cancels, [{ type: 'cancel', id: packet.id }]);
+});
+
+const coded = (message, code) => Object.assign(new Error(message), { code });
+
+test('MetacomProxy: a returned Error fails the call', async (t) => {
+  const { proxy, connect } = await setup(t);
+  proxy.register('local', {
+    refuse: async () => coded('Not allowed', 403),
+    plain: async () => new Error('Returned'),
+    slow: async () => {
+      throw coded('Too slow', 'ETIMEOUT');
+    },
+  });
+  const tab = await connect('tab1');
+  await tab.load('local');
+  const { refuse, plain, slow } = tab.api.local;
+  await assert.rejects(refuse(), { message: 'Not allowed', code: 403 });
+  await assert.rejects(plain(), { message: 'Returned', code: 500 });
+  await assert.rejects(slow(), { message: 'Too slow', code: 408 });
 });
