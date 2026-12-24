@@ -365,6 +365,21 @@ test('Client / stream', async (t) => {
     assert.strictEqual(uploadedFile.status, 'ended');
   });
 
+  await t.test('uploads a blob in small chunks', async () => {
+    const chunk = 64 * 1024;
+    const text = 'a'.repeat(chunk) + 'b'.repeat(chunk) + 'c'.repeat(5);
+    const bytes = new TextEncoder().encode(text);
+    // One chunk of the size of the file, as some browsers give it
+    const stream = () => ReadableStream.from([bytes]);
+    const blob = { name: 'large', size: bytes.length, stream };
+    const uploader = client.createBlobUploader(blob);
+    await uploader.upload();
+    const { data } = await client.api.test.getStreamData({ id: uploader.id });
+    const sizes = data.map((part) => part.length);
+    assert.deepStrictEqual(sizes, [chunk, chunk, 5]);
+    assert.strictEqual(data.join(''), text);
+  });
+
   await t.test('handles file downloads', async () => {
     const name = 'download-stream';
     const { id } = await client.api.test.download({ name });

@@ -12,7 +12,7 @@ const { wirePlainChunk } = require('../lib/records.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/sealed.js');
 const { createKeys, startServer, responder, initiator } = helpers;
-const { connectRelay, isSealedText } = helpers;
+const { connectRelay, isSealedText, textOf } = helpers;
 
 const isBinary = (data) => typeof data !== 'string';
 
@@ -294,4 +294,67 @@ test('Attack: a chunk replayed to the client', async (t) => {
   await assert.rejects(reading);
   await until(() => codesOf(errors).includes('ERECORD'));
   assert.equal(relay.closes, 1);
+});
+
+// Client whose next call id is known, with a sealed call of it in flight
+const setupKnown = async (t) => {
+  let count = 0;
+  const generateId = () => `known-${++count}`;
+  const parts = await setup(t, { generateId });
+  const { client, relay } = parts;
+  const id = `known-${count + 1}`;
+  const start = () => {
+    const from = relay.sent.length;
+    const args = { ms: 60, value: 'SECRET' };
+    const reply = client.api.secure.slow(args, { timeout: 1000 });
+    reply.catch(() => {});
+    return { reply, sent: () => sealedSince(relay, from).length === 1 };
+  };
+  const isLeaked = () =>
+    relay.received.some((data) => textOf(data).includes('SECRET'));
+  return { ...parts, id, start, isLeaked };
+};
+
+const plain = (packet) => JSON.stringify(packet);
+
+const FORGED = {
+  'packet of an unknown type': (id) => plain({ type: 'x', id }),
+  'packet without a type': (id) => plain({ id }),
+  'event with an id': (id) => plain({ type: 'event', name: 'x/y', id }),
+  callback: (id) => plain({ type: 'callback', id, result: 1 }),
+  'stream end': (id) => plain({ type: 'stream', id, status: 'end' }),
+  'stream init': (id) => plain({ type: 'stream', id, size: -1 }),
+  chunk: (id) => wirePlainChunk(chunkEncode(id, Buffer.from('x'))),
+};
+
+for (const name of Object.keys(FORGED)) {
+  test(`Attack: a plain ${name} for a sealed call`, async (t) => {
+    const { relay, id, start, isLeaked } = await setupKnown(t);
+    const { reply, sent } = start();
+    await until(sent);
+    relay.forge(FORGED[name](id));
+    assert.equal(await reply, 'SECRET');
+    assert.equal(isLeaked(), false);
+  });
+}
+
+test('Attack: a plain stream that fails during a sealed call', async (t) => {
+  const { server, relay, id, start, isLeaked } = await setupKnown(t);
+  const readOne = async (args, context) => {
+    const stream = context.getStream(args.id);
+    await stream.read();
+    await stream.terminate();
+  };
+  server.register('part', { readOne });
+  const chunk = wirePlainChunk(chunkEncode(id, Buffer.from('abcd')));
+  relay.forge(plain({ type: 'stream', id, name: 'x', size: 8 }));
+  relay.forge(chunk);
+  relay.forge(chunk);
+  relay.forge(plain({ type: 'stream', id, status: 'end' }));
+  const { reply, sent } = start();
+  await until(sent);
+  const call = { type: 'call', id: 'hop', method: 'part/readOne' };
+  relay.forge(plain({ ...call, args: { id } }));
+  assert.equal(await reply, 'SECRET');
+  assert.equal(isLeaked(), false);
 });

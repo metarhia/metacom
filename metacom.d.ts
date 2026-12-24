@@ -338,6 +338,8 @@ export class ClientTransport extends Emitter {
   // Optional: stop and restart reading while received data waits
   pause?(): void;
   resume?(): void;
+  // Optional: bytes a received message may have, asked for each
+  limitMessages?(limit: (isBinary: boolean) => number): void;
   cancel(id: string): void;
   announce(id: string): void;
   online(): void;
@@ -389,6 +391,8 @@ export interface RtcChannelOptions {
   maxQueueBytes?: number;
   highWaterBytes?: number;
   maxFragments?: number;
+  // Milliseconds in which a message in fragments has to end or to bring
+  // 64 KiB more, 10000 by default
   assemblyTimeout?: number;
   maxMessageSize?: number;
 }
@@ -432,6 +436,9 @@ export class RtcChannelEndpoint extends Emitter {
   constructor(channel: RTCDataChannel, options?: RtcChannelOptions);
   write(data: string | ArrayBuffer | ArrayBufferView): boolean;
   drain(): Promise<void>;
+  // Bytes a message may have, asked when its first fragment arrives, besides
+  // maxMessageBytes for all of them. A longer one closes the channel
+  limitMessages(limit: ((isBinary: boolean) => number) | null): void;
   close(error?: Error | null): void;
 }
 
@@ -551,6 +558,11 @@ export interface PacketProxy {
 export interface MetacomOptions extends UnclaimedStreamOptions {
   // Direct WebRTC only, per connection. Default 1024.
   maxCalls?: number;
+  // Bytes of a text message a peer over WebRTC may send, 4 MiB by default,
+  // and 256 KiB while the link has no endpoint session. A longer one closes
+  // the link. Texts of a server have no such limit
+  maxTextSize?: number;
+  maxInitialTextSize?: number;
   rtc?: RtcOptions;
   bridge?: RtcBridgeOptions;
   transport?: string;
@@ -694,6 +706,9 @@ export interface PeerOptions extends UnclaimedStreamOptions {
   rtc: RtcOptions | RtcOptions[];
   // Concurrent incoming handlers per peer. Default 1024.
   maxCalls?: number;
+  // Bytes of a text message, see MetacomOptions
+  maxTextSize?: number;
+  maxInitialTextSize?: number;
   generateId?: () => string;
   callTimeout?: number;
   reconnectTimeout?: number;
@@ -836,6 +851,8 @@ export class ServerTransport extends Emitter {
   // Optional: stop and restart reading while received data waits
   pause?(): void;
   resume?(): void;
+  // Optional: bytes a message may have, asked for each one
+  limitMessages?(limit: (isBinary: boolean) => number): void;
   error(code?: number | string, options?: ErrorOptions): void;
   send(obj: object, code?: number): void;
   write(data: string | Buffer, code?: number): boolean | void;
@@ -878,6 +895,7 @@ export class ServerWsTransport extends ServerTransport {
   write(data: string | Buffer): boolean;
   pause(): void;
   resume(): void;
+  limitMessages(limit: (isBinary: boolean) => number): void;
 }
 
 export class ServerEventTransport extends ServerTransport {
@@ -948,8 +966,22 @@ export interface Options extends UnclaimedStreamOptions {
   retry?: number;
   websocketPath?: string;
   generateId?: () => string;
+  // Bytes of an HTTP request body, 4 MiB by default
   maxBodySize?: number;
+  // Bytes of any WebSocket message, 16 MiB by default
   maxMessageSize?: number;
+  // Bytes of a WebSocket text message, 4 MiB by default
+  maxTextSize?: number;
+  // The same while the client has neither an application session nor an
+  // endpoint session, 256 KiB by default
+  maxInitialTextSize?: number;
+  // Bytes of a binary WebSocket message of such a client, 1 MiB by default
+  maxInitialBinarySize?: number;
+  // Milliseconds in which a WebSocket message that has begun has to end or to
+  // bring 64 KiB more, 30000 by default. So a message may take the limit of
+  // its size divided by 64 KiB of them: 256 for the 16 MiB of a binary one.
+  // Output that waits has to move by 1 MiB, or all of it, in each 16 of them
+  messageTimeout?: number;
   // Responder policy for every client
   protection?: ProtectionPolicy;
   // Addresses and subnets of HTTP proxies, such as '10.0.0.1', '10.0.0.0/8'
@@ -1010,6 +1042,9 @@ export class Client extends Emitter {
     options?: Pick<
       Options,
       | 'generateId'
+      | 'maxTextSize'
+      | 'maxInitialTextSize'
+      | 'maxInitialBinarySize'
       | 'maxUnsentBytes'
       | 'maxUnclaimedStreams'
       | 'maxUnclaimedBytes'
@@ -1281,6 +1316,9 @@ export interface WebsocketServerOptions {
   pingInterval?: number;
   maxBuffer?: number;
   closeTimeout?: number;
+  // Milliseconds in which a message that has begun has to end or to bring
+  // 64 KiB more, 30000 by default
+  messageTimeout?: number;
   path?: string;
   verifyClient?: (info: VerifyClientInfo) => boolean;
 }
@@ -1302,6 +1340,9 @@ export interface ConnectionOptions {
   isClient?: boolean;
   maxBuffer?: number;
   closeTimeout?: number;
+  // Milliseconds in which a message that has begun has to end or to bring
+  // 64 KiB more, 30000 by default
+  messageTimeout?: number;
 }
 
 export interface Result<T> {
@@ -1384,6 +1425,10 @@ export declare class Connection extends EventEmitter {
   sendClose(reason?: string, code?: number): void;
   drain(): Promise<void>;
   terminate(): void;
+  // All that was read from the peer, parts of an unfinished frame included
+  readonly bytesReceived: number;
+  // Bytes a message may have, asked when a frame of one arrives
+  limitMessages(limit: (isBinary: boolean) => number): void;
 
   on(
     event: 'message',

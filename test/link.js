@@ -1,5 +1,7 @@
 'use strict';
 
+const v8 = require('node:v8');
+const vm = require('node:vm');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -201,6 +203,70 @@ test('Link: records behind a confirm wait for it and die with it', async () => {
   assert.deepEqual(server.delivered, [], 'nothing opened for the host');
   assert.equal(server.link.endpoint.state, 'failed');
   assert.equal(server.link.endpoint.code, 'EUNTRUSTED');
+});
+
+const SEGMENT_BYTES = 64 * 1024;
+
+// Collected memory is given back in the background, so a test asks again
+const heldBytes = () => {
+  v8.setFlagsFromString('--expose-gc');
+  vm.runInNewContext('gc')();
+  return process.memoryUsage().arrayBuffers;
+};
+
+test('Link: a chunk that waits holds only its bytes', async () => {
+  const gate = Promise.withResolvers();
+  const own = await createKeys();
+  const identity = identityOf(own.keys);
+  const pair = await setup({ identity }, { verify: () => gate.promise });
+  const { client, server } = pair;
+  await until(() => client.link.protectable && client.written.length >= 2);
+  // What a socket read: a small chunk at its start, then other frames
+  const count = 50;
+  const before = heldBytes();
+  for (let i = 0; i < count; i++) {
+    const chunk = wirePlainChunk(chunkEncode('u', Uint8Array.of(i)));
+    const segment = Buffer.allocUnsafeSlow(SEGMENT_BYTES);
+    segment.set(chunk);
+    server.link.receive(segment.subarray(0, chunk.length));
+  }
+  assert.deepEqual(server.delivered, []);
+  const limit = 5 * SEGMENT_BYTES;
+  await until(() => heldBytes() - before < limit, 'Segments held');
+  gate.resolve(true);
+  await until(() => server.delivered.length === count);
+  const values = server.delivered.map((item) => chunkDecode(item.data));
+  assert.deepEqual(
+    values.map(({ payload }) => payload[0]),
+    Array.from({ length: count }, (_, i) => i),
+  );
+});
+
+test('Link: a text that waits for keys is not kept parsed', async () => {
+  const gate = Promise.withResolvers();
+  const own = await createKeys();
+  const identity = identityOf(own.keys);
+  const pair = await setup({ identity }, { verify: () => gate.promise });
+  const { client, server } = pair;
+  await until(() => client.link.protectable && client.written.length >= 2);
+  const heldHeap = () => {
+    heldBytes();
+    return process.memoryUsage().heapUsed;
+  };
+  // Parsed, each empty array takes many times its three characters
+  const count = 4;
+  const list = '[],'.repeat(500 * 1024);
+  const before = heldHeap();
+  for (let i = 0; i < count; i++) {
+    server.link.receive(`{"type":"call","id":"${i}","args":[${list}0]}`);
+  }
+  assert.deepEqual(server.delivered, []);
+  const limit = 3 * count * list.length;
+  await until(() => heldHeap() - before < limit, 'Parsed packets held');
+  gate.resolve(true);
+  await until(() => server.delivered.length === count);
+  const ids = server.delivered.map(({ packet }) => packet.id);
+  assert.deepEqual(ids, ['0', '1', '2', '3']);
 });
 
 test('Link: plain and sealed packets keep their written order', async () => {

@@ -9,8 +9,44 @@
   message the server had stopped reading could be held for days, and a client
   that read one long reply slowly was closed. Each packet that waits counts 256
   bytes besides its own.
+- A text message over WebRTC has at most `maxTextSize` bytes (4 MiB), and
+  `maxInitialTextSize` (256 KiB) while the link has no endpoint session. New
+  options of `Metacom`, `MetacomPeer` and `MetacomProxy`. A longer one closes the
+  link.
+- A text that waits for the endpoint session of its connection is parsed in its
+  turn: before, the parsed packet was kept, many times the size of the text.
+- A WebSocket message within its limit is accepted whatever else arrives in the
+  same read. Before, all bytes that were read together counted as one message.
+- `Server` option `maxMessageSize` defaults to 16 MiB instead of 100 MiB, new
+  `maxInitialBinarySize` (1 MiB) limits a binary message of a client without a
+  session. `createBlobUploader` sends chunks of at most 64 KiB.
+- The WebSocket heartbeat pings only a client that since the last time sent
+  nothing and took no waiting output, and closes it when it stays so. Bytes of
+  an unfinished frame count, and the pong has time for the output ahead of it. A
+  client that has to take output takes 1 MiB, or all of it, in each 16 times
+  `messageTimeout` (8 minutes), else it is closed even if it sends.
+- A WebSocket message above 256 KiB is written to its socket in pieces.
+- `assemblyTimeout` of an RTC channel ends a message only when it brings less
+  than 64 KiB in that time.
+- An unsealed packet or chunk under the id of a sealed call that waits for
+  its reply is dropped, so nothing but its handler's reply settles it. A
+  stream that fails under the id of a running call is answered without it.
+- Refusals of calls that need an endpoint session count towards
+  `maxUnsentBytes` like other replies. A connection is told once that it has no
+  session, further handshake messages are ignored.
+- A stored WebSocket fragment, a chunk of an unclaimed stream and binary data
+  that waits for an endpoint session keep only their own bytes, not the whole
+  buffer they were received in.
+- WebSocket pings that arrive while the socket of their connection still sends
+  something are answered with one pong, for the last of them.
 - The session cookie is `Secure` too when a trusted proxy sends
   `X-Forwarded-Proto: https`.
+- `Server` options `maxTextSize` (4 MiB) and `maxInitialTextSize` (256 KiB,
+  for a client without a session) limit a WebSocket text message, and
+  `messageTimeout` (30 seconds) a message that has begun and neither ends nor
+  brings 64 KiB more in that time, counted while the server reads.
+  `maxBodySize` defaults to 4 MiB instead of 10 MiB. A WebSocket message
+  over its limit is refused by its declared length.
 
 - `finalizeSession` ends the session of every client that holds it, also
   for calls that wait in `proc.enter()`. `session.active` tells whether it

@@ -1,9 +1,14 @@
 'use strict';
 
+const http = require('node:http');
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
+const { chunkEncode } = require('../lib/chunks-node.js');
 const { startServer } = require('./helpers/server.js');
+const sealed = require('./helpers/sealed.js');
 const { maskedText, openRaw } = require('./helpers/raw-ws.js');
 const { until } = require('./helpers/until.js');
 
@@ -77,4 +82,125 @@ test('Server input: a malformed packet is answered with its id', async (t) => {
   client.send({ type: 'call', id: 42, method: 'test/hello' });
   const anonymous = await client.reply('');
   assert.equal(anonymous.error.code, 500);
+});
+
+// Methods of a server where a call can start an application session
+const startLimited = async (t, options) => {
+  const { server, port } = await startServer(t, options);
+  server.register('test', {
+    size: ({ text }) => text.length,
+    enter: (args, { client }) => client.initializeSession('token'),
+    leave: (args, { client }) => client.finalizeSession(),
+  });
+  const client = openRaw(port);
+  t.after(() => client.close());
+  await client.opened();
+  const call = (id, method, args = {}) => {
+    client.send({ type: 'call', id, method: `test/${method}`, args });
+    return client.reply(id);
+  };
+  const closeCode = async () => {
+    const isClose = ({ opcode }) => opcode === 8;
+    await until(() => client.frames.some(isClose));
+    return client.frames.find(isClose).payload.readUInt16BE(0);
+  };
+  return { client, call, closeCode };
+};
+
+const TEXT_LIMITS = { maxTextSize: 4096, maxInitialTextSize: 1024 };
+
+test('Server input: a text is limited more before a session', async (t) => {
+  const { call, client, closeCode } = await startLimited(t, TEXT_LIMITS);
+  const text = 'a'.repeat(2000);
+  assert.equal((await call('a', 'enter')).result, true);
+  assert.equal((await call('b', 'size', { text })).result, 2000);
+  assert.equal((await call('c', 'leave')).result, true);
+  client.send({ type: 'call', id: 'd', method: 'test/size', args: { text } });
+  assert.equal(await closeCode(), 1009);
+});
+
+test('Server input: a text is limited in a session too', async (t) => {
+  const { call, client, closeCode } = await startLimited(t, TEXT_LIMITS);
+  assert.equal((await call('a', 'enter')).result, true);
+  const args = { text: 'a'.repeat(5000) };
+  client.send({ type: 'call', id: 'b', method: 'test/size', args });
+  assert.equal(await closeCode(), 1009);
+});
+
+test('Server input: binary is limited more before a session', async (t) => {
+  const options = { maxMessageSize: 4096, maxInitialBinarySize: 1024 };
+  const { call, client, closeCode } = await startLimited(t, options);
+  const isRefused = ({ error }) => error?.code === 400;
+  assert.equal((await call('a', 'enter')).result, true);
+  // No stream has it: the message itself is accepted
+  client.sendBinary(chunkEncode('x', Buffer.alloc(2000)));
+  await until(() => client.messages.some(isRefused));
+  assert.equal((await call('b', 'leave')).result, true);
+  client.sendBinary(chunkEncode('x', Buffer.alloc(2000)));
+  assert.equal(await closeCode(), 1009);
+});
+
+test('Server input: an endpoint session raises the text limit', async (t) => {
+  const { keys, fingerprint } = await sealed.createKeys();
+  const policy = sealed.responder(keys);
+  const { port } = await sealed.startServer(t, policy, TEXT_LIMITS);
+  const settings = sealed.initiator(fingerprint, { session: 'required' });
+  const { client } = sealed.connectRelay(port, settings);
+  t.after(() => client.close());
+  const text = 'a'.repeat(2000);
+  await client.open();
+  await client.load('secure');
+  const { args } = await client.api.secure.echo({ text });
+  assert.equal(args.text, text);
+});
+
+test('Server input: the default limits', async (t) => {
+  const port = await startHello(t);
+  const request = (bytes) => {
+    const headers = { 'Content-Length': bytes };
+    const path = '/api/test/hello';
+    const options = { host: '127.0.0.1', port, path, method: 'POST', headers };
+    const req = http.request(options);
+    req.on('error', () => {});
+    t.after(() => req.destroy());
+    req.flushHeaders();
+    return req;
+  };
+  const [res] = await once(request(4 * 1024 * 1024 + 1), 'response');
+  res.resume();
+  assert.equal(res.statusCode, 413);
+});
+
+// Header of a final masked frame, its payload is not sent
+const headerOf = (opcode, bytes) => {
+  const header = Buffer.alloc(14);
+  header[0] = 0x80 | opcode;
+  header[1] = 0xff;
+  header.writeUInt32BE(bytes, 6);
+  return header;
+};
+
+// Opcode, whether the client has a session, the limit in bytes
+const DEFAULT_SIZES = [
+  [1, false, 256 * 1024],
+  [2, false, 1024 * 1024],
+  [1, true, 4 * 1024 * 1024],
+  [2, true, 16 * 1024 * 1024],
+];
+
+test('Server input: the default limits of a message', async (t) => {
+  for (const [opcode, hasSession, limit] of DEFAULT_SIZES) {
+    const fits = await startLimited(t);
+    const exceeds = await startLimited(t);
+    if (hasSession) {
+      await fits.call('a', 'enter');
+      await exceeds.call('a', 'enter');
+    }
+    fits.client.socket.write(headerOf(opcode, limit));
+    exceeds.client.socket.write(headerOf(opcode, limit + 1));
+    assert.equal(await exceeds.closeCode(), 1009);
+    await delay(20);
+    const isClose = (frame) => frame.opcode === 8;
+    assert.equal(fits.client.frames.some(isClose), false);
+  }
 });

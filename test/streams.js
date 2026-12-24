@@ -288,6 +288,20 @@ test('StreamQuota: bytes of unclaimed streams have one bound', async () => {
   assert.strictEqual(quota.accepts('c', '\u044f'.repeat(228)), false, 'UTF-8');
 });
 
+test('StreamQuota: an unclaimed chunk holds only its bytes', async () => {
+  const { StreamQuota } = require('../lib/streams.js');
+  const quota = new StreamQuota();
+  const stream = new MetaReadable('a', 'f', 2000, { quota });
+  const segment = Buffer.alloc(1000, 1);
+  await stream.push(segment.subarray(10, 20));
+  await stream.push(segment.subarray(0, 900));
+  const small = await stream.read();
+  const large = await stream.read();
+  assert.deepStrictEqual([...small], new Array(10).fill(1));
+  assert.strictEqual(small.buffer.byteLength, 10);
+  assert.strictEqual(large.buffer, segment.buffer, 'not copied');
+});
+
 test('MetaReadable: waiting counts chunks over highWaterMark', async () => {
   const stream = new MetaReadable('id', 'name', 10, { highWaterMark: 1 });
   await stream.push(new Uint8Array(1));

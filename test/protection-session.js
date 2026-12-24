@@ -721,9 +721,9 @@ test('Session: what waits for a session is bounded', async (t) => {
   const event = JSON.stringify({ type: 'event', name: 'test/x', data: 1 });
   const many = await flood(1100, event);
   assert.deepEqual(many, [{ type: 'metacom:alert', code: 'limit' }]);
-  const megabyte = 'x'.repeat(1024 * 1024);
-  const large = JSON.stringify({ type: 'event', name: 'x', data: megabyte });
-  const big = await flood(5, large);
+  const data = 'x'.repeat(240 * 1024);
+  const large = JSON.stringify({ type: 'event', name: 'x', data });
+  const big = await flood(20, large);
   assert.deepEqual(big, [{ type: 'metacom:alert', code: 'limit' }]);
 });
 

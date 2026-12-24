@@ -8,6 +8,12 @@ const RECONNECT_TIMEOUT_MS = 2 * 1000;
 const CLOSE_TIMEOUT_MS = 1000;
 const SERVICE_UNAVAILABLE = { message: 'Service Unavailable', code: 503 };
 const TEXT_ENCODER = new TextEncoder();
+// A text message is parsed whole while nothing else runs, so it has less
+// room than a binary chunk. Both have less again while their peer has no
+// session
+const MAX_TEXT_BYTES = 4 * 1024 * 1024;
+const MAX_INITIAL_TEXT_BYTES = 256 * 1024;
+const MAX_INITIAL_BINARY_BYTES = 1024 * 1024;
 // A queue drops the slots it took once there are more of them than this
 // and than items left
 const FIFO_COMPACT = 1024;
@@ -54,6 +60,15 @@ const binaryBytes = (data) => {
   }
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   return null;
+};
+
+// Bytes that wait may be a view that keeps the whole buffer they were
+// received in, of which only they are counted. A view that fills most of its
+// buffer is not copied, nor is what is no view: a text, a Blob
+const ownBytes = (data) => {
+  if (!(data instanceof Uint8Array)) return data;
+  const isSmall = data.byteLength * 2 < data.buffer.byteLength;
+  return isSmall ? Uint8Array.prototype.slice.call(data) : data;
 };
 
 const isId = (value) => typeof value === 'string' && value !== '';
@@ -211,6 +226,26 @@ const watchWorker = (container, handlers) => {
     page?.removeEventListener('pagehide', onPageHide);
   };
 };
+
+// Bytes a message of a peer may have
+class MessageLimits {
+  #text = MAX_TEXT_BYTES;
+  #initialText = MAX_INITIAL_TEXT_BYTES;
+  #initialBinary = MAX_INITIAL_BINARY_BYTES;
+
+  constructor(options = {}) {
+    const { maxTextSize, maxInitialTextSize, maxInitialBinarySize } = options;
+    if (maxTextSize) this.#text = maxTextSize;
+    if (maxInitialTextSize) this.#initialText = maxInitialTextSize;
+    if (maxInitialBinarySize) this.#initialBinary = maxInitialBinarySize;
+  }
+
+  // In a session the transport alone limits binary
+  bytes(isBinary, hasSession) {
+    if (isBinary) return hasSession ? Infinity : this.#initialBinary;
+    return hasSession ? this.#text : Math.min(this.#initialText, this.#text);
+  }
+}
 
 // Writers waiting for a send queue to flush
 class Waiters {
@@ -2169,7 +2204,7 @@ const isOver = (wasOver, bytes, mark) =>
 // unsealed, malformed, text or chunk record), the state of a record's
 // opening
 const createInbound = (data) => ({
-  data,
+  data: ownBytes(data),
   size: sizeOf(data),
   packet: undefined,
   kind: '',
@@ -2227,6 +2262,8 @@ class ProtectedLink {
   // Shut: what arrives while the transport drains is not handled
   #closing = false;
   #peerReady = false;
+  // The peer was told that this side has no session for it
+  #isDeclined = false;
   #waiting = new SizedFifo();
   // Reading stops for any of: inbound waiting, unsent bytes, the host
   #paused = false;
@@ -2291,6 +2328,13 @@ class ProtectedLink {
 
   get policy() {
     return this.#policy;
+  }
+
+  // The peer has shown its keys: what it writes from now on is under the
+  // limits of a session, also while its confirm is still being checked
+  get keyed() {
+    const isEstablished = this.#state === 'established';
+    return this.#peerReady || isEstablished || this.#records !== null;
   }
 
   // Values of the endpoint state for a description of the connection
@@ -2404,7 +2448,7 @@ class ProtectedLink {
   // keys it goes sealed like everything else
   refuse(id) {
     const packet = { type: 'callback', id, error: SESSION_REQUIRED };
-    if (!this.#records) return void this.#send(packet);
+    if (!this.#records) return void this.#reply(packet);
     this.write(JSON.stringify(packet), { packet });
   }
 
@@ -2445,6 +2489,7 @@ class ProtectedLink {
     this.#stop();
     this.#discard();
     this.#closing = false;
+    this.#isDeclined = false;
     this.#session = null;
     this.#state = 'off';
     this.#code = '';
@@ -2703,13 +2748,31 @@ class ProtectedLink {
     drain().then(close, close);
   }
 
-  // Handshake messages and alerts go before anything queued for sealing
+  // Handshake messages and alerts go before anything queued for sealing,
+  // whether the peer reads or not: a connection has a few of them. What a
+  // peer can ask for again and again goes through #reply
   #send(packet) {
     try {
       this.#channel.write(JSON.stringify(packet));
     } catch {
       // ignore: the connection is closing, its close ends the session
     }
+  }
+
+  // An unsealed answer of the link itself, limited like any other output
+  #reply(packet) {
+    try {
+      this.#enqueue(JSON.stringify(packet), false);
+    } catch {
+      // ignore: the connection is closing, its close ends the session
+    }
+  }
+
+  // One answer per connection: an honest peer says hello or confirms once
+  #decline() {
+    if (this.#isDeclined) return;
+    this.#isDeclined = true;
+    this.#send(createAlert('unsupported'));
   }
 
   // An unsent call can be withdrawn until sealing assigns a sequence
@@ -2742,6 +2805,12 @@ class ProtectedLink {
     if (!seal && this.#closing) return false;
     if (!seal && this.held) throw sessionFailure('EPROTECTION');
     if (isText) this.#releaseTerminated(data, options.packet);
+    return this.#enqueue(data, seal, options);
+  }
+
+  // Written at once when nothing waits ahead of it
+  #enqueue(data, seal, options) {
+    const isText = typeof data === 'string';
     if (!seal && !this.#pumping && this.#outbox.length === 0) {
       const writable = this.#channel.write(isText ? data : this.#wire(data));
       if (writable === false) this.#pump(Math.max(sizeOf(data), 1));
@@ -3087,11 +3156,9 @@ class ProtectedLink {
   // Few items wait before the peer can be established; after it the bound
   // is in bytes, each item counted with an overhead
   #admit(item) {
-    const isReady =
-      this.#peerReady || this.#state === 'established' || this.#records;
     const count = this.#waiting.length + 1;
     const bytes = this.#waiting.bytes + item.size;
-    if (isReady) {
+    if (this.keyed) {
       const charged = bytes + count * INBOUND_OVERHEAD_BYTES;
       if (charged > MAX_WAITING_BYTES) return false;
     } else if (count > PRE_SESSION_PACKETS || bytes > PRE_SESSION_BYTES) {
@@ -3128,6 +3195,8 @@ class ProtectedLink {
     const records = this.#records;
     const { data } = item;
     if (typeof data === 'string') {
+      // It may wait long for keys, and parsed it takes many times its size
+      if (!records) return false;
       item.packet = jsonParse(data);
       const type = item.packet?.type;
       if (HANDSHAKE_TYPES.includes(type)) return false;
@@ -3135,7 +3204,7 @@ class ProtectedLink {
         item.kind = 'packet';
         return true;
       }
-      if (!records || !isSealedPacket(item.packet)) return false;
+      if (!isSealedPacket(item.packet)) return false;
       this.#start(item, records.openText(item.packet.data), 'text');
       return true;
     }
@@ -3180,11 +3249,12 @@ class ProtectedLink {
     );
   }
 
-  // Binary of this stream must arrive sealed
+  // Binary of this stream must arrive sealed. Under the id of a sealed
+  // call a plain chunk is dropped like a plain packet
   #protectsInbound(id) {
     if (this.#local) return false;
     if (this.#isAllInbound() || this.#streams.has(id)) return true;
-    return this.#ended.has(id);
+    return this.#ended.has(id) || this.#peerCalls.has(id);
   }
 
   #drain() {
@@ -3265,21 +3335,25 @@ class ProtectedLink {
     const isCall = packet?.type === 'call';
     if (!isCall && this.#channel.duplex) return;
     const id = isId(packet?.id) ? packet.id : '';
-    this.#send({ type: 'callback', id, error: SESSION_REQUIRED });
+    this.#reply({ type: 'callback', id, error: SESSION_REQUIRED });
   }
 
   // Plain packet the session says must have come sealed: a reply to a
   // sealed call, a cancel or duplicate of one, an event of the selection,
   // a packet of a protected stream, anything under sealing all. A plain
   // init of a stream only expected protected reaches the host, which
-  // refuses it. Calls reach the host with their sealed flag
+  // refuses it. Calls reach the host with their sealed flag. The host
+  // answers what it can not take under the id it came with, so nothing
+  // plain reaches it under the id of a sealed call it owes a reply to
   #dropsPlain(packet) {
     if (this.#local) return false;
     if (this.#isAllInbound()) return this.#dropped(true);
     const type = packet?.type;
     const id = packet?.id;
     if (type === CONFIRMED_TYPE) return true;
-    if (type === 'call' || type === 'cancel') return this.#peerCalls.has(id);
+    const isOwed = this.#peerCalls.has(id);
+    if (type === 'call' || type === 'cancel') return isOwed;
+    if (isOwed) return this.#dropped(true);
     if (type === 'callback') {
       const isOpen = this.#streams.get(id)?.state === 'open';
       return this.#dropped(isOpen || this.#ownCalls.has(id));
@@ -3389,19 +3463,15 @@ class ProtectedLink {
     // confirmation of its keys, learns it has no session from this alert
     const isConfirm = type === 'metacom:confirm';
     const isTimedOut = isResponder && this.#state === 'unavailable';
-    if (isConfirm && isTimedOut) {
-      return void this.#send(createAlert('unsupported'));
-    }
+    if (isConfirm && isTimedOut) return void this.#decline();
     if (isEngaged) return void this.#fail('EHANDSHAKE', true);
-    if (isHello) this.#send(createAlert('unsupported'));
+    if (isHello) this.#decline();
   }
 
   #answer(packet) {
     const { session: mode, identity } = this.#policy;
     const canAnswer = mode !== 'off' && identity !== null;
-    if (!canAnswer || !this.#channel.duplex) {
-      return void this.#send(createAlert('unsupported'));
-    }
+    if (!canAnswer || !this.#channel.duplex) return void this.#decline();
     const endpointSession = new EndpointSession(this.#policy, 'responder');
     const binding = linkBinding(this.#hops(), 'responder');
     this.#begin(endpointSession);
@@ -3931,6 +4001,9 @@ const RTC_QUEUE_BYTES = 32 * 1024 * 1024;
 const RTC_HIGH_WATER_BYTES = 256 * 1024;
 const RTC_FRAGMENT_LIMIT = 4096;
 const RTC_ASSEMBLY_TIMEOUT_MS = 10 * 1000;
+// A message goes on while each assembly timeout brings so much of it
+const RTC_PROGRESS_BYTES = 64 * 1024;
+const RTC_MESSAGE_LIMIT = 'RTC message limit exceeded';
 const RTC_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const rtcBytes = (data) => {
@@ -4002,6 +4075,7 @@ class RtcChannelEndpoint extends Emitter {
   #assembly = null;
   #waiters = new Waiters();
   #listeners = [];
+  #messageLimit = null;
   closed = false;
 
   constructor(channel, options = {}) {
@@ -4051,6 +4125,12 @@ class RtcChannelEndpoint extends Emitter {
     });
   }
 
+  // Bytes a message may have by whether it is binary, asked when the first
+  // fragment of one arrives. maxMessageBytes applies to every message as well
+  limitMessages(limit) {
+    this.#messageLimit = limit;
+  }
+
   write(data) {
     if (this.closed || this.#channel.readyState !== 'open') {
       throw new Error('RTC channel is not connected');
@@ -4073,7 +4153,7 @@ class RtcChannelEndpoint extends Emitter {
   #checkMessage(length, count) {
     const { messageBytes, fragments } = this.#options;
     if (length <= messageBytes && count <= fragments) return;
-    throw new RangeError('RTC message limit exceeded');
+    throw new RangeError(RTC_MESSAGE_LIMIT);
   }
 
   // Headers are written once the message gets its id
@@ -4130,7 +4210,7 @@ class RtcChannelEndpoint extends Emitter {
   #receive(data) {
     if (this.closed) return;
     const frame = rtcBytes(data);
-    const { messageBytes, fragments, frameBytes, timeout } = this.#options;
+    const { messageBytes, fragments, frameBytes } = this.#options;
     const tooShort = frame.length < RTC_HEADER_BYTES;
     const tooLong = frame.length > frameBytes;
     const magicM = frame[0] === RTC_FRAME_MAGIC_M;
@@ -4157,13 +4237,15 @@ class RtcChannelEndpoint extends Emitter {
       if (offset !== 0 || id !== expected) {
         throw new Error('Invalid RTC message order');
       }
+      const limit = this.#messageLimit?.(kind === 1) ?? messageBytes;
+      if (length > limit) throw new RangeError(RTC_MESSAGE_LIMIT);
       const isWhole = payload.length === length;
       if (isWhole) return void this.#deliver(id, kind, payload);
-      const onTimeout = () => this.close(new Error('RTC assembly timeout'));
-      const timer = setTimeout(onTimeout, timeout);
       const buffer = new Uint8Array(length);
+      const timer = null;
       assembly = { id, length, kind, buffer, offset: 0, count: 0, timer };
       this.#assembly = assembly;
+      this.#watchAssembly(0);
     }
     const idMismatch = assembly.id !== id;
     const lengthMismatch = assembly.length !== length;
@@ -4182,6 +4264,16 @@ class RtcChannelEndpoint extends Emitter {
     clearTimeout(assembly.timer);
     this.#assembly = null;
     this.#deliver(id, kind, assembly.buffer);
+  }
+
+  #watchAssembly(mark) {
+    const assembly = this.#assembly;
+    assembly.timer = setTimeout(() => {
+      const { offset } = assembly;
+      const isMoving = offset - mark >= RTC_PROGRESS_BYTES;
+      if (isMoving) return void this.#watchAssembly(offset);
+      this.close(new Error('RTC assembly timeout'));
+    }, this.#options.timeout);
   }
 
   #deliver(id, kind, payload) {
@@ -4468,6 +4560,7 @@ class ClientRtcTransport extends ClientTransport {
   #opening = null;
   #cycle = 0;
   #peerId = '';
+  #messageLimit = null;
 
   constructor(url) {
     super(url);
@@ -4481,6 +4574,11 @@ class ClientRtcTransport extends ClientTransport {
 
   audience() {
     return `rtc:${this.#peerId}`;
+  }
+
+  // Limit in bytes for each message, see RtcChannelEndpoint.limitMessages
+  limitMessages(limit) {
+    this.#messageLimit = limit;
   }
 
   open(options = {}) {
@@ -4503,6 +4601,7 @@ class ClientRtcTransport extends ClientTransport {
       const endpointOptions = { ...rtc, maxMessageSize };
       const endpoint = new RtcChannelEndpoint(channel, endpointOptions);
       this.#endpoint = endpoint;
+      endpoint.limitMessages(this.#messageLimit);
       endpoint.on('message', (data) => this.emit('message', data));
       endpoint.on('close', (error) => {
         this.#release(error);
@@ -4962,6 +5061,7 @@ class ClientRtcBridgeTransport extends ClientTransport {
   #lastPing = 0;
   #epoch = 0;
   #owner = null;
+  #messageLimit = null;
 
   // Owner tab is local, the network is its WebRTC hop
   hops() {
@@ -4971,6 +5071,19 @@ class ClientRtcBridgeTransport extends ClientTransport {
 
   audience() {
     return `rtc:${this.#options?.peerId ?? ''}`;
+  }
+
+  // Limit in bytes for each message. The owner of the channel passes on what
+  // it receives and does not know whether there is a session
+  limitMessages(limit) {
+    this.#messageLimit = limit;
+  }
+
+  #checkMessage(packet) {
+    if (!this.#messageLimit) return;
+    const limit = this.#messageLimit(typeof packet !== 'string');
+    if (rtcBridgeSize(packet) <= limit) return;
+    throw new RangeError('RTC message limit exceeded');
   }
 
   open(options = {}) {
@@ -5061,6 +5174,7 @@ class ClientRtcBridgeTransport extends ClientTransport {
     if (this.#link) throw new Error('RTC bridge owner already attached');
     this.#generation = generation;
     const link = new RtcBridgeLink(port, generation, (packet) => {
+      this.#checkMessage(packet);
       this.emit('message', packet);
     });
     this.#link = link;
@@ -5459,9 +5573,10 @@ class MetaReadable extends Emitter {
       this.#charged += bytes;
       quota.bytes += bytes;
     }
-    if (this.queue.length <= this.highWaterMark) return this.#enqueue(data);
+    const chunk = quota ? ownBytes(data) : data;
+    if (this.queue.length <= this.highWaterMark) return this.#enqueue(chunk);
     return new Promise((resolve) => {
-      this.#pending.push({ data, resolve });
+      this.#pending.push({ data: chunk, resolve });
     });
   }
 
@@ -6028,6 +6143,8 @@ class LocalRouter {
 // metacom.js
 
 const MAX_RTC_CALLS = 1024;
+// A blob may give all its bytes in one chunk, a server limits a message
+const UPLOAD_CHUNK_BYTES = 64 * 1024;
 
 const selectTransport = (url, options) => {
   if (options.transport) return options.transport;
@@ -6147,6 +6264,7 @@ class Metacom extends Emitter {
       this.#quota = new StreamQuota(options);
     }
     this.#link = this.#createLink(options.protection);
+    this.#limitTexts();
     this.#protection = describeProtection(transport.hops());
     this.#bindTransport();
   }
@@ -6178,6 +6296,15 @@ class Metacom extends Emitter {
       established: () => this.#release(),
       fail: (error) => this.#report(error),
     });
+  }
+
+  // A peer over WebRTC writes what it likes, as a client of a server does.
+  // Binary is not parsed, the channel alone limits it
+  #limitTexts() {
+    const limits = new MessageLimits(this.#options);
+    this.#transport.limitMessages?.((isBinary) =>
+      isBinary ? Infinity : limits.bytes(false, this.#link.keyed),
+    );
   }
 
   // Shared transport, like tab connection to worker, gets one Metacom
@@ -6729,8 +6856,11 @@ class Metacom extends Emitter {
     const upload = async () => {
       try {
         for await (const chunk of blob.stream()) {
-          const isWritable = consumer.write(chunk);
-          if (!isWritable) await consumer.drain();
+          const bytes = binaryBytes(chunk);
+          for (let i = 0; i < bytes.length; i += UPLOAD_CHUNK_BYTES) {
+            const part = bytes.subarray(i, i + UPLOAD_CHUNK_BYTES);
+            if (!consumer.write(part)) await consumer.drain();
+          }
         }
         consumer.end();
       } catch (error) {
@@ -8340,6 +8470,7 @@ class RtcHost extends PeerMode {
     }
     const { rtc, callTimeout, generateId, maxCalls, protection } = options;
     const { maxUnclaimedStreams, maxUnclaimedBytes } = options;
+    const { maxTextSize, maxInitialTextSize } = options;
     this.#peer = peer;
     this.#rtc = rtc;
     this.#policy = createPolicy(protection, 'responder');
@@ -8350,6 +8481,8 @@ class RtcHost extends PeerMode {
       maxCalls,
       maxUnclaimedStreams,
       maxUnclaimedBytes,
+      maxTextSize,
+      maxInitialTextSize,
       reconnectTimeout: options.reconnectTimeout,
       protection: this.#policy,
     };
@@ -8657,6 +8790,7 @@ export {
   encodeEvent,
   emitError,
   binaryBytes,
+  ownBytes,
   isId,
   isStreamList,
   requirePublicAccess,
@@ -8671,6 +8805,7 @@ export {
   expectCall,
   takeCall,
   watchWorker,
+  MessageLimits,
   Waiters,
   Fifo,
   SizedFifo,

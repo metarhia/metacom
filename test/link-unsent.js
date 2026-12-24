@@ -9,6 +9,9 @@ const { setTimeout: delay, setImmediate: settle } = timers;
 const { ProtectedLink } = require('../lib/link.js');
 const { createPolicy } = require('../lib/policy.js');
 const { urlHop } = require('../lib/protection.js');
+const { EndpointSession } = require('../lib/session.js');
+const { createKeys, identityOf } = require('./helpers/sealed.js');
+const { until } = require('./helpers/until.js');
 
 const MARK = 1024;
 const ENTRY = 'x'.repeat(600);
@@ -215,4 +218,66 @@ test('Unsent: a server stops reading a client that reads late', async (t) => {
     Array.from({ length: total }, (_, i) => i),
   );
   assert.equal(client.closed, false);
+});
+
+const HELLO = JSON.stringify({ type: 'metacom:hello' });
+const CONFIRM = JSON.stringify({ type: 'metacom:confirm' });
+const CALL = JSON.stringify({ type: 'call', id: '1', method: 'a/b' });
+const UNSUPPORTED = { type: 'metacom:alert', code: 'unsupported' };
+
+const repeat = (count, action) => {
+  for (let i = 0; i < count; i++) action();
+};
+
+test('Unsent: a stray hello is answered once', () => {
+  const { link, channel } = createFull();
+  repeat(100, () => link.receive(HELLO));
+  repeat(100, () => link.receive(CONFIRM));
+  assert.deepEqual(channel.written.map(JSON.parse), [UNSUPPORTED]);
+  // The next connection of the link gets its own answer
+  link.close();
+  link.open();
+  link.receive(HELLO);
+  assert.equal(channel.written.length, 2);
+  link.close();
+});
+
+test('Unsent: a late confirm is answered once', async (t) => {
+  const { keys } = await createKeys();
+  const identity = identityOf(keys);
+  const { link, channel } = createFull({ identity, timeout: 1000 });
+  const initiator = createPolicy(
+    { verify: () => true, protect: ['a'] },
+    'initiator',
+  );
+  const session = new EndpointSession(initiator, 'initiator');
+  const hello = await session.start('ws://link.test', '');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  link.receive(JSON.stringify(hello));
+  await until(() => channel.written.length === 1);
+  t.mock.timers.tick(1000);
+  repeat(100, () => link.receive(CONFIRM));
+  assert.deepEqual(channel.written.slice(1).map(JSON.parse), [UNSUPPORTED]);
+  link.close();
+});
+
+test('Unsent: refusals of calls count as unsent', async () => {
+  const { keys } = await createKeys();
+  const required = { identity: identityOf(keys), session: 'required' };
+  const cases = [
+    [undefined, (link) => link.refuse('1')],
+    [required, (link) => link.receive(CALL)],
+  ];
+  for (const [protection, refuse] of cases) {
+    const { link, channel } = createFull(protection);
+    repeat(100, () => refuse(link));
+    assert.equal(channel.written.length, 1);
+    assert.deepEqual(channel.events, ['pause']);
+    channel.release();
+    await settle();
+    assert.equal(channel.written.length, 2);
+    const { id, error } = JSON.parse(channel.written[1]);
+    assert.deepEqual([id, error.code], ['1', 'EPROTECTION']);
+    link.close();
+  }
 });

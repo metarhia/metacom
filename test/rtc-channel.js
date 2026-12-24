@@ -128,3 +128,52 @@ test('RTC buffering: one-frame buffers resume at low water', async () => {
   assert.equal(a.sent.length, 1);
   sender.close();
 });
+
+test('RTC framing: a text is refused by its declared length', async () => {
+  const { a, b, sender, receiver } = channelPair({ maxMessageSize: 40 });
+  const received = [];
+  const reasons = [];
+  receiver.on('message', (data) => received.push(data.length));
+  receiver.on('close', (error) => reasons.push(error.message));
+  receiver.limitMessages((isBinary) => (isBinary ? 200 : 100));
+  sender.write('x'.repeat(100));
+  sender.write(new Uint8Array(200));
+  await delay(0);
+  assert.deepEqual(received, [100, 200]);
+  // Only its first fragment arrives, bytes count and not characters
+  a.other = null;
+  sender.write('я'.repeat(51));
+  b.dispatch('message', { data: a.sent.at(-5) });
+  assert.deepEqual(reasons, ['RTC message limit exceeded']);
+  assert.deepEqual(received, [100, 200]);
+  sender.close();
+});
+
+test('RTC framing: a slow message that goes on is not ended', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { a, sender } = channelPair({ highWaterBytes: 1024 * 1024 });
+  const size = 512 * 1024;
+  sender.write(new Uint8Array(size));
+  const frames = a.sent.slice();
+  sender.close();
+  const channel = new RtcMockChannel();
+  channel.open();
+  const endpoint = new RtcChannelEndpoint(channel, { assemblyTimeout: 100 });
+  const received = [];
+  endpoint.on('message', (data) => received.push(data.length));
+  const feed = (count) => {
+    for (const data of frames.splice(0, count)) {
+      channel.dispatch('message', { data });
+    }
+  };
+  // 5 frames of 16 KiB pass 64 KiB, 4 with their headers do not
+  for (let i = 0; i < 4; i++) {
+    feed(5);
+    t.mock.timers.tick(100);
+  }
+  assert.equal(endpoint.closed, false);
+  feed(4);
+  t.mock.timers.tick(100);
+  assert.equal(endpoint.closed, true);
+  assert.deepEqual(received, []);
+});

@@ -177,8 +177,25 @@ application, for example in its database.
   again below a quarter of it. A reply the socket has begun to send is not
   counted, so a connection may hold one of any size besides. A connection above
   the mark has to take 256 KiB, or a quarter of a smaller mark, in each two
-  minutes, else it is closed with alert `limit`. So reading stops for about 96
+  minutes, else it is closed with alert `limit`; where the system holds 2 MiB,
+  see the next point, that needs about 140 kbit/s. So reading stops for about 96
   minutes at most, unless running calls and events add more.
+- Output that waits in the socket has to move by 1 MiB, or all of it if less,
+  in each 16 times `messageTimeout`, 8 minutes, else the connection is closed,
+  whatever the client sends. That is the rate asked of a message, about 17
+  kbit/s. The time is long because a system tells of room in its own buffer only
+  after much of it has left: on a fast link that slows down up to 2 MiB, which
+  then needs about 35 kbit/s. A message is written in pieces of 256 KiB, so a
+  long one that is being read shows it.
+- The WebSocket heartbeat looks every 10 seconds whether anything arrived from
+  the client, a part of an unfinished frame included, or whether it took output
+  that waited for it. A client that did neither gets a ping. Its pong comes only
+  after all output before the ping: it has 30 seconds for each 64 KiB the server
+  sent lately, 8 minutes at most, and is closed 10 seconds after the ping when
+  that was little. So a client that only reads, or whose pong waits behind its
+  own large message, is not taken for dead.
+- Pings of a client that arrive while its socket still sends something get
+  one pong, for the last of them.
 - A stream that a client opened and no handler took with `getStream` is
   unclaimed. A connection holds at most `maxUnclaimedStreams` (4096) of
   them, together at most `maxUnclaimedBytes` (64 MiB), each counting its
@@ -191,8 +208,29 @@ application, for example in its database.
   takes nothing for 30 seconds fails with `400`; a slow reader that keeps
   taking chunks does not, however many wait. At most 64 MiB of one stream
   waits for its reader.
-- A WebSocket message counts 256 bytes for each of its fragments against
-  `maxMessageSize`.
+- A WebSocket text message has at most `maxTextSize` bytes (4 MiB by
+  default), and `maxInitialTextSize` (256 KiB) while the client has no
+  session: neither one the application started or restored for it nor an
+  endpoint session of its connection. A server that takes larger calls
+  without either raises `maxInitialTextSize`. A sealed call is about a
+  third longer than its packet. A binary message, such as a chunk of a
+  stream, has at most `maxMessageSize` (16 MiB), which bounds texts too, and
+  `maxInitialBinarySize` (1 MiB) while the client has no session. An
+  uploader of `createBlobUploader` sends chunks of 64 KiB, `stream.write`
+  sends what it is given as one message. A message past its limit closes the
+  connection with code `1009` once its length is declared, before its payload
+  arrives.
+- A WebSocket message counts 256 bytes for each of its fragments against its
+  limit. In one frame or in many, it goes on while each `messageTimeout` (30
+  seconds) brings 64 KiB of it, about 17 kbit/s: a text of 4 MiB takes 32
+  minutes at most, a binary message of `maxMessageSize` (16 MiB) about 2 hours,
+  a message under 64 KiB one timeout. A slower one closes the connection with
+  `1008`. The time does not run while the server itself has stopped reading the
+  connection, and goes on where it stopped; what has arrived of the message is
+  kept, within its limit, and the pause is bounded above. Browsers built on
+  Chromium fragment large messages, others send them in one frame.
+- The body of an HTTP request has at most `maxBodySize` bytes (4 MiB by
+  default), a longer one is answered `413`.
 
 ### Sending replies before shutdown
 
@@ -550,6 +588,13 @@ most 16 KiB, bounded by the negotiated SCTP limit. Defaults are 16 MiB per
 message, 4096 fragments, a 10-second assembly timeout, a 32 MiB send queue, and
 a 256 KiB buffered high-water mark. `rtc.maxMessageBytes`, `maxFragments`,
 `assemblyTimeout`, `maxQueueBytes`, and `highWaterBytes` configure those bounds.
+A message goes on while each assembly timeout brings 64 KiB of it.
+A text message, which every call, reply and event is, has less room, as on a
+server: `maxTextSize` (4 MiB) and, while the link has no endpoint session,
+`maxInitialTextSize` (256 KiB), options of `MetacomPeer`, of a WebRTC client
+and of a proxy with an RTC bridge. Each end applies its own limits to what it
+receives. A longer text closes the link before it is parsed: calls on it
+reject with `ECONNRESET`. Send larger data as a stream.
 `write()` returns false under backpressure; await `drain()` before continuing.
 Closing settles drain waiters and discards queued frames. Malformed fragments
 close the transport. `rtc.handshakeTimeout` defaults to 10 seconds; the existing
@@ -1120,7 +1165,8 @@ const download = metacom.createReadable({ protect: true });
   it whatever its own selection.
 - An unsealed packet that should have been sealed is dropped: a reply,
   cancel, event, chunk or `terminate` of a sealed call or protected stream,
-  anything under `'*'`. The client reports each drop in `'error'` with
+  any packet or chunk under the id of a sealed call that waits for its
+  reply, anything under `'*'`. The client reports each drop in `'error'` with
   `EPROTECTION`; the call or stream goes on. A protected stream stays
   known until the host lets it go, also when it stops early, and the ids
   of the last 1,024 such streams are kept after that: a plain packet or

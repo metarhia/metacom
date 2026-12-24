@@ -10,6 +10,7 @@ const { Metacom, MetacomPeer } = require('../metacom.js');
 const { until } = require('./helpers/until.js');
 const { watcher } = require('./helpers/watcher.js');
 const { RtcMockPeer, rtcSignals, rtcOptions } = require('./helpers/rtc.js');
+const { createKeys, identityOf } = require('./helpers/sealed.js');
 
 globalThis.RTCPeerConnection = RtcMockPeer;
 
@@ -100,6 +101,62 @@ test('Peer: local RPC, errors, events and bidirectional streams', async (t) => {
     [...new Uint8Array(await (await readable.toBlob()).arrayBuffer())],
     [4, 5, 6],
   );
+});
+
+test('Peer: a text has a limit, a lower one without a session', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const limits = { maxTextSize: 20000, maxInitialTextSize: 4000 };
+  const identity = identityOf(keys);
+  const open = async (hasSession) => {
+    const signaling = rtcSignals();
+    const answering = { session: 'required', identity };
+    const trusting = { session: 'required', trusted: [fingerprint] };
+    const host = new MetacomPeer({
+      rtc: rtcOptions(signaling, 'answerer'),
+      reconnectTimeout: 60000,
+      ...limits,
+      protection: hasSession ? answering : undefined,
+    });
+    const client = Metacom.create('host', {
+      transport: 'webrtc',
+      rtc: rtcOptions(signaling),
+      reconnectTimeout: 60000,
+      ...limits,
+      protection: hasSession ? trusting : undefined,
+    });
+    t.after(() => {
+      client.close();
+      host.close();
+    });
+    host.on('error', () => {});
+    client.on('error', () => {});
+    const seen = [];
+    const measure = ({ text, size }) => {
+      seen.push(text.length);
+      return 'y'.repeat(size);
+    };
+    host.register('test', { measure });
+    await Promise.all([host.open(), client.open()]);
+    const call = async (length, size = 0) => {
+      const args = { text: 'x'.repeat(length), size };
+      const reply = await client.call('test', 'measure', args);
+      return reply.length;
+    };
+    return { call, seen, client };
+  };
+  for (const [hasSession, fits] of [
+    [false, 3000],
+    [true, 19000],
+  ]) {
+    const asked = await open(hasSession);
+    assert.equal(await asked.call(fits, fits), fits);
+    await assert.rejects(asked.call(fits + 2000), { code: 'ECONNRESET' });
+    assert.deepEqual(asked.seen, [fits], 'refused before the handler');
+    // The limit holds for both ends
+    const replied = await open(hasSession);
+    const reply = replied.call(0, fits + 2000);
+    await assert.rejects(reply, { code: 'ECONNRESET' });
+  }
 });
 
 test('Peer: an RTC host rejects an upstream connection or URL', (t) => {

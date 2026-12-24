@@ -60,6 +60,40 @@ const bridgeWorker = (t) => {
   return { scope, worker, source, container };
 };
 
+test('RTC bridge: a long text of the peer is refused', async (t) => {
+  const { worker } = bridgeWorker(t);
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  host.register('test', { text: ({ size }) => 'x'.repeat(size) });
+  const proxy = new MetacomProxy({
+    url: 'host',
+    transport: 'rtc-bridge',
+    bridge: { peerId: 'host', authorize: () => true },
+    maxInitialTextSize: 4000,
+  });
+  proxy.on('error', () => {});
+  host.on('error', () => {});
+  const opening = proxy.open();
+  const accepting = host.open();
+  const bridge = MetacomRtcBridge.attach(worker, rtcOptions(signaling));
+  const transport = new ClientEventTransport('host');
+  const tab = new Metacom('host', transport, { worker });
+  tab.on('error', () => {});
+  t.after(() => {
+    tab.close();
+    proxy.close();
+    bridge.close();
+    host.close();
+  });
+  await Promise.all([opening, accepting, bridge.ready]);
+  await tab.open();
+  const text = await tab.call('test', 'text', { size: 3000 });
+  assert.equal(text.length, 3000);
+  const refused = tab.call('test', 'text', { size: 5000 });
+  await assert.rejects(refused, { code: 503 });
+  await until(() => bridge.closed);
+});
+
 test('RTC bridge: proxy RPC, events, streams and owner loss', async (t) => {
   const { worker, scope } = bridgeWorker(t);
   const signaling = rtcSignals();
