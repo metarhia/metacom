@@ -237,3 +237,52 @@ test('Server input: calls in flight have a limit', async (t) => {
   client.send({ ...CALL, id: 'd' });
   assert.equal((await client.reply('d')).result, 'hi');
 });
+
+const upgradeFrom = async (t, port, origin) => {
+  const headers = origin === null ? {} : { Origin: origin };
+  const client = openRaw(port, { headers });
+  t.after(() => client.close());
+  await until(() => client.status !== 0);
+  return client;
+};
+
+const ORIGIN_CASES = [
+  [{ cors: { origin: 'https://a.test' } }, [101, 403, 403, 101]],
+  [{ cors: { origin: '*' } }, [101, 101, 101, 101]],
+  [{}, [101, 101, 101, 101]],
+  [
+    { cors: { origin: 'https://a.test' }, origins: ['*'] },
+    [101, 101, 101, 101],
+  ],
+  [{ origins: ['https://B.test:8000'] }, [403, 101, 403, 101]],
+  [{ origins: [], websocketPath: '/' }, [403, 403, 403, 101]],
+];
+
+test('Server input: origins that may open a WebSocket', async (t) => {
+  const origins = ['https://a.test', 'https://b.test:8000', 'null', null];
+  for (const [options, statuses] of ORIGIN_CASES) {
+    const { port } = await startServer(t, options);
+    const seen = [];
+    for (const origin of origins) {
+      const { status } = await upgradeFrom(t, port, origin);
+      seen.push(status);
+    }
+    assert.deepEqual(seen, statuses, JSON.stringify(options));
+  }
+  const invalid = [{ origins: 'https://a.test' }, { origins: [''] }];
+  for (const options of invalid) {
+    await assert.rejects(startServer(t, options), TypeError);
+  }
+});
+
+test('Server input: a handler sees the origin of its client', async (t) => {
+  const { server, port } = await startServer(t);
+  const read = (args, { client }) => client.connection.origin;
+  server.register('origin', { read });
+  const call = { type: 'call', id: 'o', method: 'origin/read' };
+  for (const origin of ['https://a.test', null]) {
+    const client = await upgradeFrom(t, port, origin);
+    client.send(call);
+    assert.equal((await client.reply('o')).result, origin ?? '');
+  }
+});

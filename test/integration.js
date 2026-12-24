@@ -146,6 +146,7 @@ test('Integration / Metacom client with Server', async (t) => {
       secure: false,
       localAddress: '127.0.0.1',
       remoteAddress: '127.0.0.1',
+      origin: '',
     });
     assert.strictEqual(frozen, true);
   });

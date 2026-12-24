@@ -1,5 +1,6 @@
 'use strict';
 
+const vm = require('node:vm');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -109,6 +110,11 @@ test('Port: error code survives', async () => {
       throw Object.assign(new Error('Denied'), { code: 403 });
     },
     returned: async () => new Error('Returned', { cause: 1 }),
+    foreign: () => vm.runInNewContext('new TypeError("Not here")'),
+  });
+  await assert.rejects(left.call('svc', 'foreign'), {
+    message: 'Not here',
+    code: 500,
   });
   await assert.rejects(left.call('svc', 'thrown'), { code: 'E_LIMIT' });
   await assert.rejects(left.call('svc', 'coded'), {

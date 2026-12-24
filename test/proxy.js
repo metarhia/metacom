@@ -1,5 +1,6 @@
 'use strict';
 
+const vm = require('node:vm');
 const timers = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -909,13 +910,17 @@ test('MetacomProxy: a returned Error fails the call', async (t) => {
   proxy.register('local', {
     refuse: async () => coded('Not allowed', 403),
     plain: async () => new Error('Returned'),
+    foreign: async () => vm.runInNewContext('new TypeError("Not here")'),
+    data: async () => ({ constructor: { name: 'Error' }, message: 'text' }),
     slow: async () => {
       throw coded('Too slow', 'ETIMEOUT');
     },
   });
   const tab = await connect('tab1');
   await tab.load('local');
-  const { refuse, plain, slow } = tab.api.local;
+  const { refuse, plain, slow, foreign, data } = tab.api.local;
+  await assert.rejects(foreign(), { message: 'Not here', code: 500 });
+  assert.equal((await data()).message, 'text');
   await assert.rejects(refuse(), { message: 'Not allowed', code: 403 });
   await assert.rejects(plain(), { message: 'Returned', code: 500 });
   await assert.rejects(slow(), { message: 'Too slow', code: 408 });

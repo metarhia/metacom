@@ -962,6 +962,28 @@ test('HTTP/2 over TLS returns the request body', TIMEOUT, async () => {
   }
 });
 
+test('an error about a name in SNI is logged escaped', TIMEOUT, async (t) => {
+  const lines = [];
+  const listener = new Listener(
+    tlsOptions({
+      protocols: ['http/1.1'],
+      console: { ...SILENT, error: (text) => lines.push(text) },
+      // Clients choose the name, here it could have any characters
+      secureContext: (name) => {
+        throw new Error(`No context for ${name}\n127.0.0.1\tCALL`);
+      },
+    }),
+  );
+  await listener.listen();
+  t.after(() => listener.close());
+  const { port } = endpoint(listener, 'tcp');
+  await assert.rejects(postTls(port, '', ['http/1.1']));
+  assert.ok(lines.length > 0);
+  for (const line of lines) {
+    assert.match(line, /^Error: No context for localhost\\u\{a\}127/);
+  }
+});
+
 test('ALPN stun.turn delivers plaintext and tls info', TIMEOUT, async () => {
   let seen = null;
   const provider = {

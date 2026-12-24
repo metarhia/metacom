@@ -4,11 +4,21 @@
 
 - A thrown `ETIMEOUT` of a system call, such as a DNS query, is hidden like other
   errors: its text names the host that was asked.
+- An `Error` of another realm, such as a `node:vm` context, returned by a handler
+  of `MetacomPeer` or `MetacomProxy` fails the call as on `Server`.
 - A client with more than `maxUnsentBytes` waiting has to take 256 KiB of it in
   each two minutes. Before, one reply of any size in 30 seconds was enough, so a
   message the server had stopped reading could be held for days, and a client
   that read one long reply slowly was closed. Each packet that waits counts 256
   bytes besides its own.
+- Errors that a handler threw or returned, and others `Server` and `Listener`
+  log, come to the console as text with the message on one line, control
+  characters escaped, and at most 50 frames of the stack below it. A thrown
+  object that is no `Error` gives one line with its message.
+- Errors of `Metacom` that name a stream or a call of its peer show the name on
+  one line of at most 200 characters, control characters escaped.
+- A server logs one line for a connection it closes with `1008` or `1009`.
+  `Connection` of the WebSocket server has the event `refuse` for it.
 - A text message over WebRTC has at most `maxTextSize` bytes (4 MiB), and
   `maxInitialTextSize` (256 KiB) while the link has no endpoint session. New
   options of `Metacom`, `MetacomPeer` and `MetacomProxy`. A longer one closes the
@@ -48,11 +58,26 @@
   something are answered with one pong, for the last of them.
 - The session cookie is `Secure` too when a trusted proxy sends
   `X-Forwarded-Proto: https`.
+- `Server` option `origins` lists the origins that may open a WebSocket, others
+  get `403`. By default it is `cors.origin`, or any origin when that is not
+  set or is `'*'`. `client.connection` has `origin`.
 - `Server` option `maxCalls` (1024): calls in flight of one connection, a call
   past them is answered `429`.
 - `MetacomRouter` option `maxCalls` (1024) limits the running handlers of a
   port that is not local. A stream it refuses under the id of a running call
   of the same port is answered without the id.
+- `Server` option `maxMalformedPackets` (8): a connection that sends more
+  packets that break the protocol is closed.
+- Errors in packets are logged as one line without a stack; text of the client
+  in the log is escaped and cut to 200 characters. `getStream` and
+  `createStream` leave the stream id out of the errors they throw.
+- The HTTP client transport does not follow redirects, the call fails with
+  `503`.
+- `Server` answers a returned value as an error only if it is one by type, of
+  this or another `node:vm` context. Data with a `constructor` field is data.
+- `load` does not install methods named as members of the unit emitter, such
+  as `emit` and `on`, nor `then`; `client.call` reaches them.
+- A rejection of a listener of a unit event is reported in `'error'`.
 - `context.getStream` in an unsealed call throws `EPROTECTION` for a sealed
   stream. A sealed stream replaces an unsealed one with its id.
 - `Server` options `maxTextSize` (4 MiB) and `maxInitialTextSize` (256 KiB,

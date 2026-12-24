@@ -477,6 +477,8 @@ export class Metacom extends Emitter {
   static transport: typeof TRANSPORTS;
 
   url: string;
+  // Loaded units. A method named as a member of Emitter, or `then`, is not
+  // here, only in call()
   api: Record<string, Emitter>;
   readonly active: boolean;
   // Facts about the path of this connection, also while it is closed
@@ -887,6 +889,8 @@ export interface WebSocketPeerInfo {
   readonly secure: boolean;
   readonly localAddress: string;
   readonly remoteAddress: string;
+  // Origin of the page that opened it, empty for a client that sent none
+  readonly origin: string;
 }
 
 export class ServerWsTransport extends ServerTransport {
@@ -961,6 +965,9 @@ export interface Options extends UnclaimedStreamOptions {
   protocol?: string;
   ports?: Array<number>;
   cors?: { origin: string };
+  // Origins of pages that may open a WebSocket, ['*'] for any. By default
+  // cors.origin when it is set, else any. A client without an Origin may
+  origins?: Array<string>;
   nagle?: boolean;
   key?: string;
   cert?: string;
@@ -986,6 +993,9 @@ export interface Options extends UnclaimedStreamOptions {
   // Calls in flight of one connection, 1024 by default; past them a new one
   // is answered 429
   maxCalls?: number;
+  // Packets that break the protocol a connection may send, 8 by default;
+  // the next one closes it
+  maxMalformedPackets?: number;
   // Milliseconds in which a WebSocket message that has begun has to end or to
   // bring 64 KiB more, 30000 by default. So a message may take the limit of
   // its size divided by 64 KiB of them: 256 for the 16 MiB of a binary one.
@@ -1055,6 +1065,7 @@ export class Client extends Emitter {
       | 'maxTextSize'
       | 'maxInitialTextSize'
       | 'maxInitialBinarySize'
+      | 'maxMalformedPackets'
       | 'maxUnsentBytes'
       | 'maxUnclaimedStreams'
       | 'maxUnclaimedBytes'
@@ -1063,6 +1074,8 @@ export class Client extends Emitter {
   error(code: number, options?: ErrorOptions): void;
   // Answers a call that needed an endpoint session with EPROTECTION
   refuse(id: string, method?: string): void;
+  // Answers an error in a packet and logs it as one line without a stack
+  refusePacket(code: number, id: string, error?: Error | null): void;
   // protect: seal the packet or throw EPROTECTION
   send(
     obj: object,
@@ -1451,4 +1464,9 @@ export declare class Connection extends EventEmitter {
   on(event: 'error', listener: (error: Error) => void): this;
   on(event: 'close', listener: () => void): this;
   on(event: 'pong', listener: (payload: Buffer) => void): this;
+  // Before the error of a connection closed for a limit, with 1008 or 1009
+  on(
+    event: 'refuse',
+    listener: (refusal: { code: number; reason: string }) => void,
+  ): this;
 }

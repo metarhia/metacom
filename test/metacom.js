@@ -456,7 +456,8 @@ test('Client / terminates streams on disconnect', async (t) => {
   await closed;
   await timers.setTimeout(10);
   assert.strictEqual(stream.status, 'terminated');
-  assert.throws(() => client.getStream(id), /is not initialized/);
+  const message = 'Stream is not initialized';
+  assert.throws(() => client.getStream(id), { message });
 });
 
 test('Client / HTTP rejects call on failed request', async (t) => {
@@ -480,6 +481,27 @@ test('Client / HTTP rejects call on failed request', async (t) => {
   await assert.rejects(unreachable.load('test'), { code: 503 });
   await assert.rejects(gateway.load('test'), { code: 502 });
   assert.ok(Date.now() - start < options.callTimeout);
+});
+
+test('Client / HTTP does not follow a redirect', async (t) => {
+  const urls = [];
+  const httpServer = http.createServer((req, res) => {
+    req.resume();
+    urls.push(req.url);
+    const isFirst = req.url === '/api';
+    const status = isFirst ? 307 : 200;
+    const headers = { Location: '/other', 'Content-Type': 'application/json' };
+    res.writeHead(status, headers);
+    res.end('{}');
+  });
+  await listen(httpServer, 0);
+  t.after(() => void httpServer.close());
+  const { port } = httpServer.address();
+  const client = await Metacom.connect(`http://127.0.0.1:${port}/api`);
+  t.after(() => client.close());
+  const refused = client.call('auth', 'signIn', { password: 'secret' });
+  await assert.rejects(refused, { code: 503 });
+  assert.deepEqual(urls, ['/api']);
 });
 
 test('Client / a late restore leaves the queue to the next', async (t) => {
@@ -629,6 +651,48 @@ const startFake = async (t, options = {}) => {
   return { client, transport, errors };
 };
 
+test('Client / a unit keeps its own members', async (t) => {
+  const { client, transport, errors } = await startFake(t);
+  const names = ['emit', 'on', '__proto__', 'constructor', 'then', 'send'];
+  const listed = names.map((name) => [name, {}]);
+  transport.answer = ({ id, method }) => {
+    const isIntrospection = method === 'system/introspect';
+    const chat = Object.fromEntries(listed);
+    const result = isIntrospection ? { chat } : 'sent';
+    transport.push({ type: 'callback', id, result });
+  };
+  await client.load('chat');
+  await client.load('chat');
+  const { chat } = client.api;
+  assert.deepEqual(Object.keys(chat), ['send']);
+  assert.ok(chat instanceof metautil.Emitter);
+  const events = [];
+  chat.on('message', (data) => events.push(data));
+  transport.push({ type: 'event', name: 'chat/message', data: 1 });
+  assert.deepEqual(events, [1]);
+  assert.equal(await chat.send(), 'sent');
+  const methods = transport.sent.map(({ method }) => method);
+  const introspect = 'system/introspect';
+  assert.deepEqual(methods, [introspect, introspect, 'chat/send']);
+  assert.deepEqual(errors, []);
+});
+
+test('Client / a failed event listener is reported', async (t) => {
+  const { client, transport, errors } = await startFake(t);
+  transport.answer = ({ id }) => {
+    transport.push({ type: 'callback', id, result: { chat: {} } });
+  };
+  await client.load('chat');
+  client.api.chat.on('message', async () => {
+    throw new Error('Listener failed');
+  });
+  transport.push({ type: 'event', name: 'chat/message', data: 1 });
+  transport.push({ type: 'event', name: 'constructor/message', data: 1 });
+  transport.push({ type: 'event', name: '__proto__/message', data: 1 });
+  await timers.setImmediate();
+  assert.deepEqual(errors, ['Listener failed']);
+});
+
 const streamInit = (id, size = 1000) => ({
   type: 'stream',
   id,
@@ -660,6 +724,37 @@ test('Client / streams nobody claimed share a quota', async (t) => {
   await timers.setImmediate();
   assert.equal(errors.length, 1, 'over the bytes');
   assert.throws(() => client.getStream('d'), /not initialized/);
+});
+
+test('Client / errors show names of the peer on one line', async (t) => {
+  const { transport, errors } = await startFake(t, {});
+  const reported = async (data) => {
+    errors.length = 0;
+    transport.push(data);
+    await timers.setImmediate();
+    assert.equal(errors.length, 1);
+    return errors[0];
+  };
+  const forged = `x\n203.0.113.9\tCALL\u001b[2J\u2028${'y'.repeat(200)}`;
+  const shown = 'x\\u{a}203.0.113.9\\u{9}CALL\\u{1b}[2J\\u{2028}yyy';
+  const named = {
+    type: 'stream',
+    id: 's',
+    name: `${forged}${forged}`,
+    size: 1,
+  };
+  transport.push(named);
+  const chunk = chunkEncode(forged, Buffer.alloc(1));
+  for (const data of [
+    { type: 'stream', id: forged, status: 'end' },
+    chunk,
+    named,
+  ]) {
+    const message = await reported(data);
+    assert.ok(message.includes(`Stream ${shown}`), message);
+    assert.doesNotMatch(message, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    assert.ok(message.length < 300, `${message.length} characters`);
+  }
 });
 
 test('Client / a stream nobody claimed expires', async (t) => {

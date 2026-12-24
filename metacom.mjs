@@ -14,6 +14,9 @@ const TEXT_ENCODER = new TextEncoder();
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 const MAX_INITIAL_TEXT_BYTES = 256 * 1024;
 const MAX_INITIAL_BINARY_BYTES = 1024 * 1024;
+const MAX_LOG_TEXT = 200;
+// Control and format characters, line and paragraph separators
+const LOG_UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 // A queue drops the slots it took once there are more of them than this
 // and than items left
 const FIFO_COMPACT = 1024;
@@ -128,6 +131,12 @@ class MetacomError extends Error {
   }
 }
 
+// A returned error, also one of another realm: a sandbox of node:vm, a frame.
+// Names in data do not make one
+const isErrorValue = (value) =>
+  value instanceof Error ||
+  Object.prototype.toString.call(value) === '[object Error]';
+
 // Code of a call whose handler threw: its own numeric code, 408 for a
 // timeout, EPROTECTION as it is. Pass null to distinguish a private error
 // from a public 500. An error of a system call, such as a timeout of the
@@ -225,6 +234,15 @@ const watchWorker = (container, handlers) => {
     container?.removeEventListener('controllerchange', onControllerChange);
     page?.removeEventListener('pagehide', onPageHide);
   };
+};
+
+const escapeChar = (char) => `\\u{${char.codePointAt(0).toString(16)}}`;
+
+// Text with parts a peer wrote, for a line of the log or of an error
+const logText = (text, limit = MAX_LOG_TEXT) => {
+  const isLong = text.length > limit;
+  const shown = isLong ? `${text.slice(0, limit)}...` : text;
+  return shown.replace(LOG_UNSAFE, escapeChar);
 };
 
 // Bytes a message of a peer may have
@@ -2732,7 +2750,7 @@ class ProtectedLink {
 
   // What was written, an alert among it, goes first; a peer that does not
   // read it is closed after CLOSE_TIMEOUT_MS
-  #shut() {
+  #shut(reason = '') {
     this.#closing = true;
     let isClosed = false;
     let timer = null;
@@ -2740,7 +2758,7 @@ class ProtectedLink {
       if (isClosed) return;
       isClosed = true;
       clearTimeout(timer);
-      this.#channel.close();
+      this.#channel.close(reason);
     };
     const drain = this.#channel.drain;
     if (!drain) return void close();
@@ -2955,7 +2973,7 @@ class ProtectedLink {
       rememberBounded(this.#ended, id);
       return;
     }
-    this.#overflow();
+    this.#overflow('Too many streams at once');
   }
 
   // A chunk is sealed when its stream is protected; a chunk the host
@@ -2976,7 +2994,7 @@ class ProtectedLink {
   #startSealing(entry) {
     const records = this.#records;
     if (records.exhausted) {
-      this.#overflow();
+      this.#overflow('The keys sealed as many records as they may');
       return false;
     }
     if (entry.text) {
@@ -3075,7 +3093,10 @@ class ProtectedLink {
     const isDirect = !this.#records && !isBlob(data);
     if (isIdle && isDirect) return void this.#handle(data);
     const item = createInbound(data);
-    if (!this.#admit(item)) return void this.#overflow();
+    if (!this.#admit(item)) {
+      const subject = this.keyed ? 'delivery' : 'the endpoint session';
+      return void this.#overflow(`Too much waits for ${subject}`);
+    }
     this.#waiting.push(item);
     this.#drain();
   }
@@ -3127,7 +3148,9 @@ class ProtectedLink {
       const passed = this.#transportBytes() - this.#sentBefore;
       if (passed >= this.#unsentProgress()) this.#restartUnsent();
       const idleMs = Date.now() - this.#sentAt;
-      if (idleMs >= UNSENT_TIMEOUT_MS) return void this.#overflow();
+      if (idleMs >= UNSENT_TIMEOUT_MS) {
+        return void this.#overflow('The client does not read what waits');
+      }
       this.#unsentTimer = setTimeout(check, UNSENT_TIMEOUT_MS - idleMs);
     };
     this.#unsentTimer = setTimeout(check, UNSENT_TIMEOUT_MS);
@@ -3167,11 +3190,12 @@ class ProtectedLink {
     return true;
   }
 
-  #overflow() {
+  // Not a failure: the next connection starts anew. The host learns why
+  #overflow(reason) {
     this.#stop();
     this.#discard();
     this.#send(createAlert('limit'));
-    this.#shut();
+    this.#shut(reason);
   }
 
   // Sequence numbers in arrival order, as far as what waits ahead allows:
@@ -3525,7 +3549,7 @@ class ProtectedLink {
       this.#closing = true;
       this.#stop();
       this.#discard();
-      return void this.#channel.close();
+      return void this.#channel.close('Closed by an alert of the client');
     }
     const failureCode = ALERT_CODES[code];
     const isInitiator = this.#role === 'initiator';
@@ -4528,7 +4552,9 @@ class ClientHttpTransport extends ClientTransport {
     const headers = { 'Content-Type': 'application/json' };
     const controller = new AbortController();
     const { signal } = controller;
-    const options = { method: 'POST', headers, body: data, signal };
+    // A redirect would post the call to a host that `protection` does not name
+    const redirect = 'error';
+    const options = { method: 'POST', headers, body: data, signal, redirect };
     this.#requests.set(id, controller);
     try {
       const response = await fetch(this.url, options);
@@ -6127,7 +6153,7 @@ class LocalRouter {
     try {
       const result = await handler(args, context);
       if (signal.aborted) return;
-      if (result instanceof Error) {
+      if (isErrorValue(result)) {
         const code = result.code ?? 500;
         return void this.sendError(port, id, { message: result.message, code });
       }
@@ -6747,7 +6773,7 @@ class Metacom extends Emitter {
   #claimStream(id, sealed) {
     const stream = this.#streams.get(id);
     if (!(stream instanceof MetaReadable)) {
-      throw new Error(`Stream ${id} is not initialized`);
+      throw new Error('Stream is not initialized');
     }
     const isSealed = !this.#expected.has(id) && !this.#unsealed.has(stream);
     const isRefused = sealed !== undefined && sealed !== isSealed;
@@ -6917,14 +6943,15 @@ class Metacom extends Emitter {
     const route = split(packet.name, '/');
     const unit = route[0];
     const eventName = route[1];
-    const metacomUnit = this.api[unit];
-    if (metacomUnit) metacomUnit.emit(eventName, packet.data);
+    if (!Object.hasOwn(this.api, unit)) return;
+    const emitted = this.api[unit].emit(eventName, packet.data);
+    emitted.catch((error) => this.#report(error));
   }
 
   #handleCallback(packet) {
     const { id } = packet;
     const pending = takeCall(this.#calls, id);
-    if (!pending) throw new Error(`Callback ${id} not found`);
+    if (!pending) throw new Error(`Callback ${logText(id)} not found`);
     const { error, result } = packet;
     if (error) return void pending.reject(new MetacomError(error));
     pending.resolve(result);
@@ -6948,7 +6975,7 @@ class Metacom extends Emitter {
       // one: the sealed one takes its place, readers of the plain one fail
       const isForged = sealed && this.#unsealed.has(stream);
       if (stream && !isForged) {
-        throw new Error(`Stream ${name} is already initialized`);
+        throw new Error(`Stream ${logText(name)} is already initialized`);
       }
       if (isForged) {
         this.#streams.delete(id);
@@ -6961,7 +6988,7 @@ class Metacom extends Emitter {
       if (!sealed) this.#unsealed.add(readable);
       return;
     }
-    if (!stream) throw new Error(`Stream ${id} is not initialized`);
+    if (!stream) throw new Error(`Stream ${logText(id)} is not initialized`);
     const isEnd = status === 'end';
     if (!isEnd && status !== 'terminate') return;
     try {
@@ -7003,11 +7030,13 @@ class Metacom extends Emitter {
     const { id, payload } = chunkDecode(byteView);
     const stream = this.#streams.get(id);
     if (!stream) {
-      if (!this.#proxy) throw new Error(`Stream ${id} is not initialized`);
+      if (!this.#proxy) {
+        throw new Error(`Stream ${logText(id)} is not initialized`);
+      }
       return void this.#proxy.binary(id, byteView, sealed);
     }
     if (!(stream instanceof MetaReadable)) {
-      throw new Error(`Stream ${id} is not readable`);
+      throw new Error(`Stream ${logText(id)} is not readable`);
     }
     try {
       await stream.push(payload);
@@ -7051,13 +7080,14 @@ class Metacom extends Emitter {
     }
   }
 
-  // Unit emitter is reused to keep event listeners
+  // Unit emitter is reused to keep event listeners. Names of its own members
+  // are not installed, nor `then`, which would make the unit a promise
   #addMethods(unit, names, made) {
     const methods = this.api[unit] ?? new Emitter();
     this.api[unit] = methods;
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      if (Object.hasOwn(methods, name)) continue;
+      if (name in methods || name === 'then') continue;
       methods[name] = (args, options) => this.call(unit, name, args, options);
       made.add(name);
     }
@@ -8479,7 +8509,7 @@ class PortLink extends PeerMode {
       const context = { peer: this.#peer, signal };
       const result = await handler(args, context);
       if (signal.aborted) return;
-      const isFailure = result instanceof Error;
+      const isFailure = isErrorValue(result);
       if (isFailure) return void this.#reply(failurePacket(id, result));
       this.#reply({ type: 'callback', id, result });
     } catch (error) {
@@ -8847,6 +8877,7 @@ export {
   readProtectOption,
   registerUnit,
   MetacomError,
+  isErrorValue,
   codeOf,
   cancelReason,
   resetReason,
@@ -8855,6 +8886,7 @@ export {
   expectCall,
   takeCall,
   watchWorker,
+  logText,
   MessageLimits,
   Waiters,
   Fifo,

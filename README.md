@@ -232,6 +232,19 @@ application, for example in its database.
 - A connection has at most `maxCalls` (1024) calls in flight, running or
   waiting in the queue of their procedure; a new one is answered `429`. A
   cancelled call counts until its handler returns.
+- A connection may send `maxMalformedPackets` (8) packets that break the
+  protocol: text that is not JSON, an unknown type, a missing or wrong
+  field. Each is answered, the next one closes the connection. A chunk or
+  an end of a stream the server no longer has is answered `400` and does
+  not count.
+- An error in a packet is logged as one line without a stack. Text of the
+  client in it is cut to 200 characters, its control characters are
+  escaped. Errors of handlers are logged with their stack and causes: the
+  message cut to 1000 characters and escaped, so only frames, at most 50, are on
+  lines of their own.
+- A connection the server closes for one of these limits, with code `1008` or
+  `1009`, leaves one line with the source, the code and the reason. A failed
+  endpoint session leaves one with its own code instead.
 - The body of an HTTP request has at most `maxBodySize` bytes (4 MiB by
   default), a longer one is answered `413`.
 
@@ -292,6 +305,27 @@ choose `source`. For nginx use
 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and
 `proxy_set_header X-Forwarded-Proto $scheme;`, which makes the session
 cookie `Secure`.
+
+### Origins of WebSocket clients
+
+CORS does not limit WebSocket connections: a page of any site can open one
+from the browser of its visitor. `origins` lists the origins that may, any
+other one is refused with `403`:
+
+```js
+const server = new Server(application, {
+  host,
+  port,
+  protocol: 'http',
+  origins: ['https://example.com', 'https://chat.example.com:8443'],
+});
+```
+
+Without `origins` only `cors.origin` may, or any origin when it is not set
+or is `'*'`. `origins: ['*']` accepts any in each case. A server that also
+serves its own pages lists their origin too. A client that sends no
+`Origin`, as programs other than browsers do, is accepted. A handler reads
+the origin in `context.client.connection.origin`.
 
 ## Listener
 
@@ -494,7 +528,9 @@ Both ends can call at once. Pass the `peerId` from `connect` to
 single object. With an array, give a distinct ID to each peer and select
 one for each call or stream. A missing peer or method gives `503`.
 To call a known method without loading its unit, use
-`client.call(unit, name, args, options)`.
+`client.call(unit, name, args, options)`. It is also the way to a method
+that `load` leaves out because a unit has its own member of that name:
+`emit`, `on`, `once`, `off`, `clear` and others of `Emitter`, or `then`.
 
 Register client handlers before `open()` if the host calls on `connect`.
 Only those handlers are available to the host. Loading a unit exposes
@@ -916,6 +952,8 @@ metacom.on('protection', (protection) => {}); // open, close, any change
   certificate matches the fingerprint of the session description that
   signaling delivered; `'verified'` means both fingerprints are bound into an
   established endpoint session whose peer key was verified.
+- A call over HTTP does not follow a redirect to another address, which the
+  hop would not name. It fails with `503`.
 - `loopback` is true for `localhost`, `*.localhost`, `127.0.0.0/8`, `::1` and
   `::ffff:127.0.0.0/104`, taken from the URL the client opened or from the
   accepted socket, never from anything the remote side says. It is the fact

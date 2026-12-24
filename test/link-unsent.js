@@ -37,8 +37,10 @@ const createFull = (protection = {}, maxUnsentBytes = MARK) => {
       }),
     bytesSent: () => channel.passed,
     deliver: () => {},
-    close: () => {
+    reason: '',
+    close: (reason) => {
       channel.closed = true;
+      channel.reason = reason;
     },
     pause: () => channel.events.push('pause'),
     resume: () => channel.events.push('resume'),
@@ -112,6 +114,7 @@ test('Unsent: a peer that never reads is closed', async (t) => {
   t.mock.timers.tick(1000);
   await settle();
   assert.equal(channel.closed, true);
+  assert.equal(channel.reason, 'The client does not read what waits');
 });
 
 test('Unsent: a slow reader is not closed', async (t) => {
