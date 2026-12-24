@@ -22,6 +22,7 @@ const { ProtocolClient } = require('./websocket/protocolClient.js');
 
 const TIMEOUT = { timeout: 5000 };
 const PREFIX_LIMIT = 16 * 1024;
+const EMPTY = Buffer.alloc(0);
 const STUN_COOKIE = 0x2112a442;
 const FIXTURES = path.join(__dirname, 'fixtures');
 const TLS_KEY = fs.readFileSync(path.join(FIXTURES, 'turn-key.pem'));
@@ -962,6 +963,19 @@ test('HTTP/2 over TLS returns the request body', TIMEOUT, async () => {
   }
 });
 
+const connectH2 = (t, port) => {
+  const client = http2.connect(`https://127.0.0.1:${port}`, {
+    rejectUnauthorized: false,
+    servername: 'localhost',
+  });
+  client.on('error', () => {});
+  t.after(() => client.destroy());
+  return client;
+};
+
+const H2_REPLY = Buffer.alloc(300 * 1024, 'a');
+const { NGHTTP2_NO_ERROR } = http2.constants;
+
 test('an error about a name in SNI is logged escaped', TIMEOUT, async (t) => {
   const lines = [];
   const listener = new Listener(
@@ -981,6 +995,134 @@ test('an error about a name in SNI is logged escaped', TIMEOUT, async (t) => {
   assert.ok(lines.length > 0);
   for (const line of lines) {
     assert.match(line, /^Error: No context for localhost\\u\{a\}127/);
+  }
+});
+
+test('HTTP/2 lets go a reply its client reset', TIMEOUT, async (t) => {
+  const streams = [];
+  const h2 = (request, response) => {
+    streams.push(request.stream);
+    if (request.url === '/ended') response.end(H2_REPLY);
+    else response.write(H2_REPLY);
+  };
+  const options = tlsOptions({ protocols: ['h2'], handlers: { h2 } });
+  const listener = new Listener(options);
+  await listener.listen();
+  t.after(() => listener.close());
+  const client = connectH2(t, endpoint(listener, 'tcp').port);
+  for (const path of ['/ended', '/open']) {
+    const request = client.request({ ':path': path });
+    await once(request, 'response');
+    // More waits than the window of the client takes
+    request.close(NGHTTP2_NO_ERROR);
+  }
+  await until(() => streams.every((stream) => stream.destroyed));
+  assert.strictEqual(streams.length, 2);
+});
+
+test('HTTP/2 sends all of a reply that is read late', TIMEOUT, async (t) => {
+  const h2 = (request, response) => {
+    if (request.url === '/read') request.resume();
+    response.end(H2_REPLY);
+  };
+  const options = tlsOptions({ protocols: ['h2'], handlers: { h2 } });
+  const listener = new Listener(options);
+  await listener.listen();
+  t.after(() => listener.close());
+  const client = connectH2(t, endpoint(listener, 'tcp').port);
+  const load = async (path) => {
+    // The client ends its side long before it reads the reply
+    const request = client.request({ ':method': 'POST', ':path': path });
+    request.end('body');
+    await once(request, 'response');
+    await delay(20);
+    let size = 0;
+    for await (const chunk of request) size += chunk.length;
+    return size;
+  };
+  const paths = ['/read', '/ignored', '/read', '/ignored'];
+  const sizes = await Promise.all(paths.map(load));
+  assert.deepStrictEqual(sizes, Array(4).fill(H2_REPLY.length));
+});
+
+// Client frames of HTTP/2: the preface, empty SETTINGS and GET requests that
+// do not wait for the settings of the server
+const H2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n');
+const h2Frame = (type, flags, id, payload) => {
+  const header = Buffer.alloc(9);
+  header.writeUIntBE(payload.length, 0, 3);
+  header[3] = type;
+  header[4] = flags;
+  header.writeUInt32BE(id, 5);
+  return Buffer.concat([header, payload]);
+};
+// Of the static table: :method GET, :scheme https, :path /; then :authority
+const H2_AUTHORITY = Buffer.from('localhost');
+const H2_HEADERS = Buffer.concat([
+  Buffer.from([0x82, 0x87, 0x84, 0x41, H2_AUTHORITY.length]),
+  H2_AUTHORITY,
+]);
+
+const h2Requests = (count) => {
+  const frames = [H2_PREFACE, h2Frame(4, 0, 0, EMPTY)];
+  // END_STREAM and END_HEADERS, odd ids
+  for (let i = 0; i < count; i++) {
+    frames.push(h2Frame(1, 5, i * 2 + 1, H2_HEADERS));
+  }
+  return Buffer.concat(frames);
+};
+
+test('HTTP/2 streams of a connection have a limit', TIMEOUT, async (t) => {
+  const replies = [];
+  const h2 = (request, response) => void replies.push(response);
+  const options = { protocols: ['h2'], handlers: { h2 } };
+  for (const [maxConcurrentStreams, limit] of [
+    [undefined, 100],
+    [2, 2],
+  ]) {
+    replies.length = 0;
+    const listener = new Listener(
+      tlsOptions({ ...options, maxConcurrentStreams }),
+    );
+    await listener.listen();
+    t.after(() => listener.close());
+    const { port } = endpoint(listener, 'tcp');
+    const socket = tls.connect({
+      port,
+      host: '127.0.0.1',
+      rejectUnauthorized: false,
+      servername: 'localhost',
+      ALPNProtocols: ['h2'],
+    });
+    socket.on('error', () => {});
+    t.after(() => socket.destroy());
+    await once(socket, 'secureConnect');
+    socket.write(h2Requests(limit + 5));
+    await until(() => replies.length >= limit);
+    // A client that keeps to the limit has its other requests wait
+    const client = connectH2(t, port);
+    await once(client, 'remoteSettings');
+    const status = async () => {
+      const request = client.request({ ':path': '/' });
+      const [headers] = await once(request, 'response');
+      request.resume();
+      return headers[':status'];
+    };
+    const before = replies.length;
+    assert.strictEqual(before, limit);
+    const statuses = Array.from({ length: limit + 1 }, status);
+    await until(() => replies.length === before + limit);
+    await delay(20);
+    assert.strictEqual(replies.length, before + limit);
+    replies[before].end();
+    await until(() => replies.length === before + limit + 1);
+    for (const response of replies.slice(before)) response.end();
+    const expected = Array(limit + 1).fill(200);
+    assert.deepStrictEqual(await Promise.all(statuses), expected);
+  }
+  for (const maxConcurrentStreams of [0, -1, 1.5, '100', 2 ** 32]) {
+    const create = () => new Listener(optionsFor({ maxConcurrentStreams }));
+    assert.throws(create, /maxConcurrentStreams/);
   }
 });
 

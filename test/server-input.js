@@ -84,6 +84,17 @@ test('Server input: a malformed packet is answered with its id', async (t) => {
   assert.equal(anonymous.error.code, 500);
 });
 
+test('Server input: a call that cannot be serialized gets 400', async (t) => {
+  const port = await startHello(t);
+  const url = `http://127.0.0.1:${port}/api/test/hello`;
+  const body = '['.repeat(12000) + ']'.repeat(12000);
+  const signal = AbortSignal.timeout(3000);
+  const res = await fetch(url, { method: 'POST', body, signal });
+  assert.equal(res.status, 400);
+  const { error } = await res.json();
+  assert.deepEqual(error, { code: 400, message: 'Bad Request' });
+});
+
 // Methods of a server where a call can start an application session
 const startLimited = async (t, options) => {
   const { server, port } = await startServer(t, options);

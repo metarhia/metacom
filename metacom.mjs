@@ -3374,7 +3374,7 @@ class ProtectedLink {
     if (this.#isAllInbound()) return this.#dropped(true);
     const type = packet?.type;
     const id = packet?.id;
-    if (type === CONFIRMED_TYPE) return true;
+    if (type === CONFIRMED_TYPE) return this.#channel.duplex;
     const isOwed = this.#peerCalls.has(id);
     if (type === 'call' || type === 'cancel') return isOwed;
     if (isOwed) return this.#dropped(true);
@@ -3466,9 +3466,12 @@ class ProtectedLink {
 
   #handshake(packet, data) {
     const { type } = packet;
+    const isResponder = this.#role === 'responder';
+    // One exchange per request: it carries no session and waits for an answer
+    if (isResponder && !this.#channel.duplex) return void this.#decline();
     const isEngaged = this.#isEngaged();
     const isOversized = data.length > MAX_HANDSHAKE_LENGTH;
-    const canFail = isEngaged || this.#role === 'responder';
+    const canFail = isEngaged || isResponder;
     if (isOversized && canFail) return void this.#fail('EHANDSHAKE', true);
     if (isOversized) return;
     if (type === 'metacom:alert') return void this.#alert(packet);
@@ -3481,7 +3484,6 @@ class ProtectedLink {
       return void (isAccept ? this.#accepted(packet) : this.#confirmed(packet));
     }
     const isHello = type === 'metacom:hello';
-    const isResponder = this.#role === 'responder';
     if (isHello && !isEngaged && isResponder) return void this.#answer(packet);
     // A confirm after the responder gave up: the initiator, waiting for the
     // confirmation of its keys, learns it has no session from this alert
@@ -3495,7 +3497,7 @@ class ProtectedLink {
   #answer(packet) {
     const { session: mode, identity } = this.#policy;
     const canAnswer = mode !== 'off' && identity !== null;
-    if (!canAnswer || !this.#channel.duplex) return void this.#decline();
+    if (!canAnswer) return void this.#decline();
     const endpointSession = new EndpointSession(this.#policy, 'responder');
     const binding = linkBinding(this.#hops(), 'responder');
     this.#begin(endpointSession);

@@ -299,6 +299,38 @@ test('Errors: failures outside a call are escaped too', async (t) => {
   assert.doesNotMatch(lines[0], /\n203/);
 });
 
+test('Errors: every packet over HTTP is answered', async (t) => {
+  const { keys } = await createKeys();
+  const identity = identityOf(keys);
+  const required = { identity, session: 'required' };
+  const packets = [
+    { type: 'stream', id: 's', name: 'f', size: 5 },
+    { type: 'metacom:confirm' },
+    { type: 'metacom:accept' },
+    { type: 'metacom:alert', code: 'limit' },
+    { type: 'metacom:alert', code: 'unknown' },
+    { type: 'metacom:confirmed' },
+  ];
+  const kinds = [undefined, { identity, protect: ['a'] }, required];
+  for (const protection of kinds) {
+    const { port } = await startServer(t, { protection });
+    const answers = packets.map(async (packet) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api`, {
+        method: 'POST',
+        body: JSON.stringify(packet),
+        signal: AbortSignal.timeout(2000),
+      });
+      return res.json();
+    });
+    const [stream, ...rest] = await Promise.all(answers);
+    const isRequired = protection === required;
+    assert.equal(stream.error.code, isRequired ? 'EPROTECTION' : 400);
+    const unsupported = { type: 'metacom:alert', code: 'unsupported' };
+    for (const alert of rest.slice(0, 4)) assert.deepEqual(alert, unsupported);
+    assert.equal(rest[4].type, 'callback');
+  }
+});
+
 test('Errors: malformed packets close their connection', async (t) => {
   const { client } = await openLogged(t, { maxMalformedPackets: 3 });
   const stray = { type: 'stream', id: 'gone', status: 'end' };

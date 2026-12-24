@@ -2,10 +2,15 @@
 
 ## [Unreleased][unreleased]
 
+- HTTP/1 calls whose replies wait behind an earlier one always end when their
+  connection closes. Before, their clients could stay and `server.close()` never
+  resolve.
 - A thrown `ETIMEOUT` of a system call, such as a DNS query, is hidden like other
   errors: its text names the host that was asked.
 - An `Error` of another realm, such as a `node:vm` context, returned by a handler
   of `MetacomPeer` or `MetacomProxy` fails the call as on `Server`.
+- Every packet sent to `POST /api` is answered: a stream with `400`, a handshake
+  message with the alert `unsupported`. Before, the request stayed open.
 - A client with more than `maxUnsentBytes` waiting has to take 256 KiB of it in
   each two minutes. Before, one reply of any size in 30 seconds was enough, so a
   message the server had stopped reading could be held for days, and a client
@@ -30,6 +35,10 @@
   turn: before, the parsed packet was kept, many times the size of the text.
 - A WebSocket message within its limit is accepted whatever else arrives in the
   same read. Before, all bytes that were read together counted as one message.
+- `Listener` option `maxConcurrentStreams` (100) limits the open requests of
+  one HTTP/2 connection.
+- `Listener` lets go an HTTP/2 stream that its client reset without an error
+  while a part of the reply was not sent yet.
 - `Server` option `maxMessageSize` defaults to 16 MiB instead of 100 MiB, new
   `maxInitialBinarySize` (1 MiB) limits a binary message of a client without a
   session. `createBlobUploader` sends chunks of at most 64 KiB.
@@ -41,6 +50,7 @@
 - A WebSocket message above 256 KiB is written to its socket in pieces.
 - `assemblyTimeout` of an RTC channel ends a message only when it brings less
   than 64 KiB in that time.
+- HTTP calls that cannot be serialized receive `400 Bad Request`.
 - An unsealed packet or chunk under the id of a sealed call that waits for
   its reply is dropped, so nothing but its handler's reply settles it. A
   stream that fails under the id of a running call is answered without it.

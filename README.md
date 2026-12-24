@@ -102,7 +102,9 @@ Event data frozen with `Object.freeze` is treated as immutable: when it is
 emitted to many clients, the packet is serialized once.
 Registered units are `public` unless `access` is given; a method registered
 with a name the application also has shadows the application one.
-`isApiPath(url)` tells metacom paths from the rest.
+`isApiPath(url)` tells metacom paths from the rest. A `request` handler that
+frees something on `close` of its reply has to listen to `close` of `req.socket`
+as well: over HTTP/1 Node.js may not tell a reply that waits behind another one.
 
 `register` on `Server`, `MetacomRouter`, `MetacomProxy`, `MetacomPeer` and a
 direct WebRTC client checks all handlers before publishing the group. A
@@ -350,6 +352,10 @@ const listener = new Listener({
 });
 await listener.listen();
 ```
+
+One HTTP/2 connection has at most `maxConcurrentStreams` (100) requests that
+are not answered yet. Browsers know the limit from the settings of the server
+and let further requests wait, one sent past it is refused.
 
 An HTTP server behind `Listener` does not listen itself. `listen()` starts
 its `headersTimeout` and `requestTimeout` checks as `server.listen()` would,

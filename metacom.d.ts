@@ -1183,6 +1183,9 @@ export interface ListenerOptions {
   handlers?: ListenerHandlers;
   nagle?: boolean;
   timeouts?: ListenerTimeouts;
+  // Requests of one HTTP/2 connection that are not answered yet, 100 by
+  // default; a client that keeps to it has the next ones wait
+  maxConcurrentStreams?: number;
   console?: Console;
 }
 

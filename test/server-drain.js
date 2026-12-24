@@ -1,5 +1,7 @@
 'use strict';
 
+const net = require('node:net');
+const { once } = require('node:events');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Server } = require('../lib/server.js');
@@ -128,4 +130,141 @@ test('timeout leaves RPCs running and disconnect releases drain', async (t) => {
   assert.equal(signal.reason.code, 'ECONNRESET');
   release.resolve('late');
   await failed;
+});
+
+const callText = (id, name, version = '1.1') => {
+  const packet = { type: 'call', id, method: `pipe/${name}`, args: {} };
+  const body = JSON.stringify(packet);
+  const { length } = body;
+  const lines = [
+    `POST /api HTTP/${version}`,
+    'Host: a',
+    'Connection: keep-alive',
+    `Content-Length: ${length}`,
+  ];
+  return `${lines.join('\r\n')}\r\n\r\n${body}`;
+};
+
+const upgradeText = (path, protocol) =>
+  [
+    `GET ${path} HTTP/1.1`,
+    'Host: a',
+    'Connection: Upgrade',
+    `Upgrade: ${protocol}`,
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==',
+    '\r\n',
+  ].join('\r\n');
+
+// A raw HTTP/1.1 connection. Slow calls are answered at the release, quick
+// ones at once, but their replies wait behind a slow one ahead of them
+const openPipe = async (t) => {
+  const { server, listener, address } = await setup(t);
+  const [host, port] = address.split(':');
+  const release = Promise.withResolvers();
+  const signals = [];
+  const slow = async (args, { signal }) => {
+    signals.push(signal);
+    await release.promise;
+  };
+  const sockets = [];
+  server.httpServer.on('connection', (accepted) => sockets.push(accepted));
+  server.register('pipe', { slow, quick: () => 'quick' });
+  const socket = net.connect(Number(port), host);
+  t.after(() => socket.destroy());
+  socket.on('error', () => {});
+  const state = { received: '' };
+  socket.on('data', (data) => (state.received += data.toString('latin1')));
+  await once(socket, 'connect');
+  return { server, listener, socket, sockets, signals, release, state };
+};
+
+const TAKEOVERS = {
+  connect: 'CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n',
+  websocket: upgradeText('/api', 'websocket'),
+  'unknown path': upgradeText('/other', 'websocket'),
+  'unknown protocol': upgradeText('/api', 'h2c'),
+};
+
+// The parser of HTTP/1 takes these versions, whatever the client speaks
+const VERSIONS = ['1.1', '1.0', '0.9', '2.0'];
+const CASES = Object.keys(TAKEOVERS).flatMap((name) =>
+  VERSIONS.map((version) => [name, version]),
+);
+
+for (const [name, version] of CASES) {
+  const title = `replies that wait end with their socket: ${name}, ${version}`;
+  test(title, async (t) => {
+    const takeover = TAKEOVERS[name];
+    const warnings = [];
+    const onWarning = (warning) => warnings.push(warning.name);
+    process.on('warning', onWarning);
+    t.after(() => process.off('warning', onWarning));
+    const pipe = await openPipe(t);
+    const { server, listener, socket, sockets, signals } = pipe;
+    const count = 12;
+    const calls = [];
+    for (let i = 0; i < count; i++) {
+      calls.push(callText(`${i}`, i % 3 === 0 ? 'slow' : 'quick', version));
+    }
+    socket.write(calls.join(''));
+    await until(() => signals.length === 4);
+    const [accepted] = sockets;
+    const closed = once(accepted, 'close');
+    socket.write(takeover);
+    if (name === 'websocket') {
+      await until(() => pipe.state.received.includes(' 101 '));
+      socket.destroy();
+    }
+    await closed;
+    await until(() => signals.every((signal) => signal.aborted));
+    assert.equal(await server.drain(1000), true);
+    const isClosed = server.close().then(() => true);
+    const expired = new Promise((resolve) => {
+      setTimeout(resolve, 2000, false).unref();
+    });
+    assert.equal(await Promise.race([isClosed, expired]), true);
+    await listener.close();
+    assert.deepEqual(warnings, []);
+  });
+}
+
+test('a kept connection answers in order and adds no listeners', async (t) => {
+  const { server, socket, sockets, release, state } = await openPipe(t);
+  const answers = () => state.received.split('HTTP/1.1 200 OK').length - 1;
+  socket.write(callText('0', 'quick'));
+  await until(() => answers() === 1);
+  const before = sockets[0].listenerCount('close');
+  for (let i = 1; i < 15; i++) {
+    socket.write(callText(`${i}`, 'quick'));
+    await until(() => answers() === i + 1);
+  }
+  assert.equal(sockets[0].listenerCount('close'), before);
+  const names = ['slow', 'quick', 'slow', 'quick'];
+  const ids = names.map((name, i) => `${15 + i}`);
+  socket.write(names.map((name, i) => callText(ids[i], name)).join(''));
+  release.resolve();
+  await until(() => answers() === 19);
+  const found = Array.from(state.received.matchAll(/"id":"(\d+)"/g));
+  const expected = Array.from({ length: 19 }, (_, i) => `${i}`);
+  assert.deepEqual(
+    found.map((match) => match[1]),
+    expected,
+  );
+  assert.equal(socket.destroyed, false);
+  assert.equal(await server.drain(1000), true);
+});
+
+test('the version a client writes changes no reply', async (t) => {
+  const { socket, state } = await openPipe(t);
+  const answers = () => state.received.split('HTTP/1.1 200 OK').length - 1;
+  for (let i = 0; i < VERSIONS.length; i++) {
+    socket.write(callText(`${i}`, 'quick', VERSIONS[i]));
+    await until(() => answers() === i + 1);
+  }
+  assert.equal(socket.destroyed, false);
+  const [first, ...rest] = state.received
+    .split(/(?=HTTP\/1\.1 )/)
+    .map((reply) => reply.replace(/Date: .*|"id":"\d"/g, ''));
+  for (const reply of rest) assert.equal(reply, first);
 });

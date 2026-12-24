@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const tls = require('node:tls');
 const http2 = require('node:http2');
-const { once } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { setImmediate: settle } = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -196,6 +196,8 @@ test('Sessions: the cookie is Secure over TLS and HTTP/2', async (t) => {
   assert.deepEqual(headers['set-cookie'], [`token=s1; ${COOKIE}; Secure`]);
 });
 
+const socketOf = (fields) => Object.assign(new EventEmitter(), fields);
+
 test('Sessions: removing the cookie keeps its attributes', () => {
   const { ServerHttpTransport } = require('../lib/transport.js');
   const headers = new Map();
@@ -203,15 +205,15 @@ test('Sessions: removing the cookie keeps its attributes', () => {
     on: () => {},
     setHeader: (name, value) => headers.set(name, value),
   };
-  const plain = { socket: { remoteAddress: '::1' }, headers: {} };
-  new ServerHttpTransport(plain, res).removeSessionCookie();
+  const requestOf = (fields) => {
+    const socket = socketOf({ remoteAddress: '::1', ...fields });
+    return { socket, headers: {} };
+  };
+  new ServerHttpTransport(requestOf({}), res).removeSessionCookie();
   const removed = `token=deleted; Max-Age=0; ${COOKIE}`;
   assert.equal(headers.get('Set-Cookie'), removed);
-  const encrypted = { socket: { remoteAddress: '::1', encrypted: true } };
-  new ServerHttpTransport(
-    { ...encrypted, headers: {} },
-    res,
-  ).removeSessionCookie();
+  const encrypted = requestOf({ encrypted: true });
+  new ServerHttpTransport(encrypted, res).removeSessionCookie();
   assert.equal(headers.get('Set-Cookie'), `${removed}; Secure`);
 });
 
@@ -223,7 +225,7 @@ const cookieFor = (proto, options) => {
     on: () => {},
     setHeader: (name, value) => headers.set(name, value),
   };
-  const socket = { remoteAddress: '127.0.0.1' };
+  const socket = socketOf({ remoteAddress: '127.0.0.1' });
   const req = { socket, headers: {} };
   if (proto !== null) req.headers['x-forwarded-proto'] = proto;
   new ServerHttpTransport(req, res, options).sendSessionCookie('s1');
