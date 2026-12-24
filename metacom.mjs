@@ -3455,35 +3455,45 @@ const RTC_TIMEOUT_MS = 10000;
 const RTC_MAX_CANDIDATES = 256;
 const RTC_RETIRED_LIMIT = 256;
 const SDP_MID = 'a=mid:';
+// Firefox takes the name in any case, after separators and without its colon
+const SDP_CANDIDATE = /^a=[ \t:]*candidate/gim;
 
 // Finished generations are ignored, the oldest is forgotten over the limit
 const retireRtcGeneration = (retired, generation) => {
   retired.add(generation);
-  if (retired.size <= RTC_RETIRED_LIMIT) return;
-  retired.delete(retired.values().next().value);
+  trimOldest(retired, RTC_RETIRED_LIMIT);
+};
+
+// Candidates in a description count with those sent one by one
+const countCandidates = (attempt, count) => {
+  attempt.received += count;
+  if (attempt.received <= RTC_MAX_CANDIDATES) return;
+  throw new Error('RTC ICE candidate limit exceeded');
 };
 
 const mediaError = () => {
   throw new Error('Invalid RTC media');
 };
 
-const sdpKinds = (sdp) => {
+// Kinds of the sections by mid, and how many sections carry media: one
+// without a mid, or with that of another, is only in the count
+const sdpMedia = (sdp) => {
   const kinds = new Map();
+  let count = 0;
   let section = '';
   const lines = sdp.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line.startsWith('m=')) {
-      const header = line.slice(2);
-      const space = header.indexOf(' ');
-      section = space === -1 ? header : header.slice(0, space);
+      section = split(line.slice(2), ' ')[0];
+      if (section !== 'application') count++;
     } else if (section && line.startsWith(SDP_MID)) {
       const mid = line.slice(SDP_MID.length);
       kinds.set(mid, section);
       section = '';
     }
   }
-  return kinds;
+  return { kinds, count };
 };
 
 const kindBySlot = (media) => {
@@ -3496,6 +3506,9 @@ const kindBySlot = (media) => {
 };
 
 const assertRtcMedia = (media, offered, sdp) => {
+  const { kinds: remote, count } = sdpMedia(sdp);
+  // Every media section belongs to a slot, a data-only link has none
+  if (count !== media.length) mediaError();
   const missing = offered === undefined || offered === null;
   if (!media.length && missing) return;
   const record = !missing && typeof offered === 'object';
@@ -3504,7 +3517,6 @@ const assertRtcMedia = (media, offered, sdp) => {
   const mids = Object.keys(offered);
   if (mids.length !== media.length) mediaError();
   const local = kindBySlot(media);
-  const remote = sdpKinds(sdp);
   const seen = new Set();
   for (let i = 0; i < mids.length; i++) {
     const mid = mids[i];
@@ -3525,6 +3537,21 @@ const readMediaOffer = (attempt, offered, sdp) => {
     const mid = mids[i];
     attempt.slots.set(mid, offered[mid]);
   }
+};
+
+// Descriptions are parsed again only when one of them has changed: the facts
+// of a connection are asked for each time a peer makes a protected call
+const readCertificates = (attempt) => {
+  const { localDescription, remoteDescription } = attempt.pc;
+  const local = localDescription?.sdp;
+  const remote = remoteDescription?.sdp;
+  const known = attempt.certificates;
+  const isSame =
+    known !== null && known.local === local && known.remote === remote;
+  if (isSame) return known;
+  const fingerprints = sdpFingerprints(localDescription, remoteDescription);
+  attempt.certificates = { local, remote, fingerprints };
+  return attempt.certificates;
 };
 
 const preferredCodecs = (kind, codecs) => {
@@ -3560,6 +3587,16 @@ class RtcConnection extends Emitter {
 
   get peerConnection() {
     return this.#attempt?.pc ?? null;
+  }
+
+  // Certificate fingerprints of both descriptions and the selected ICE route,
+  // known once the data channel is open. 'facts' follows a route change
+  get facts() {
+    const attempt = this.#attempt;
+    if (!attempt?.ready) return { fingerprints: null, route: 'unknown' };
+    const { fingerprints } = readCertificates(attempt);
+    const known = fingerprints ? { ...fingerprints } : null;
+    return { fingerprints: known, route: attempt.route };
   }
 
   async setTrack(slot, track) {
@@ -3599,10 +3636,14 @@ class RtcConnection extends Emitter {
       channel: null,
       listeners: [],
       candidates: [],
+      // All candidates of the peer, added or waiting for its description
+      received: 0,
       generation: role === 'offerer' ? generateUUID() : null,
       remote: false,
       description: false,
       ready: false,
+      route: 'unknown',
+      certificates: null,
       unsubscribe: null,
       timer: null,
       serial: Promise.resolve(),
@@ -3611,11 +3652,8 @@ class RtcConnection extends Emitter {
       slots: new Map(),
       senders: new Map(),
       receivers: new Map(),
+      ...Promise.withResolvers(),
     };
-    attempt.promise = new Promise((resolve, reject) => {
-      attempt.resolve = resolve;
-      attempt.reject = reject;
-    });
     this.#attempt = attempt;
     const fail = (error) => this.#finish(attempt, error);
     const listen = (target, name, handler) => {
@@ -3777,6 +3815,8 @@ class RtcConnection extends Emitter {
       if (attempt.description) return;
       attempt.description = true;
       attempt.generation = generation;
+      const inside = description.sdp.match(SDP_CANDIDATE);
+      if (inside) countCandidates(attempt, inside.length);
       if (role === 'answerer') {
         readMediaOffer(attempt, message.media, description.sdp);
       }
@@ -3800,14 +3840,9 @@ class RtcConnection extends Emitter {
       throw new Error('Invalid RTC ICE candidate');
     }
     if (!attempt.generation) attempt.generation = generation;
-    if (attempt.remote) {
-      await attempt.pc.addIceCandidate(candidate);
-    } else {
-      if (attempt.candidates.length >= RTC_MAX_CANDIDATES) {
-        throw new Error('RTC ICE candidate limit exceeded');
-      }
-      attempt.candidates.push(candidate);
-    }
+    countCandidates(attempt, 1);
+    if (attempt.remote) await attempt.pc.addIceCandidate(candidate);
+    else attempt.candidates.push(candidate);
   }
 
   #channel(attempt, channel) {
@@ -3828,6 +3863,7 @@ class RtcConnection extends Emitter {
       if (this.#attempt !== attempt || attempt.ready) return;
       attempt.ready = true;
       clearTimeout(attempt.timer);
+      this.#watchRoute(attempt);
       attempt.resolve(channel);
     };
     attempt.listen(channel, 'open', ready);
@@ -3838,6 +3874,31 @@ class RtcConnection extends Emitter {
       this.#finish(attempt, new Error('RTC channel error'));
     });
     if (channel.readyState === 'open') ready();
+  }
+
+  // Selected pair is read from statistics, again when ICE changes it
+  #watchRoute(attempt) {
+    const refresh = () => {
+      this.#refreshRoute(attempt).catch(() =>
+        this.#setRoute(attempt, 'unknown'),
+      );
+    };
+    const iceTransport = attempt.pc.sctp?.transport?.iceTransport;
+    const change = 'selectedcandidatepairchange';
+    if (iceTransport) attempt.listen(iceTransport, change, refresh);
+    refresh();
+  }
+
+  async #refreshRoute(attempt) {
+    const stats = await attempt.pc.getStats();
+    this.#setRoute(attempt, routeFromStats(stats));
+  }
+
+  #setRoute(attempt, route) {
+    const isCurrent = this.#attempt === attempt;
+    if (!isCurrent || attempt.route === route) return;
+    attempt.route = route;
+    this.emit('facts');
   }
 
   #finish(attempt, error) {
@@ -3878,18 +3939,19 @@ const RTC_QUEUE_BYTES = 32 * 1024 * 1024;
 const RTC_HIGH_WATER_BYTES = 256 * 1024;
 const RTC_FRAGMENT_LIMIT = 4096;
 const RTC_ASSEMBLY_TIMEOUT_MS = 10 * 1000;
+// A message goes on while each assembly timeout brings so much of it
+const RTC_PROGRESS_BYTES = 64 * 1024;
+const RTC_MESSAGE_LIMIT = 'RTC message limit exceeded';
 const RTC_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const rtcBytes = (data) => {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
+  const bytes = binaryBytes(data);
+  if (bytes) return bytes;
   throw new TypeError('RTC data must be text or binary');
 };
 
 const rtcPositive = (value, name) => {
-  if (Number.isSafeInteger(value) && value > 0) return;
+  if (isIntegerInRange(value, 1)) return;
   throw new RangeError(`Invalid RTC ${name}`);
 };
 
@@ -3942,13 +4004,14 @@ const splitFrames = (payload, capacity, count) => {
 class RtcChannelEndpoint extends Emitter {
   #channel;
   #options;
-  #queue = [];
+  #queue = new Fifo();
   #bytes = 0;
   #sequence = 0;
   #received = 0;
   #assembly = null;
   #waiters = new Waiters();
   #listeners = [];
+  #messageLimit = null;
   closed = false;
 
   constructor(channel, options = {}) {
@@ -3998,6 +4061,18 @@ class RtcChannelEndpoint extends Emitter {
     });
   }
 
+  // Bytes a message may have by whether it is binary, asked when the first
+  // fragment of one arrives. maxMessageBytes applies to every message as well
+  limitMessages(limit) {
+    this.#messageLimit = limit;
+  }
+
+  get maxMessageBytes() {
+    const { frameBytes, fragments, messageBytes } = this.#options;
+    const capacity = frameBytes - RTC_HEADER_BYTES;
+    return Math.min(messageBytes, fragments * capacity);
+  }
+
   write(data) {
     if (this.closed || this.#channel.readyState !== 'open') {
       throw new Error('RTC channel is not connected');
@@ -4020,7 +4095,7 @@ class RtcChannelEndpoint extends Emitter {
   #checkMessage(length, count) {
     const { messageBytes, fragments } = this.#options;
     if (length <= messageBytes && count <= fragments) return;
-    throw new RangeError('RTC message limit exceeded');
+    throw new RangeError(RTC_MESSAGE_LIMIT);
   }
 
   // Headers are written once the message gets its id
@@ -4056,8 +4131,8 @@ class RtcChannelEndpoint extends Emitter {
     if (this.closed) return;
     const { highWater } = this.#options;
     try {
-      while (this.#queue.length) {
-        const frame = this.#queue[0];
+      while (this.#queue.length > 0) {
+        const frame = this.#queue.at(0);
         if (this.#channel.bufferedAmount + frame.length > highWater) break;
         this.#channel.send(frame);
         this.#queue.shift();
@@ -4077,7 +4152,7 @@ class RtcChannelEndpoint extends Emitter {
   #receive(data) {
     if (this.closed) return;
     const frame = rtcBytes(data);
-    const { messageBytes, fragments, frameBytes, timeout } = this.#options;
+    const { messageBytes, fragments, frameBytes } = this.#options;
     const tooShort = frame.length < RTC_HEADER_BYTES;
     const tooLong = frame.length > frameBytes;
     const magicM = frame[0] === RTC_FRAME_MAGIC_M;
@@ -4104,13 +4179,15 @@ class RtcChannelEndpoint extends Emitter {
       if (offset !== 0 || id !== expected) {
         throw new Error('Invalid RTC message order');
       }
+      const limit = this.#messageLimit?.(kind === 1) ?? Infinity;
+      if (length > limit) throw new RangeError(RTC_MESSAGE_LIMIT);
       const isWhole = payload.length === length;
       if (isWhole) return void this.#deliver(id, kind, payload);
-      const onTimeout = () => this.close(new Error('RTC assembly timeout'));
-      const timer = setTimeout(onTimeout, timeout);
       const buffer = new Uint8Array(length);
+      const timer = null;
       assembly = { id, length, kind, buffer, offset: 0, count: 0, timer };
       this.#assembly = assembly;
+      this.#watchAssembly(0);
     }
     const idMismatch = assembly.id !== id;
     const lengthMismatch = assembly.length !== length;
@@ -4131,6 +4208,16 @@ class RtcChannelEndpoint extends Emitter {
     this.#deliver(id, kind, assembly.buffer);
   }
 
+  #watchAssembly(mark) {
+    const assembly = this.#assembly;
+    assembly.timer = setTimeout(() => {
+      const { offset } = assembly;
+      const isMoving = offset - mark >= RTC_PROGRESS_BYTES;
+      if (isMoving) return void this.#watchAssembly(offset);
+      this.close(new Error('RTC assembly timeout'));
+    }, this.#options.timeout);
+  }
+
   #deliver(id, kind, payload) {
     this.#received = id;
     const message = kind === 0 ? RTC_DECODER.decode(payload) : payload;
@@ -4145,11 +4232,15 @@ class RtcChannelEndpoint extends Emitter {
     this.#listeners = [];
     if (this.#assembly) clearTimeout(this.#assembly.timer);
     this.#assembly = null;
-    this.#queue = [];
+    this.#queue = new Fifo();
     this.#bytes = 0;
     this.#waiters.release();
-    this.#channel.close();
-    this.emit('close', error);
+    // A synchronous channel close would hide the original failure.
+    try {
+      this.emit('close', error);
+    } finally {
+      this.#channel.close();
+    }
   }
 }
 
@@ -4163,8 +4254,21 @@ const HANDSHAKE_TIMEOUT_MS = 5 * 1000;
 const BUFFER_HIGH_WATER_BYTES = 1024 * 1024;
 const DRAIN_INTERVAL_MS = 10;
 
+// Origin of the URL the application opened, the audience of its session:
+// empty for one that is not valid or has none
+const urlOrigin = (url) => {
+  const origin = parseUrl(url)?.origin ?? 'null';
+  return origin === 'null' ? '' : origin;
+};
+
 class ClientTransport extends Emitter {
   active = false;
+  // False for a link that carries one exchange per request, like HTTP
+  duplex = true;
+  // True for a link with a router at its other end, which routes a download
+  // only when it was told of its readable: Metacom sends it the packet
+  // `metacom:stream`
+  announces = false;
 
   constructor(url) {
     super();
@@ -4179,13 +4283,35 @@ class ClientTransport extends Emitter {
     this.write(JSON.stringify(packet));
   }
 
+  // Tells the callee that nobody waits for the call any more, no reply
+  cancel(id) {
+    this.send({ type: 'cancel', id });
+  }
+
+  // Links this transport uses from this side outward, as far as it knows.
+  // A transport that does not override it is described as unknown
+  // eslint-disable-next-line class-methods-use-this
+  hops() {
+    return [unknownHop()];
+  }
+
+  // Endpoint a session of this connection is meant for
+  audience() {
+    return urlOrigin(this.url);
+  }
+
+  // Endpoint state when another context negotiates for this connection,
+  // like the worker of a tab; null when the connection negotiates itself
+  // eslint-disable-next-line class-methods-use-this
+  endpoint() {
+    return null;
+  }
+
   // eslint-disable-next-line class-methods-use-this
   drain() {
     return Promise.resolve();
   }
 
-  // eslint-disable-next-line class-methods-use-this
-  announce() {}
   // eslint-disable-next-line class-methods-use-this
   online() {}
   // eslint-disable-next-line class-methods-use-this
@@ -4195,7 +4321,12 @@ class ClientTransport extends Emitter {
 class ClientWsTransport extends ClientTransport {
   #socket = null;
   #opening = null;
+  #listeners = null;
+  #abandon = null;
+  #closeTimer = null;
 
+  // Every event is checked against the current socket: one that was let go,
+  // which a browser can not terminate, may still report late
   open() {
     if (this.active) return Promise.resolve();
     if (this.#opening) return this.#opening;
@@ -4203,10 +4334,15 @@ class ClientWsTransport extends ClientTransport {
       const socket = new WebSocket(this.url);
       socket.binaryType = 'arraybuffer';
       this.#socket = socket;
+      const isCurrent = () => this.#socket === socket;
+      const onMessage = ({ data }) => {
+        if (isCurrent()) this.emit('message', data);
+      };
       const rejectOpen = () => {
-        if (!this.#opening) return;
+        if (!isCurrent() || !this.#opening) return;
         this.#opening = null;
-        this.#socket = null;
+        this.#abandon = null;
+        this.#release();
         reject(new Error('Connection closed'));
         // Node.js 22 reports a refused handshake with error and no close.
         // close() in that turn re-enters and overflows the stack.
@@ -4216,110 +4352,196 @@ class ClientWsTransport extends ClientTransport {
         });
       };
       const onClose = (event) => {
+        if (!isCurrent()) return;
         if (this.#opening) return void rejectOpen();
-        this.#socket = null;
-        if (!this.active) return;
-        this.active = false;
-        this.emit('close', event);
+        this.#closed(event);
       };
       const onOpen = () => {
-        if (!this.#opening) return;
+        if (!isCurrent() || !this.#opening) return;
         this.active = true;
-        this.emit('open');
         this.#opening = null;
+        this.#abandon = null;
+        this.emit('open');
         resolve();
       };
-      socket.addEventListener('open', onOpen, { once: true });
-      socket.addEventListener('close', onClose, { once: true });
-      socket.addEventListener('error', rejectOpen, { once: true });
-      socket.addEventListener('message', ({ data }) => {
-        this.emit('message', data);
-      });
+      const listeners = {
+        open: onOpen,
+        close: onClose,
+        error: rejectOpen,
+        message: onMessage,
+      };
+      this.#listeners = listeners;
+      this.#abandon = rejectOpen;
+      for (const [type, listener] of Object.entries(listeners)) {
+        socket.addEventListener(type, listener);
+      }
     });
     this.#opening = opening;
     return opening;
   }
 
-  close() {
+  // The socket is gone, by its close event or by the close bound: it is let
+  // go and the close is reported once
+  #closed(event) {
+    clearTimeout(this.#closeTimer);
+    this.#closeTimer = null;
+    this.#release();
     if (!this.active) return;
-    this.#socket.close();
+    this.active = false;
+    this.emit('close', event);
+  }
+
+  // The socket is let go: it reaches this transport no more
+  #release() {
+    const socket = this.#socket;
+    const listeners = this.#listeners;
+    this.#socket = null;
+    this.#listeners = null;
+    if (!socket || !listeners) return;
+    for (const [type, listener] of Object.entries(listeners)) {
+      socket.removeEventListener(type, listener);
+    }
+  }
+
+  hops() {
+    return [urlHop('websocket', this.url, platformCertifies())];
+  }
+
+  // A connecting socket is dropped and its open rejects. An open one sends
+  // its close frame; a peer that does not answer within the bound, which
+  // Node.js does not time out, is let go then
+  close() {
+    if (this.#abandon) return void this.#abandon();
+    if (!this.active || this.#closeTimer) return;
+    const socket = this.#socket;
+    const expire = () => {
+      if (this.#socket === socket) this.#closed();
+    };
+    this.#closeTimer = setTimeout(expire, CLOSE_TIMEOUT_MS);
+    socket.close();
   }
 
   write(data) {
-    if (!this.active) throw new Error('Not connected');
-    this.#socket.send(data);
-    return this.#socket.bufferedAmount < BUFFER_HIGH_WATER_BYTES;
+    const socket = this.#socket;
+    if (socket?.readyState !== WebSocket.OPEN) throw new Error('Not connected');
+    socket.send(data);
+    return socket.bufferedAmount < BUFFER_HIGH_WATER_BYTES;
   }
 
   // Browser WebSocket has no drain event, bufferedAmount is polled
   async drain() {
-    while (this.#isBuffered()) await delay(DRAIN_INTERVAL_MS);
-  }
-
-  #isBuffered() {
     const socket = this.#socket;
-    if (!socket) return false;
-    return socket.bufferedAmount >= BUFFER_HIGH_WATER_BYTES;
+    while (socket?.readyState === WebSocket.OPEN) {
+      if (socket.bufferedAmount < BUFFER_HIGH_WATER_BYTES) return;
+      await delay(DRAIN_INTERVAL_MS);
+    }
+    throw new Error('Connection closed');
   }
 }
 
 class ClientHttpTransport extends ClientTransport {
+  duplex = false;
+  #requests = new Map();
+
   async open() {
     if (this.active) return;
     this.active = true;
     this.emit('open');
   }
 
+  hops() {
+    return [urlHop('http', this.url, platformCertifies())];
+  }
+
   close() {
     if (!this.active) return;
     this.active = false;
+    for (const controller of this.#requests.values()) controller.abort();
+    this.#requests.clear();
     this.emit('close');
   }
 
-  write(data) {
-    this.#post(data);
+  // One call is one request: a cancel packet aborts the request of the call.
+  // Whoever made the text of a packet gives the packet too
+  write(data, packet = null) {
+    const request = packet ?? jsonParse(data);
+    const id = request?.id ?? '';
+    if (request?.type === 'cancel') return void this.#requests.get(id)?.abort();
+    this.#post(id, data);
   }
 
-  async #post(data) {
+  async #post(id, data) {
     const headers = { 'Content-Type': 'application/json' };
-    const options = { method: 'POST', headers, body: data };
+    const controller = new AbortController();
+    const { signal } = controller;
+    // A redirect would post the call to a host that `protection` does not name
+    const redirect = 'error';
+    const options = { method: 'POST', headers, body: data, signal, redirect };
+    this.#requests.set(id, controller);
     try {
       const response = await fetch(this.url, options);
       const type = response.headers.get('Content-Type') ?? '';
       if (type.startsWith('application/json')) {
-        const packet = await response.text();
-        return void this.emit('message', packet);
+        const text = await response.text();
+        const refusal = response.ok ? null : jsonParse(text);
+        const isAnswer = response.ok || refusal?.id === id;
+        if (isAnswer) return void this.emit('message', text);
+        // A refusal of the request itself, such as 413, does not name its call
+        if (refusal?.error) return void this.#reply(id, refusal.error);
       }
       const message = response.statusText || 'Invalid response';
       const code = response.ok ? 502 : response.status;
-      this.#reply(data, { message, code });
+      this.#reply(id, { message, code });
     } catch (error) {
-      this.#reply(data, { message: error.message, code: 503 });
+      if (signal.aborted) return;
+      this.#reply(id, { message: error.message, code: 503 });
+    } finally {
+      if (this.#requests.get(id) === controller) this.#requests.delete(id);
     }
   }
 
-  #reply(data, error) {
-    const request = jsonParse(data);
-    const id = request?.id ?? '';
+  #reply(id, error) {
     const packet = { type: 'callback', id, error };
     this.emit('message', JSON.stringify(packet));
   }
 }
 
 class ClientRtcTransport extends ClientTransport {
+  announces = true;
   #connection = new RtcConnection();
   #endpoint = null;
   #opening = null;
   #cycle = 0;
+  #peerId = '';
+  #messageLimit = null;
+
+  get maxMessageBytes() {
+    return this.#endpoint?.maxMessageBytes;
+  }
 
   constructor(url) {
     super(url);
     this.#connection.on('close', (error) => this.#release(error));
+    this.#connection.on('facts', () => this.emit('protection'));
+  }
+
+  hops() {
+    return [webrtcHop(this.#peerId, this.#connection.facts)];
+  }
+
+  audience() {
+    return `rtc:${this.#peerId}`;
+  }
+
+  // Limit in bytes for each message, see RtcChannelEndpoint.limitMessages
+  limitMessages(limit) {
+    this.#messageLimit = limit;
   }
 
   open(options = {}) {
     if (this.active) return Promise.resolve();
     if (this.#opening) return this.#opening;
+    this.#peerId = options.rtc?.peerId ?? this.#peerId;
     const cycle = ++this.#cycle;
     const connecting = this.#connection.open(options.rtc);
     this.#opening = this.#connect(connecting, options.rtc, cycle);
@@ -4336,6 +4558,7 @@ class ClientRtcTransport extends ClientTransport {
       const endpointOptions = { ...rtc, maxMessageSize };
       const endpoint = new RtcChannelEndpoint(channel, endpointOptions);
       this.#endpoint = endpoint;
+      endpoint.limitMessages(this.#messageLimit);
       endpoint.on('message', (data) => this.emit('message', data));
       endpoint.on('close', (error) => {
         this.#release(error);
@@ -4344,7 +4567,8 @@ class ClientRtcTransport extends ClientTransport {
       this.active = true;
       this.emit('open');
     } catch (error) {
-      this.#connection.close();
+      // A later open() already owns the connection
+      if (cycle === this.#cycle) this.#connection.close();
       throw error;
     } finally {
       if (cycle === this.#cycle) this.#opening = null;
@@ -4372,23 +4596,24 @@ class ClientRtcTransport extends ClientTransport {
     return this.#endpoint.write(data);
   }
 
-  drain() {
-    return this.#endpoint?.drain() ?? Promise.resolve();
-  }
-
-  announce(id) {
-    this.send({ type: 'metacom:stream', id });
+  async drain() {
+    const endpoint = this.#endpoint;
+    if (!endpoint) throw new Error('RTC transport is not connected');
+    await endpoint.drain();
+    if (endpoint.closed) throw new Error('RTC channel closed');
   }
 }
 
 class ClientEventTransport extends ClientTransport {
   static instance = null;
 
+  announces = true;
   #id = generateUUID();
   #port = null;
   #worker = null;
   #container = null;
   #instance = '';
+  #upstream = null;
   #opening = null;
   #handshake = null;
   #pingTimer = null;
@@ -4475,7 +4700,13 @@ class ClientEventTransport extends ClientTransport {
       }, this.#handshakeTimeout);
       this.#handshake = { resolve, reject, timer };
       const message = { type: 'metacom:connect', id: this.#id, callTimeout };
-      this.#worker.postMessage(message, [port2]);
+      try {
+        this.#worker.postMessage(message, [port2]);
+      } catch (error) {
+        port2.close();
+        this.#reject(error);
+        this.#release();
+      }
     });
   }
 
@@ -4486,21 +4717,28 @@ class ClientEventTransport extends ClientTransport {
     const { type } = data;
     if (type === 'metacom:ready') this.#accept(data);
     else if (type === 'metacom:pong') this.#alive(data.instance);
-    else if (type === 'metacom:status') this.#report(data.connected);
+    else if (type === 'metacom:status') this.#status(data);
   }
 
-  #accept({ instance, connected }) {
+  // Upstream of the worker is the rest of the path, it may change any time
+  #status({ connected, replaced, protection }) {
+    this.#upstream = readProtection(protection);
+    this.#report(connected, replaced === true);
+  }
+
+  #accept({ instance, connected, protection }) {
     const handshake = this.#handshake;
     if (!handshake) return;
     this.#handshake = null;
     clearTimeout(handshake.timer);
     this.#instance = instance;
+    this.#upstream = readProtection(protection);
     this.active = true;
     this.#unwatch = watchWorker(this.#container, this.#handlers);
     this.#pingTimer = startInterval(() => this.#ping(), this.#pingInterval);
     this.emit('open');
     handshake.resolve();
-    this.#report(connected);
+    this.#report(connected, false);
   }
 
   #reject(error) {
@@ -4510,13 +4748,24 @@ class ClientEventTransport extends ClientTransport {
     handshake.reject(error);
   }
 
-  #report(connected) {
-    this.emit('status', { connected });
+  #report(connected, replaced) {
+    this.emit('status', { connected, replaced });
+  }
+
+  #notify(target, message) {
+    try {
+      target.postMessage(message);
+      return true;
+    } catch (error) {
+      emitError(this, error);
+      return false;
+    }
   }
 
   // Ping is posted to the worker itself to extend its lifetime
   #ping() {
-    this.#worker.postMessage({ type: 'metacom:ping', id: this.#id });
+    const ping = { type: 'metacom:ping', id: this.#id };
+    if (!this.#notify(this.#worker, ping)) return void this.#drop();
     if (this.#pongTimer) return;
     this.#pongTimer = setTimeout(() => this.#drop(), this.#pongTimeout);
   }
@@ -4538,6 +4787,7 @@ class ClientEventTransport extends ClientTransport {
     this.#unwatch = null;
     if (this.#port) this.#port.close();
     this.#port = null;
+    this.#upstream = null;
     this.active = false;
   }
 
@@ -4550,7 +4800,7 @@ class ClientEventTransport extends ClientTransport {
 
   #disconnect() {
     const target = this.#port ?? this.#worker;
-    target.postMessage({ type: 'metacom:disconnect', id: this.#id });
+    this.#notify(target, { type: 'metacom:disconnect', id: this.#id });
   }
 
   close() {
@@ -4561,16 +4811,24 @@ class ClientEventTransport extends ClientTransport {
     if (wasActive) this.emit('close');
   }
 
-  announce(id) {
-    this.send({ type: 'metacom:stream', id });
+  // Worker is local to the tab, hops behind it are those of its upstream.
+  // Without a valid description of it nothing is known about them
+  hops() {
+    const upstream = this.#upstream?.hops ?? [unknownHop()];
+    return [serviceWorkerHop()].concat(upstream);
+  }
+
+  // Session belongs to the upstream connection of the worker
+  endpoint() {
+    return this.#upstream?.endpoint ?? createEndpoint();
   }
 
   online() {
-    if (this.#worker) this.#worker.postMessage({ type: 'metacom:online' });
+    if (this.#worker) this.#notify(this.#worker, { type: 'metacom:online' });
   }
 
   offline() {
-    if (this.#worker) this.#worker.postMessage({ type: 'metacom:offline' });
+    if (this.#worker) this.#notify(this.#worker, { type: 'metacom:offline' });
   }
 
   write(data) {
@@ -4589,24 +4847,20 @@ const TRANSPORTS = {
 // rtc-bridge.js
 
 const RTC_BRIDGE_PROTOCOL = 'metacom:rtc-bridge';
-const RTC_BRIDGE_VERSION = 1;
+const RTC_BRIDGE_VERSION = 2;
 const RTC_BRIDGE_HANDSHAKE_MS = 15000;
 const RTC_BRIDGE_PING_MS = 1000;
 const RTC_BRIDGE_PONG_MS = 5000;
 const RTC_BRIDGE_MAX_BYTES = 16 * 1024 * 1024;
 const RTC_BRIDGE_QUEUE_BYTES = 32 * 1024 * 1024;
-const RTC_BRIDGE_QUEUE_LIMIT = 1024;
+// Each queued message counts with this overhead, so many small ones are
+// bounded by the same bytes
+const RTC_BRIDGE_OVERHEAD_BYTES = 256;
 
 const rtcBridgeSize = (data) => {
-  if (typeof data === 'string') return TEXT_ENCODER.encode(data).length;
+  if (typeof data === 'string') return textBytes(data);
   if (ArrayBuffer.isView(data)) return data.byteLength;
   throw new TypeError('Invalid RTC bridge packet');
-};
-
-// Sender may reuse its buffer after write returns
-const copyBytes = (view) => {
-  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-  return bytes.slice();
 };
 
 const rtcBridgeMessage = (generation, kind, body = {}) => ({
@@ -4629,8 +4883,7 @@ class RtcBridgeLink extends Emitter {
   #generation;
   #deliver;
   #listener;
-  #queue = [];
-  #bytes = 0;
+  #queue = new SizedFifo();
   #sequence = 0;
   #received = 0;
   #inflight = null;
@@ -4659,16 +4912,16 @@ class RtcBridgeLink extends Emitter {
   write(packet) {
     if (this.closed) throw new Error('RTC bridge closed');
     const bytes = rtcBridgeSize(packet);
+    const size = bytes + RTC_BRIDGE_OVERHEAD_BYTES;
     const oversized = bytes > RTC_BRIDGE_MAX_BYTES;
-    const queued = this.#bytes + bytes > RTC_BRIDGE_QUEUE_BYTES;
-    const full = this.#queue.length >= RTC_BRIDGE_QUEUE_LIMIT;
-    if (oversized || queued || full) {
+    const unsent = this.#queue.bytes + (this.#inflight?.size ?? 0);
+    if (oversized || unsent + size > RTC_BRIDGE_QUEUE_BYTES) {
       throw new RangeError('RTC bridge queue limit exceeded');
     }
     const isText = typeof packet === 'string';
-    const copy = isText ? packet : copyBytes(packet);
-    this.#queue.push({ packet: copy, bytes });
-    this.#bytes += bytes;
+    // Sender may reuse its buffer after write returns
+    const copy = isText ? packet : new Uint8Array(binaryBytes(packet));
+    this.#queue.push({ packet: copy, size });
     this.#flush();
     return false;
   }
@@ -4677,10 +4930,9 @@ class RtcBridgeLink extends Emitter {
     if (this.closed || this.#inflight) return;
     const next = this.#queue.shift();
     if (!next) return void this.#waiters.release();
-    const packet = next.packet;
-    const bytes = next.bytes;
+    const { packet, size } = next;
     const sequence = ++this.#sequence;
-    this.#inflight = { packet, bytes, sequence };
+    this.#inflight = { size, sequence };
     this.post('data', { packet, sequence });
   }
 
@@ -4699,9 +4951,12 @@ class RtcBridgeLink extends Emitter {
       if (data.sequence !== this.#inflight?.sequence) {
         throw new Error('Invalid RTC bridge ACK');
       }
-      this.#bytes -= this.#inflight.bytes;
       this.#inflight = null;
       this.#flush();
+    } else if (data.kind === 'facts') {
+      this.emit('facts', data.hop);
+    } else if (data.kind === 'ready') {
+      this.emit('ready', data);
     } else if (data.kind === 'data') {
       const busy = this.#receiving;
       const outOfOrder = data.sequence !== this.#received + 1;
@@ -4726,19 +4981,25 @@ class RtcBridgeLink extends Emitter {
 
   close(error = null, notify = true) {
     if (this.closed) return;
-    if (notify) this.post('close', { message: error?.message });
+    if (notify) {
+      try {
+        this.post('close', { message: error?.message });
+      } catch (reason) {
+        error ??= reason;
+      }
+    }
     this.closed = true;
     this.#port.removeEventListener('message', this.#listener);
     this.#port.close();
-    this.#queue = [];
+    this.#queue = new SizedFifo();
     this.#inflight = null;
-    this.#bytes = 0;
     this.#waiters.release();
     this.emit('close', error);
   }
 }
 
 class ClientRtcBridgeTransport extends ClientTransport {
+  announces = true;
   #instance = generateUUID();
   #scope = null;
   #listener = null;
@@ -4752,6 +5013,37 @@ class ClientRtcBridgeTransport extends ClientTransport {
   #heartbeat = null;
   #lastPing = 0;
   #epoch = 0;
+  #owner = null;
+  #messageLimit = null;
+
+  #maxMessageBytes = RTC_BRIDGE_MAX_BYTES;
+
+  get maxMessageBytes() {
+    return this.#maxMessageBytes;
+  }
+
+  // Owner tab is local, the network is its WebRTC hop
+  hops() {
+    const peerId = this.#options?.peerId ?? '';
+    return [bridgeHop(), this.#owner ?? webrtcHop(peerId)];
+  }
+
+  audience() {
+    return `rtc:${this.#options?.peerId ?? ''}`;
+  }
+
+  // Limit in bytes for each message. The owner of the channel passes on what
+  // it receives and does not know whether there is a session
+  limitMessages(limit) {
+    this.#messageLimit = limit;
+  }
+
+  #checkMessage(packet) {
+    if (!this.#messageLimit) return;
+    const limit = this.#messageLimit(typeof packet !== 'string');
+    if (rtcBridgeSize(packet) <= limit) return;
+    throw new RangeError('RTC message limit exceeded');
+  }
 
   open(options = {}) {
     if (this.active) return Promise.resolve();
@@ -4775,15 +5067,19 @@ class ClientRtcBridgeTransport extends ClientTransport {
           const port = event.ports?.[0];
           const { message } = error;
           const generation = event.data?.generation;
-          port?.postMessage(rtcBridgeMessage(generation, 'error', { message }));
+          try {
+            const reply = rtcBridgeMessage(generation, 'error', { message });
+            port?.postMessage(reply);
+          } catch (reason) {
+            emitError(this, reason);
+          }
           port?.close();
         });
       };
       scope.addEventListener('message', this.#listener);
     }
-    this.#opening = new Promise((resolve, reject) => {
-      this.#pending = { resolve, reject };
-    });
+    this.#pending = Promise.withResolvers();
+    this.#opening = this.#pending.promise;
     this.#timer = setTimeout(
       () => this.#release(new Error('RTC bridge handshake timeout')),
       options.bridge.handshakeTimeout ?? RTC_BRIDGE_HANDSHAKE_MS,
@@ -4836,22 +5132,22 @@ class ClientRtcBridgeTransport extends ClientTransport {
     if (this.#link) throw new Error('RTC bridge owner already attached');
     this.#generation = generation;
     const link = new RtcBridgeLink(port, generation, (packet) => {
+      this.#checkMessage(packet);
       this.emit('message', packet);
     });
     this.#link = link;
     link.on('close', (error) => this.#release(error));
-    const handshake = ({ data: message }) => {
-      const isReady = isRtcBridgeMessage(message, generation);
-      if (!isReady || message.kind !== 'ready') return;
-      port.removeEventListener('message', handshake);
-      const badVersion = message.version !== RTC_BRIDGE_VERSION;
-      const badInstance = message.instance !== this.#instance;
-      const badPeer = message.peerId !== this.#options.peerId;
-      if (badVersion || badInstance || badPeer) {
+    link.on('facts', (hop) => this.#facts(hop));
+    link.once('ready', (data) => {
+      const { instance, peerId, maxMessageBytes = RTC_BRIDGE_MAX_BYTES } = data;
+      const isExpected = instance === this.#instance;
+      const validLimit = isIntegerInRange(maxMessageBytes, 1);
+      if (!isExpected || peerId !== this.#options.peerId || !validLimit) {
         return void this.#release(
           new Error('Invalid RTC bridge ready message'),
         );
       }
+      this.#maxMessageBytes = Math.min(RTC_BRIDGE_MAX_BYTES, maxMessageBytes);
       clearTimeout(this.#timer);
       this.#timer = null;
       this.active = true;
@@ -4868,15 +5164,26 @@ class ClientRtcBridgeTransport extends ClientTransport {
       this.#pending = null;
       this.#opening = null;
       this.emit('open');
-    };
-    port.addEventListener('message', handshake);
+    });
     link.post('accepted', {
       instance: this.#instance,
       peerId: this.#options.peerId,
     });
   }
 
+  // Only a WebRTC hop is accepted, the owner describes what it connects
+  // to; a WebRTC hop is always on a network, whatever the owner says
+  #facts(value) {
+    const hop = readHop({ ...value, network: true });
+    if (hop?.link !== 'webrtc') {
+      return void this.#release(new Error('Invalid RTC bridge facts'));
+    }
+    this.#owner = hop;
+    this.emit('protection');
+  }
+
   #release(error = new Error('RTC bridge closed')) {
+    this.#owner = null;
     this.#epoch++;
     const wasOpen = this.active || this.#pending !== null;
     this.active = false;
@@ -4896,7 +5203,6 @@ class ClientRtcBridgeTransport extends ClientTransport {
   }
 
   close() {
-    this.#epoch++;
     this.#scope?.removeEventListener('message', this.#listener);
     this.#listener = null;
     this.#release();
@@ -4909,9 +5215,6 @@ class ClientRtcBridgeTransport extends ClientTransport {
 
   drain() {
     return this.#link?.drain() ?? Promise.resolve();
-  }
-  announce(id) {
-    this.send({ type: 'metacom:stream', id });
   }
 }
 
@@ -4927,8 +5230,7 @@ class MetacomRtcBridge {
   #transport = new ClientRtcTransport('rtc-bridge-owner');
   #generation = generateUUID();
   #instance = null;
-  #resolve;
-  #reject;
+  #opening = Promise.withResolvers();
   #timer;
   #heartbeat = null;
   #lastPong = Date.now();
@@ -4939,10 +5241,7 @@ class MetacomRtcBridge {
   constructor(worker, rtcOptions) {
     this.#worker = worker;
     this.#rtc = rtcOptions;
-    this.ready = new Promise((resolve, reject) => {
-      this.#resolve = resolve;
-      this.#reject = reject;
-    });
+    this.ready = this.#opening.promise;
     this.ready.catch(() => {});
     const { port1, port2 } = new MessageChannel();
     this.#port = port1;
@@ -5009,23 +5308,40 @@ class MetacomRtcBridge {
     };
     const link = new RtcBridgeLink(this.#port, this.#generation, deliver);
     this.#link = link;
-    const onDisconnect = () => {
-      this.close(new Error('RTC bridge peer disconnected'));
+    const onDisconnect = (error) => {
+      this.close(error ?? new Error('RTC bridge peer disconnected'));
+    };
+    // A message the bridge can not queue closes it, nothing is lost unseen
+    const forward = (packet) => {
+      try {
+        link.write(packet);
+      } catch (error) {
+        this.close(error);
+      }
     };
     link.on('close', (error) => this.close(error));
-    transport.on('message', (packet) => link.write(packet));
+    transport.on('message', forward);
     transport.on('close', onDisconnect);
+    transport.on('protection', () => this.#announce());
     await transport.open({ rtc: this.#rtc });
     if (this.closed) return;
     const { peerId } = this.#rtc;
-    link.post('ready', { instance: this.#instance, peerId });
+    this.#announce();
+    const { maxMessageBytes } = transport;
+    link.post('ready', { instance: this.#instance, peerId, maxMessageBytes });
+  }
+
+  // Facts go before ready, so the worker has them when its connection opens
+  #announce() {
+    const hop = this.#transport.hops()[0];
+    this.#link?.post('facts', { hop });
   }
 
   #readyAck(data) {
     this.#checkInstance(data);
     clearTimeout(this.#timer);
     this.#lastPong = Date.now();
-    this.#resolve();
+    this.#opening.resolve();
     const pongTimeout = this.#rtc.pongTimeout ?? RTC_BRIDGE_PONG_MS;
     const pingInterval = this.#rtc.pingInterval ?? RTC_BRIDGE_PING_MS;
     const ping = rtcBridgeMessage(this.#generation, 'ping');
@@ -5034,7 +5350,11 @@ class MetacomRtcBridge {
         const error = new Error('RTC bridge worker heartbeat timeout');
         return void this.close(error);
       }
-      this.#worker.postMessage(ping);
+      try {
+        this.#worker.postMessage(ping);
+      } catch (error) {
+        this.close(error);
+      }
     };
     this.#heartbeat = startInterval(beat, pingInterval);
   }
@@ -5059,7 +5379,7 @@ class MetacomRtcBridge {
     this.#link?.close(error);
     this.#transport.close();
     this.#port.close();
-    this.#reject(error);
+    this.#opening.reject(error);
   }
 }
 

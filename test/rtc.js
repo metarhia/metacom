@@ -66,6 +66,86 @@ test('RTC: early candidates and wrong-peer signaling', async (t) => {
   offerer.close();
 });
 
+test('RTC: candidates are limited after the offer too', async (t) => {
+  t.mock.method(globalThis, 'RTCPeerConnection', RtcMockPeer);
+  const signaling = rtcSignals();
+  const b = new RtcConnection();
+  const pending = b.open(rtcOptions(signaling, 'answerer'));
+  const pc = b.peerConnection;
+  const envelope = {
+    protocol: 'metacom:rtc',
+    version: 1,
+    source: 'caller',
+    target: 'host',
+    generation: 'g',
+  };
+  const sendCandidates = (count) => {
+    for (let i = 0; i < count; i++) {
+      signaling.send({ ...envelope, candidate: { candidate: `${i}` } });
+    }
+  };
+  sendCandidates(100);
+  const offerer = new RtcMockPeer();
+  t.after(() => offerer.close());
+  offerer.createDataChannel();
+  const description = { type: 'offer', sdp: offerer.id };
+  signaling.send({ ...envelope, description });
+  await delay(0);
+  sendCandidates(156);
+  await delay(0);
+  assert.equal(pc.candidates.length, 256);
+  assert.equal(b.peerConnection, pc);
+  const refused = { message: 'RTC ICE candidate limit exceeded' };
+  const rejected = assert.rejects(pending, refused);
+  sendCandidates(1);
+  await rejected;
+  assert.equal(pc.candidates.length, 256);
+});
+
+test('RTC: candidates of a description are limited too', async (t) => {
+  t.mock.method(globalThis, 'RTCPeerConnection', RtcMockPeer);
+  const refused = { message: 'RTC ICE candidate limit exceeded' };
+  const start = async (count, name = 'a=candidate:') => {
+    const signaling = rtcSignals();
+    const connection = new RtcConnection();
+    const pending = connection.open(rtcOptions(signaling, 'answerer'));
+    const pc = connection.peerConnection;
+    const offerer = new RtcMockPeer();
+    t.after(() => offerer.close());
+    offerer.createDataChannel();
+    const lines = new Array(count).fill(`${name}1 1 udp 1 192.0.2.1 9`);
+    const send = (payload) => {
+      const ends = { source: 'caller', target: 'host', generation: 'g' };
+      signaling.send({
+        protocol: 'metacom:rtc',
+        version: 1,
+        ...ends,
+        ...payload,
+      });
+    };
+    const sdp = [offerer.id, ...lines].join('\r\n');
+    send({ description: { type: 'offer', sdp } });
+    return { pending, pc, send };
+  };
+  // Browsers read more spellings than they write
+  const names = ['a=candidate:', 'a=CANDIDATE:', 'a= candidate:'];
+  names.push('a=\tCandidate:', 'a=candidate :', 'a=candidate ');
+  names.push('a=:candidate:', 'a= :candidate:');
+  for (const name of names) {
+    const over = await start(257, name);
+    await assert.rejects(over.pending, refused);
+    assert.equal(over.pc.remoteDescription ?? null, null);
+  }
+  const { pending, pc, send } = await start(200);
+  const rejected = assert.rejects(pending, refused);
+  for (let i = 0; i < 56; i++) send({ candidate: { candidate: `${i}` } });
+  await delay(0);
+  assert.equal(pc.candidates.length, 56);
+  send({ candidate: { candidate: 'last' } });
+  await rejected;
+  assert.equal(pc.candidates.length, 56);
+});
+
 test('RTC: validation, timeout, cancellation and failures', async (t) => {
   const original = globalThis.RTCPeerConnection;
   globalThis.RTCPeerConnection = undefined;
@@ -362,4 +442,42 @@ test('RTC: invalid media offers', async (t) => {
   });
   await assert.rejects(again, { message: 'Invalid RTC media' });
   duplicate.close();
+});
+
+const VIDEO = 'm=video 9 UDP/TLS/RTP/SAVPF';
+const UNSLOTTED = [
+  [undefined, [VIDEO, 'a=mid:0'], undefined],
+  [undefined, [VIDEO], undefined],
+  [[{ slot: 'mic', kind: 'audio' }], [VIDEO, 'a=mid:1'], { 0: 'mic' }],
+  [[{ slot: 'mic', kind: 'audio' }], [VIDEO], { 0: 'mic' }],
+  [[{ slot: 'mic', kind: 'audio' }], [VIDEO, 'a=mid:0'], { 0: 'mic' }],
+];
+
+test('RTC: media sections without a slot are refused', async (t) => {
+  t.mock.method(globalThis, 'RTCPeerConnection', RtcMockPeer);
+  for (const [slots, extra, media] of UNSLOTTED) {
+    const signaling = rtcSignals();
+    const offerer = new RtcMockPeer();
+    offerer.createDataChannel();
+    t.after(() => offerer.close());
+    const lines = [offerer.id, ...extra];
+    if (slots) lines.push('m=audio 9 UDP/TLS/RTP/SAVPF', 'a=mid:0');
+    lines.push('m=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'a=mid:d');
+    const b = new RtcConnection();
+    const pending = b.open({
+      ...rtcOptions(signaling, 'answerer'),
+      media: slots,
+    });
+    signaling.send({
+      protocol: 'metacom:rtc',
+      version: 1,
+      source: 'caller',
+      target: 'host',
+      generation: 'extra',
+      description: { type: 'offer', sdp: lines.join('\n') },
+      media,
+    });
+    await assert.rejects(pending, { message: 'Invalid RTC media' });
+    b.close();
+  }
 });

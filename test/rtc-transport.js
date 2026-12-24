@@ -75,3 +75,26 @@ test('RTC transport: cancellation, reconnect and Node import', async () => {
   globalThis.RTCPeerConnection = original;
   a.close();
 });
+
+test('Only a direct WebRTC client can serve calls', async (t) => {
+  for (const name of ['ws', 'http', 'event', 'rtc-bridge']) {
+    const url = 'ws://example.test/';
+    const transport = new TRANSPORTS[name](url);
+    const client = new Metacom(url, transport, { transport: 'webrtc' });
+    const write = t.mock.method(transport, 'write', () => {});
+    const packet = t.mock.fn();
+    client.setProxy({ packet });
+    const run = t.mock.fn();
+    client.api.test = { run };
+    assert.throws(() => client.register('test', { run }), /WebRTC/);
+    transport.active = true;
+    await transport.emit('open');
+    const call = { type: 'call', id: '1', method: 'test/run' };
+    await transport.emit('message', JSON.stringify(call));
+    assert.equal(run.mock.callCount(), 0, name);
+    assert.equal(packet.mock.callCount(), 0, name);
+    assert.equal(write.mock.callCount(), 0, name);
+    transport.active = false;
+    client.close();
+  }
+});
