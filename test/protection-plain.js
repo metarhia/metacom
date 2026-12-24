@@ -89,14 +89,15 @@ test('Plain: a stream refused while a required session held it', async (t) => {
 
 test('Plain: more open plain uploads than protected streams', async (t) => {
   const { keys, fingerprint } = await createKeys();
-  const started = await startServer(t, responder(keys));
+  const count = 4097;
+  const limits = { maxCalls: 2 * count };
+  const started = await startServer(t, responder(keys), limits);
   const protection = initiator(fingerprint);
   const { client, relay } = connectRelay(started.port, protection, LONG_CALLS);
   t.after(() => client.close());
   await client.open();
   await client.load('open', 'secure');
   await until(() => client.protection.endpoint.state === 'established');
-  const count = 4097;
   const uploads = [];
   for (let i = 0; i < count; i++) {
     const writable = client.createStream('u', 2, { protect: false });

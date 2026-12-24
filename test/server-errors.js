@@ -3,8 +3,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
+const { chunkEncode } = require('../lib/chunks-node.js');
+const { Metacom } = require('../lib/metacom.js');
 const { logger, startServer } = require('./helpers/server.js');
 const { openRaw } = require('./helpers/raw-ws.js');
+const { until } = require('./helpers/until.js');
 
 const coded = (message, code) => Object.assign(new Error(message), { code });
 
@@ -97,4 +100,49 @@ test('Errors: thrown text is hidden over HTTP', async (t) => {
     assert.deepEqual(reply, { status, message, code }, name);
   }
   assert.match(errors.join('\n'), /Error: Secret detail\n\s+at /);
+});
+
+// A server whose console keeps every line, and one client of it
+const openLogged = async (t, options) => {
+  const lines = [];
+  const keep = (text) => void lines.push(text);
+  const console = { ...logger, log: keep, error: keep };
+  const { server, port } = await startServer(t, options, { console });
+  server.register('test', { hello: () => 'hi' });
+  const client = openRaw(port);
+  t.after(() => client.close());
+  await client.opened();
+  return { client, server, port, lines };
+};
+
+test('Errors: an upload past its size is answered and logged', async (t) => {
+  const { client, lines } = await openLogged(t);
+  client.send({ type: 'stream', id: 's', name: 'x', size: 2 });
+  client.sendBinary(chunkEncode('s', Buffer.from('abcd')));
+  const isError = ({ error }) => error !== undefined;
+  await until(() => client.messages.some(isError), 'answered');
+  const message = 'Stream exceeded its declared size';
+  // The reason comes first: a client takes only the first end of a stream
+  const [reply] = client.messages;
+  assert.equal(client.messages.length, 1);
+  assert.equal(reply.id, 's');
+  assert.deepEqual(reply.error, { message, code: 400 });
+  assert.ok(lines[0].includes(message));
+});
+
+test('Errors: a client learns why its upload ended', async (t) => {
+  const { port } = await startServer(t, {}, { console: logger });
+  const client = await Metacom.connect(`ws://127.0.0.1:${port}/`);
+  t.after(() => client.close());
+  const upload = client.createStream('x', 2);
+  const failures = [];
+  upload.on('error', ({ message, code }) => failures.push({ message, code }));
+  const unexpected = [];
+  client.on('error', (error) => unexpected.push(error));
+  for (let i = 0; i < 3; i++) upload.write(Buffer.from('abcd'));
+  await until(() => failures.length > 0, 'told');
+  const message = 'Stream exceeded its declared size';
+  assert.deepEqual(failures, [{ message, code: 400 }]);
+  await assert.rejects(upload.drain(), { message });
+  assert.deepEqual(unexpected, []);
 });

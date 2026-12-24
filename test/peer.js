@@ -103,6 +103,30 @@ test('Peer: local RPC, errors, events and bidirectional streams', async (t) => {
   );
 });
 
+test('Peer: a sender learns why its stream ended', async (t) => {
+  const signaling = rtcSignals();
+  const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
+  const client = Metacom.create('host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+  });
+  t.after(() => {
+    client.close();
+    host.close();
+  });
+  const received = [];
+  host.on('error', (error) => received.push(error.message));
+  await Promise.all([host.open(), client.open()]);
+  const stream = client.createStream('x', 2);
+  const failures = [];
+  stream.on('error', ({ message, code }) => failures.push({ message, code }));
+  stream.write(Buffer.from('abcd'));
+  await until(() => failures.length > 0);
+  const message = 'Stream exceeded its declared size';
+  assert.deepEqual(failures, [{ message, code: 400 }]);
+  assert.deepEqual(received, [message]);
+});
+
 test('Peer: a text has a limit, a lower one without a session', async (t) => {
   const { keys, fingerprint } = await createKeys();
   const limits = { maxTextSize: 20000, maxInitialTextSize: 4000 };

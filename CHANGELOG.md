@@ -13,6 +13,9 @@
   `maxInitialTextSize` (256 KiB) while the link has no endpoint session. New
   options of `Metacom`, `MetacomPeer` and `MetacomProxy`. A longer one closes the
   link.
+- An upload that fails, such as one past its declared size, is ended by its
+  error alone, without a `terminate` before it: a Metacom client learns the
+  reason. An RTC peer answers such a stream with its error too.
 - A text that waits for the endpoint session of its connection is parsed in its
   turn: before, the parsed packet was kept, many times the size of the text.
 - A WebSocket message within its limit is accepted whatever else arrives in the
@@ -31,6 +34,10 @@
 - An unsealed packet or chunk under the id of a sealed call that waits for
   its reply is dropped, so nothing but its handler's reply settles it. A
   stream that fails under the id of a running call is answered without it.
+- A client bounds the streams its server opens that no one took with
+  `getStream` by `maxUnclaimedStreams` and `maxUnclaimedBytes` on every
+  transport, and lets go one without chunks after `callTimeout`. Streams of
+  `createReadable` do not count.
 - Refusals of calls that need an endpoint session count towards
   `maxUnsentBytes` like other replies. A connection is told once that it has no
   session, further handshake messages are ignored.
@@ -41,6 +48,13 @@
   something are answered with one pong, for the last of them.
 - The session cookie is `Secure` too when a trusted proxy sends
   `X-Forwarded-Proto: https`.
+- `Server` option `maxCalls` (1024): calls in flight of one connection, a call
+  past them is answered `429`.
+- `MetacomRouter` option `maxCalls` (1024) limits the running handlers of a
+  port that is not local. A stream it refuses under the id of a running call
+  of the same port is answered without the id.
+- `context.getStream` in an unsealed call throws `EPROTECTION` for a sealed
+  stream. A sealed stream replaces an unsealed one with its id.
 - `Server` options `maxTextSize` (4 MiB) and `maxInitialTextSize` (256 KiB,
   for a client without a session) limit a WebSocket text message, and
   `messageTimeout` (30 seconds) a message that has begun and neither ends nor

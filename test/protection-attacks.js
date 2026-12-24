@@ -358,3 +358,79 @@ test('Attack: a plain stream that fails during a sealed call', async (t) => {
   assert.equal(await reply, 'SECRET');
   assert.equal(isLeaked(), false);
 });
+
+const HOP_CALL = { type: 'call', id: 'hop', method: 'open/upload' };
+
+const replyTo = async (relay, id) => {
+  const find = () => {
+    const texts = relay.received.filter((data) => !isBinary(data));
+    return texts.find((data) => data.includes(`"${id}"`));
+  };
+  await until(() => find() !== undefined);
+  return JSON.parse(find());
+};
+
+test('Attack: a plain call for a sealed upload', async (t) => {
+  const { client, relay } = await setup(t);
+  const text = 'protected';
+  const writable = client.createStream('u', text.length, { protect: true });
+  const { id } = writable;
+  writable.write(Buffer.from(text));
+  await until(() => relay.sent.some(isBinary));
+  relay.forge(plain({ ...HOP_CALL, args: { id } }));
+  const { error } = await replyTo(relay, 'hop');
+  assert.equal(error.code, 'EPROTECTION');
+  const reply = client.api.secure.upload({ id });
+  writable.end();
+  assert.equal(await reply, text);
+});
+
+test('Attack: a plain init and call ahead of a sealed upload', async (t) => {
+  const { client, relay } = await setup(t);
+  const text = 'protected';
+  const held = [];
+  relay.outbound = (data) => {
+    held.push(data);
+    if (!isBinary(data)) return null;
+    relay.outbound = helpers.passThrough;
+    const { id } = chunkDecode(new Uint8Array(data));
+    relay.forge(plain({ type: 'stream', id, name: 'x', size: text.length }));
+    relay.forge(plain({ ...HOP_CALL, args: { id } }));
+    for (const item of held) relay.forge(item);
+    return null;
+  };
+  const writable = client.createStream('u', text.length, { protect: true });
+  const reply = client.api.secure.upload({ id: writable.id });
+  writable.write(Buffer.from(text));
+  writable.end();
+  assert.equal(await reply, text);
+  const { error } = await replyTo(relay, 'hop');
+  assert.equal(error.code, 'EPROTECTION');
+});
+
+test('Attack: a plain upload that ended before a sealed one', async (t) => {
+  const { client, relay } = await setup(t);
+  const text = 'protected';
+  const held = [];
+  relay.outbound = (data) => {
+    held.push(data);
+    if (!isBinary(data)) return null;
+    relay.outbound = helpers.passThrough;
+    const { id } = chunkDecode(new Uint8Array(data));
+    relay.forge(plain({ type: 'stream', id, name: 'x', size: 1 }));
+    relay.forge(wirePlainChunk(chunkEncode(id, Buffer.from('z'))));
+    relay.forge(plain({ type: 'stream', id, status: 'end' }));
+    for (const item of held) relay.forge(item);
+    return null;
+  };
+  const writable = client.createStream('u', text.length, { protect: true });
+  const failures = [];
+  writable.on('error', (error) => void failures.push(error.message));
+  writable.write(Buffer.from(text));
+  // Whatever was answered to the plain stream arrives before this reply
+  await client.api.secure.echo({ n: 1 });
+  assert.deepEqual(failures, []);
+  const reply = client.api.secure.upload({ id: writable.id });
+  writable.end();
+  assert.equal(await reply, text);
+});

@@ -48,6 +48,9 @@ export class StreamQuota {
   accepts(id: string, name: string): boolean;
 }
 
+// Bounds of the inbound streams that no one claimed yet: those a client opens
+// on a server, a server on its client, or an RTC peer on the other. A stream
+// a client expects with createReadable() does not count
 export interface UnclaimedStreamOptions {
   maxUnclaimedStreams?: number;
   maxUnclaimedBytes?: number;
@@ -556,7 +559,9 @@ export interface PacketProxy {
 }
 
 export interface MetacomOptions extends UnclaimedStreamOptions {
-  // Direct WebRTC only, per connection. Default 1024.
+  // Handlers of incoming calls that run at once, 1024 by default: per
+  // connection of a direct WebRTC client, and per port of a MetacomRouter
+  // that has a network behind it. Tabs have no such limit
   maxCalls?: number;
   // Bytes of a text message a peer over WebRTC may send, 4 MiB by default,
   // and 256 KiB while the link has no endpoint session. A longer one closes
@@ -599,7 +604,8 @@ export interface RouterClient extends Emitter {
   // for an RTC peer, unknown for any other port
   readonly protection: Protection;
   emit(name: EventName, data?: unknown): Promise<void>;
-  getStream(id: string): MetaReadable;
+  // `sealed` as for Client of Server
+  getStream(id: string, sealed?: boolean): MetaReadable;
   // A protected stream goes sealed or to a local port, else EPROTECTION
   createStream(
     name: string,
@@ -977,6 +983,9 @@ export interface Options extends UnclaimedStreamOptions {
   maxInitialTextSize?: number;
   // Bytes of a binary WebSocket message of such a client, 1 MiB by default
   maxInitialBinarySize?: number;
+  // Calls in flight of one connection, 1024 by default; past them a new one
+  // is answered 429
+  maxCalls?: number;
   // Milliseconds in which a WebSocket message that has begun has to end or to
   // bring 64 KiB more, 30000 by default. So a message may take the limit of
   // its size divided by 64 KiB of them: 256 for the 16 MiB of a binary one.
@@ -1042,6 +1051,7 @@ export class Client extends Emitter {
     options?: Pick<
       Options,
       | 'generateId'
+      | 'maxCalls'
       | 'maxTextSize'
       | 'maxInitialTextSize'
       | 'maxInitialBinarySize'
@@ -1067,10 +1077,14 @@ export class Client extends Emitter {
   selects(name: string): boolean;
   // Whether a stream of this client travels sealed
   protects(id: string): boolean;
+  // As many calls in flight as `maxCalls` allows
+  readonly busy: boolean;
   // Inbound streams of this client that no handler claimed yet
   readonly quota: StreamQuota;
-  // Claims an inbound stream
-  getStream(id: string): MetaReadable | MetaWritable;
+  // Claims an inbound stream. With `sealed`, whether the call that asks is
+  // sealed, a stream that differs from it throws EPROTECTION; without it any
+  // stream is given, so a handler uses context.getStream
+  getStream(id: string, sealed?: boolean): MetaReadable | MetaWritable;
   // Gives a chunk to an inbound stream; while a claimed reader can not take
   // it the connection is not read. A reader that takes nothing for 30 s
   // fails the stream

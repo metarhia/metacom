@@ -229,6 +229,9 @@ application, for example in its database.
   connection, and goes on where it stopped; what has arrived of the message is
   kept, within its limit, and the pause is bounded above. Browsers built on
   Chromium fragment large messages, others send them in one frame.
+- A connection has at most `maxCalls` (1024) calls in flight, running or
+  waiting in the queue of their procedure; a new one is answered `429`. A
+  cancelled call counts until its handler returns.
 - The body of an HTTP request has at most `maxBodySize` bytes (4 MiB by
   default), a longer one is answered `413`.
 
@@ -348,7 +351,7 @@ Create API method to init file destination:
 async ({ streamId, name }) => {
   const filePath = `./application/resources/${name}`;
   // Get incoming stream by streamId sent from client
-  const readable = context.client.getStream(streamId);
+  const readable = context.getStream(streamId);
   // Create nodejs stream to write file on server
   const writable = node.fs.createWriteStream(filePath);
   // Pipe metacom readable to nodejs writable
@@ -397,6 +400,11 @@ async ({ name, streamId }) => {
 generates the id and the client reads the stream with
 `metacom.getStream(streamId)`. Through the service worker proxy the id must
 be created on the client, the worker routes streams by ids it has seen.
+Such streams that the client has not taken yet are at most
+`maxUnclaimedStreams` (4096) and `maxUnclaimedBytes` (64 MiB) of a
+connection; the client ends one past them, and one that received no chunks
+within `callTimeout`. A stream of `createReadable` is expected and has
+neither bound.
 
 Option `streams` of a call lists the ids of the uploads it reads. A direct
 server connection needs no list. A worker with `localStreams` sends these
@@ -757,23 +765,24 @@ metacom.on('status', ({ connected }) => {
 
 Proxy options, all optional:
 
-| Option                | Default                 | Description                    |
-| --------------------- | ----------------------- | ------------------------------ |
-| `url`                 | `ws(s)://<worker host>` | Server url, `ws` or `http`     |
-| `callTimeout`         | `7000`                  | Route lifetime for a call, ms  |
-| `reconnectTimeout`    | `2000`                  | Delay between connect attempts |
-| `queueSize`           | `1000`                  | Calls kept while offline       |
-| `restore`             |                         | `async (server) => {}` hook    |
-| `generateId`          | `generateUUID`          | Id generator for worker calls  |
-| `sweepInterval`       | `10000`                 | Cleanup period, ms             |
-| `localStreams`        | `false`                 | Uploads may go to worker code  |
-| `localIntrospection`  | `false`                 | Local units answered locally   |
-| `forwards`            |                         | `(unit, name) => boolean`      |
-| `maxUnclaimedStreams` | `4096`                  | Untaken uploads of a tab       |
-| `maxUnclaimedBytes`   | `67108864`              | Their bytes, together          |
+| Option                | Default                 | Description                     |
+| --------------------- | ----------------------- | ------------------------------- |
+| `url`                 | `ws(s)://<worker host>` | Server url, `ws` or `http`      |
+| `callTimeout`         | `7000`                  | Route lifetime for a call, ms   |
+| `reconnectTimeout`    | `2000`                  | Delay between connect attempts  |
+| `queueSize`           | `1000`                  | Calls kept while offline        |
+| `restore`             |                         | `async (server) => {}` hook     |
+| `generateId`          | `generateUUID`          | Id generator for worker calls   |
+| `sweepInterval`       | `10000`                 | Cleanup period, ms              |
+| `localStreams`        | `false`                 | Uploads may go to worker code   |
+| `localIntrospection`  | `false`                 | Local units answered locally    |
+| `forwards`            |                         | `(unit, name) => boolean`       |
+| `maxUnclaimedStreams` | `4096`                  | Untaken uploads of a tab        |
+| `maxUnclaimedBytes`   | `67108864`              | Their bytes, together           |
+| `maxCalls`            | `1024`                  | Running calls of a network port |
 
 With `localStreams` the init of an upload waits in the worker for a local
-handler that takes it with `context.client.getStream(id)`. Otherwise it
+handler that takes it with `context.getStream(id)`. Otherwise it
 goes to the server with its first chunk or its end, or before a call to the
 server that lists its id in `streams`. Ids in the arguments of a call are
 never searched for. An upload no one takes expires after `callTimeout`
@@ -1141,14 +1150,17 @@ const download = metacom.createReadable({ protect: true });
   Nothing protected is ever written unsealed: without a session it fails
   with `EPROTECTION` before anything is written, also when a call queued
   offline is flushed into a connection without one.
-- `context.sealed` is true when the call arrived sealed in the session of
-  its connection, so `context.protection.endpoint.peer` made it: authorize
-  by that key only such calls. A stream from `context.createStream` is sealed
-  when its call was, and `context.getStream` in a sealed call throws
-  `EPROTECTION` for a stream whose init did not arrive sealed in the same
-  session (or that this side did not create protected); a request to
-  protect a stream is never taken as proof that it was. On a link inside the
-  process or the origin nothing is sealed and `sealed` is false.
+- `context.sealed` is true when the call arrived sealed in the session of its
+  connection, so `context.protection.endpoint.peer` made it: authorize by that
+  key only such calls. A stream from `context.createStream` is sealed when its
+  call was, and `context.getStream` in a sealed call throws `EPROTECTION` for a
+  stream whose init did not arrive sealed in the same session (or that this side
+  did not create protected). An unsealed call gets `EPROTECTION` for a stream
+  that did. A request to protect a stream is never taken as proof that it was.
+  The id of a stream is not a secret: it travels in clear text with every chunk.
+  A handler that takes a stream with `context.client.getStream(id)` skips these
+  checks, unless it passes `context.sealed` as the second argument. On a link
+  inside the process or the origin nothing is sealed and `sealed` is false.
 - `register(unit, methods, { protect: true })` on a `Server`, router, proxy
   or either end of a direct RTC link, or a selected method, never runs for an
   unsealed call over a network link: it is answered `EPROTECTION`. Over a

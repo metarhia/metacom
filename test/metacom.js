@@ -594,3 +594,84 @@ test('Client / refresh replaces methods and keeps listeners', async (t) => {
   transport.emit('message', JSON.stringify(event));
   assert.deepEqual(events, [1]);
 });
+
+// A client whose server is the test: `push` delivers a packet or a chunk
+const startFake = async (t, options = {}) => {
+  const { ClientTransport } = require('../lib/client.js');
+  class FakeTransport extends ClientTransport {
+    sent = [];
+    answer = null;
+    async open() {
+      this.active = true;
+      this.emit('open');
+    }
+    close() {
+      this.active = false;
+      this.emit('close');
+    }
+    write(data) {
+      if (typeof data !== 'string') return;
+      const packet = JSON.parse(data);
+      this.sent.push(packet);
+      if (this.answer) this.answer(packet);
+    }
+    push(data) {
+      const isBinary = ArrayBuffer.isView(data);
+      return this.emit('message', isBinary ? data : JSON.stringify(data));
+    }
+  }
+  const transport = new FakeTransport('fake');
+  const client = new Metacom('fake', transport, options);
+  const errors = [];
+  client.on('error', (error) => errors.push(error.message));
+  t.after(() => client.close());
+  await client.open();
+  return { client, transport, errors };
+};
+
+const streamInit = (id, size = 1000) => ({
+  type: 'stream',
+  id,
+  name: 'f',
+  size,
+});
+
+test('Client / streams nobody claimed share a quota', async (t) => {
+  const limits = { maxUnclaimedStreams: 2, maxUnclaimedBytes: 1000 };
+  const { client, transport, errors } = await startFake(t, limits);
+  const expected = client.createReadable();
+  for (const id of ['a', 'b', 'c', expected.id]) {
+    transport.push(streamInit(id));
+  }
+  const refusal = { type: 'stream', id: 'c', status: 'terminate' };
+  assert.deepEqual(transport.sent, [refusal]);
+  assert.throws(() => client.getStream('c'), /not initialized/);
+  transport.push(chunkEncode(expected.id, Buffer.alloc(1000)));
+  // A claimed stream gives its place to the next one
+  assert.equal(client.getStream('a').id, 'a');
+  transport.push(streamInit('d'));
+  assert.equal(transport.sent.length, 1);
+  const b = client.getStream('b');
+  transport.push(chunkEncode('b', Buffer.alloc(1000)));
+  await timers.setImmediate();
+  assert.equal(b.status, 'active');
+  assert.deepEqual(errors, []);
+  transport.push(chunkEncode('d', Buffer.alloc(1000)));
+  await timers.setImmediate();
+  assert.equal(errors.length, 1, 'over the bytes');
+  assert.throws(() => client.getStream('d'), /not initialized/);
+});
+
+test('Client / a stream nobody claimed expires', async (t) => {
+  const { client, transport } = await startFake(t, { callTimeout: 100 });
+  const expected = client.createReadable();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  transport.push(streamInit('a'));
+  transport.push(streamInit(expected.id));
+  t.mock.timers.tick(100);
+  await timers.setImmediate();
+  const end = { type: 'stream', id: 'a', status: 'terminate' };
+  assert.deepEqual(transport.sent, [end]);
+  assert.throws(() => client.getStream('a'), /not initialized/);
+  assert.equal(expected.status, 'active');
+});

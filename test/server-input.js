@@ -204,3 +204,36 @@ test('Server input: the default limits of a message', async (t) => {
     assert.equal(fits.client.frames.some(isClose), false);
   }
 });
+
+test('Server input: calls in flight have a limit', async (t) => {
+  const { server, port } = await startServer(t, { maxCalls: 2 });
+  const waiting = [];
+  const wait = () => {
+    const { promise, resolve } = Promise.withResolvers();
+    waiting.push(resolve);
+    return promise;
+  };
+  server.register('test', { wait, hello: () => 'hi' });
+  const client = openRaw(port);
+  t.after(() => client.close());
+  await client.opened();
+  for (const id of ['1', '2']) {
+    client.send({ type: 'call', id, method: 'test/wait' });
+  }
+  await until(() => waiting.length === 2);
+  // A cancelled call counts until its handler returns
+  client.send({ type: 'cancel', id: '1' });
+  client.send(CALL);
+  const { error } = await client.reply('c');
+  assert.deepEqual(error, { message: 'Too Many Requests', code: 429 });
+  const other = openRaw(port);
+  t.after(() => other.close());
+  await other.opened();
+  other.send(CALL);
+  assert.equal((await other.reply('c')).result, 'hi');
+  waiting[0]('done');
+  waiting[1]('done');
+  assert.equal((await client.reply('2')).result, 'done');
+  client.send({ ...CALL, id: 'd' });
+  assert.equal((await client.reply('d')).result, 'hi');
+});

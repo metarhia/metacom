@@ -528,6 +528,11 @@ test('RTC session: host calls, replies and streams are sealed', async (t) => {
   await assert.rejects(refused, { code: 'EPROTECTION' });
   plain.terminate();
   await assert.rejects(host.call('private', 'read'), { code: 'EPROTECTION' });
+  const take = ({ id }, context) => context.getStream(id).name;
+  client.register('open', { take });
+  const { id } = host.createStream('sealed', 1, options);
+  const taken = host.call('open', 'take', { id });
+  await assert.rejects(taken, { code: 'EPROTECTION' });
 });
 
 test('RTC session: a refused sealed call leaves the stream', async (t) => {
