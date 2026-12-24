@@ -28,6 +28,7 @@
   `maxInitialTextSize` (256 KiB) while the link has no endpoint session. New
   options of `Metacom`, `MetacomPeer` and `MetacomProxy`. A longer one closes the
   link.
+- Candidates of an SDP are counted after a colon before their name too.
 - An upload that fails, such as one past its declared size, is ended by its
   error alone, without a `terminate` before it: a Metacom client learns the
   reason. An RTC peer answers such a stream with its error too.
@@ -83,6 +84,10 @@
   `createStream` leave the stream id out of the errors they throw.
 - The HTTP client transport does not follow redirects, the call fails with
   `503`.
+- An RTC offer whose SDP has a media section without a slot is refused with
+  `Invalid RTC media`, on a data-only link too.
+- An RTC connection accepts 256 ICE candidates of its peer in all, those after
+  its description and those inside it included.
 - `Server` answers a returned value as an error only if it is one by type, of
   this or another `node:vm` context. Data with a `constructor` field is data.
 - `load` does not install methods named as members of the unit emitter, such

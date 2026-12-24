@@ -3569,6 +3569,8 @@ const RTC_TIMEOUT_MS = 10000;
 const RTC_MAX_CANDIDATES = 256;
 const RTC_RETIRED_LIMIT = 256;
 const SDP_MID = 'a=mid:';
+// Firefox takes the name in any case, after separators and without its colon
+const SDP_CANDIDATE = /^a=[ \t:]*candidate/gim;
 
 // Finished generations are ignored, the oldest is forgotten over the limit
 const retireRtcGeneration = (retired, generation) => {
@@ -3577,25 +3579,36 @@ const retireRtcGeneration = (retired, generation) => {
   retired.delete(retired.values().next().value);
 };
 
+// Candidates in a description count with those sent one by one
+const countCandidates = (attempt, count) => {
+  attempt.received += count;
+  if (attempt.received <= RTC_MAX_CANDIDATES) return;
+  throw new Error('RTC ICE candidate limit exceeded');
+};
+
 const mediaError = () => {
   throw new Error('Invalid RTC media');
 };
 
-const sdpKinds = (sdp) => {
+// Kinds of the sections by mid, and how many sections carry media: one
+// without a mid, or with that of another, is only in the count
+const sdpMedia = (sdp) => {
   const kinds = new Map();
+  let count = 0;
   let section = '';
   const lines = sdp.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line.startsWith('m=')) {
       section = split(line.slice(2), ' ')[0];
+      if (section !== 'application') count++;
     } else if (section && line.startsWith(SDP_MID)) {
       const mid = line.slice(SDP_MID.length);
       kinds.set(mid, section);
       section = '';
     }
   }
-  return kinds;
+  return { kinds, count };
 };
 
 const kindBySlot = (media) => {
@@ -3608,6 +3621,9 @@ const kindBySlot = (media) => {
 };
 
 const assertRtcMedia = (media, offered, sdp) => {
+  const { kinds: remote, count } = sdpMedia(sdp);
+  // Every media section belongs to a slot, a data-only link has none
+  if (count !== media.length) mediaError();
   const missing = offered === undefined || offered === null;
   if (!media.length && missing) return;
   const record = !missing && typeof offered === 'object';
@@ -3616,7 +3632,6 @@ const assertRtcMedia = (media, offered, sdp) => {
   const mids = Object.keys(offered);
   if (mids.length !== media.length) mediaError();
   const local = kindBySlot(media);
-  const remote = sdpKinds(sdp);
   const seen = new Set();
   for (let i = 0; i < mids.length; i++) {
     const mid = mids[i];
@@ -3721,6 +3736,8 @@ class RtcConnection extends Emitter {
       channel: null,
       listeners: [],
       candidates: [],
+      // All candidates of the peer, added or waiting for its description
+      received: 0,
       generation: role === 'offerer' ? generateUUID() : null,
       remote: false,
       description: false,
@@ -3900,6 +3917,8 @@ class RtcConnection extends Emitter {
       if (attempt.description) return;
       attempt.description = true;
       attempt.generation = generation;
+      const inside = description.sdp.match(SDP_CANDIDATE);
+      if (inside) countCandidates(attempt, inside.length);
       if (role === 'answerer') {
         readMediaOffer(attempt, message.media, description.sdp);
       }
@@ -3923,14 +3942,9 @@ class RtcConnection extends Emitter {
       throw new Error('Invalid RTC ICE candidate');
     }
     if (!attempt.generation) attempt.generation = generation;
-    if (attempt.remote) {
-      await attempt.pc.addIceCandidate(candidate);
-    } else {
-      if (attempt.candidates.length >= RTC_MAX_CANDIDATES) {
-        throw new Error('RTC ICE candidate limit exceeded');
-      }
-      attempt.candidates.push(candidate);
-    }
+    countCandidates(attempt, 1);
+    if (attempt.remote) await attempt.pc.addIceCandidate(candidate);
+    else attempt.candidates.push(candidate);
   }
 
   #channel(attempt, channel) {

@@ -661,7 +661,8 @@ After `setLocalDescription` the offer carries `media: { [mid]: slot }`. The
 answering side checks that map against its own slots and the SDP, then sets
 each matching transceiver to `sendrecv` before the answer. Slots are matched
 by `mid`. A data-only open rejects an offer that includes `media`, and a media
-open rejects an offer without it (`Invalid RTC media`).
+open rejects an offer without it (`Invalid RTC media`). An offer whose SDP has
+more or fewer audio and video sections than there are slots is rejected too.
 
 Turning a slot on or off is `setTrack(slot, track)`, which stores the track on
 the connection and calls `replaceTrack` once the sender exists. `null` stops
