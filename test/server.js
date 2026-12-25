@@ -41,7 +41,6 @@ test('Server / calls', async (t) => {
       },
     },
   };
-  const noop = () => {};
   const options = {
     host: 'localhost',
     port: 0,
@@ -51,7 +50,7 @@ test('Server / calls', async (t) => {
     generateId: randomUUID,
   };
   const application = {
-    console: { log: noop, info: noop, warn: noop, error: noop, debug: noop },
+    console: logger,
     static: { constructor: { name: 'Static' } },
     auth: { saveSession: async () => {} },
     getMethod: (unit, _version, method) => new ProcedureMock(api[unit][method]),
@@ -173,9 +172,7 @@ test('Server / calls', async (t) => {
 });
 
 test('Server / listen retries busy port without timeouts', async () => {
-  const noop = () => {};
-  const console = { log: noop, info: noop, warn: noop, error: noop };
-  const application = { console, auth: {}, getMethod: () => null };
+  const application = { console: logger, auth: {}, getMethod: () => null };
   const options = { host: 'localhost', port: 8005, protocol: 'http' };
   const blocker = http.createServer();
   await new Promise((resolve) => {
@@ -243,9 +240,7 @@ test('Server / reports errors after listen and keeps serving', async (t) => {
 });
 
 test('Server / rejects oversized requests', async (t) => {
-  const noop = () => {};
-  const console = { log: noop, info: noop, warn: noop, error: noop };
-  const application = { console, auth: {}, getMethod: () => null };
+  const application = { console: logger, auth: {}, getMethod: () => null };
   const limits = { maxBodySize: 64, maxMessageSize: 64 };
   const options = { host: 'localhost', port: 8006, protocol: 'http' };
   const server = new Server(application, { ...options, ...limits });

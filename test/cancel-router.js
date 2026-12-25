@@ -5,41 +5,11 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { Server, MetacomRouter, Metacom } = require('../metacom.js');
-const { ClientTransport } = require('../metacom.js');
+const { logger } = require('./helpers/server.js');
+const { RecordingTransport } = require('./helpers/transport.js');
 const { until } = require('./helpers/until.js');
 const { watcher } = require('./helpers/watcher.js');
-const { RtcTarget } = require('./helpers/rtc.js');
-const { portHop } = require('../lib/protection.js');
-
-class UpstreamTransport extends ClientTransport {
-  static last = null;
-  sent = [];
-  constructor(url) {
-    super(url);
-    UpstreamTransport.last = this;
-  }
-  async open() {
-    this.active = true;
-    this.emit('open');
-  }
-  close() {
-    if (!this.active) return;
-    this.active = false;
-    this.emit('close');
-  }
-  write(data) {
-    if (!this.active) throw new Error('Not connected');
-    this.sent.push(JSON.parse(data));
-  }
-  reply(packet) {
-    this.emit('message', JSON.stringify(packet));
-  }
-  ofType(type) {
-    return this.sent.filter((packet) => packet.type === type);
-  }
-}
-
-const localHops = () => [portHop()];
+const { RtcTarget, localHops } = require('./helpers/rtc.js');
 
 class Port extends RtcTarget {
   hops = localHops;
@@ -66,7 +36,7 @@ class Port extends RtcTarget {
 }
 
 const createRouter = async (t, options = {}) => {
-  Metacom.transport.cancelrouter = UpstreamTransport;
+  Metacom.transport.cancelrouter = RecordingTransport;
   const settings = { url: 'peer', transport: 'cancelrouter', ...options };
   const router = new MetacomRouter(settings);
   t.after(() => {
@@ -74,7 +44,7 @@ const createRouter = async (t, options = {}) => {
     delete Metacom.transport.cancelrouter;
   });
   await router.open();
-  const upstream = UpstreamTransport.last;
+  const upstream = RecordingTransport.last;
   const attach = (id) => {
     const port = new Port();
     router.attach(port, { id });
@@ -348,11 +318,9 @@ test('Router: written call after restore gets 503 on close', async (t) => {
 });
 
 test('Router: HTTP upstream gets the abort of a tab', async (t) => {
-  const noop = () => {};
-  const console = { log: noop, info: noop, warn: noop, error: noop };
   const options = { host: '127.0.0.1', port: 0, protocol: 'http' };
   const server = new Server(
-    { console },
+    { console: logger },
     { ...options, timeouts: { bind: 50 } },
   );
   const { seen, run } = watcher();

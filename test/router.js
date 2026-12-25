@@ -4,9 +4,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { setImmediate: settle } = require('node:timers/promises');
 const { MetacomRouter, Metacom, ClientTransport } = require('../metacom.js');
-const { RtcTarget } = require('./helpers/rtc.js');
+const { RtcTarget, localHops } = require('./helpers/rtc.js');
 const { chunkEncode } = require('../lib/chunks-browser.js');
-const { portHop, webrtcHop } = require('../lib/protection.js');
+const { webrtcHop } = require('../lib/protection.js');
 const { startServer } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
 
@@ -29,8 +29,6 @@ class RouterTransport extends ClientTransport {
     this.sent.push(data);
   }
 }
-
-const localHops = () => [portHop()];
 
 class RouterPort extends RtcTarget {
   hops = localHops;

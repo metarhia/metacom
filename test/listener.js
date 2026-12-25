@@ -11,6 +11,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { Duplex } = require('node:stream');
 const { test } = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const tls = require('node:tls');
 const v8 = require('node:v8');
 const vm = require('node:vm');
@@ -36,11 +37,6 @@ const SILENT = {
   log() {},
   debug() {},
 };
-
-const delay = (ms) =>
-  new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 
 const optionsFor = (overrides) => {
   const options = {
@@ -107,6 +103,13 @@ const connect = (port, host) =>
       socket.on('error', () => {});
       resolve(socket);
     });
+  });
+
+// A server that drops a connection can reset it: the client then gets an
+// error before the close, which events.once would take for a failure
+const closeOf = (socket) =>
+  new Promise((resolve) => {
+    socket.once('close', resolve);
   });
 
 const bindUdp = (type, address) =>
@@ -511,7 +514,7 @@ test('raw STUN over TCP leaves the bytes readable', TIMEOUT, async () => {
     socket.write(packet.subarray(0, 4));
     await delay(30);
     assert.strictEqual(seen, null);
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     socket.write(packet.subarray(4));
     await closed;
     assert.ok(Buffer.isBuffer(seen.head));
@@ -655,7 +658,7 @@ test('tls refuses a plain HTTP connection', TIMEOUT, async () => {
     socket = await connect(bound.port, '127.0.0.1');
     const chunks = [];
     socket.on('data', (chunk) => chunks.push(chunk));
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     socket.end('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
     await closed;
     const body = Buffer.concat(chunks);
@@ -688,7 +691,7 @@ test('tls refuses a plain STUN connection', TIMEOUT, async () => {
     await listener.listen();
     const bound = endpoint(listener, 'tcp');
     socket = await connect(bound.port, '127.0.0.1');
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     const packet = Buffer.alloc(8);
     packet[0] = 0x00;
     packet.writeUInt32BE(STUN_COOKIE, 4);
@@ -726,7 +729,7 @@ test('a TLS record byte is destroyed', TIMEOUT, async () => {
     socket = await connect(bound.port, '127.0.0.1');
     const chunks = [];
     socket.on('data', (chunk) => chunks.push(chunk));
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     socket.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x01, 0x00]));
     await closed;
     assert.strictEqual(Buffer.concat(chunks).length, 0);
@@ -750,7 +753,7 @@ test('a silent TCP client hits timeouts.request', TIMEOUT, async () => {
     const bound = endpoint(listener, 'tcp');
     const started = Date.now();
     socket = await connect(bound.port, '127.0.0.1');
-    await once(socket, 'close');
+    await closeOf(socket);
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= 100, `closed too soon (${elapsed}ms)`);
     assert.ok(elapsed < 2000, `closed too late (${elapsed}ms)`);
@@ -775,7 +778,7 @@ test('a TCP prefix over 16 KiB is destroyed', TIMEOUT, async () => {
     socket = await connect(bound.port, '127.0.0.1');
     const payload = Buffer.alloc(PREFIX_LIMIT + 1, 0x41);
     const started = Date.now();
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     socket.write(payload);
     await closed;
     const elapsed = Date.now() - started;
@@ -802,7 +805,7 @@ test('close resolves twice with an open connection', TIMEOUT, async () => {
     const bound = endpoint(listener, 'tcp');
     assert.ok(endpoint(listener, 'udp'));
     socket = await connect(bound.port, '127.0.0.1');
-    const clientClosed = once(socket, 'close');
+    const clientClosed = closeOf(socket);
     const started = Date.now();
     const first = listener.close();
     const second = listener.close();
@@ -1147,7 +1150,7 @@ test('ALPN stun.turn delivers plaintext and tls info', TIMEOUT, async () => {
     await listener.listen();
     const bound = endpoint(listener, 'tcp');
     socket = await openTls(bound.port, { ALPNProtocols: ['stun.turn'] });
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     socket.write('hello-turn');
     await closed;
     assert.ok(Buffer.isBuffer(seen.chunk));
@@ -1191,7 +1194,7 @@ test('TLS without ALPN routes a STUN message', TIMEOUT, async () => {
     const bound = endpoint(listener, 'tcp');
     const packet = stunPacket(0x01);
     socket = await openTls(bound.port);
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     socket.write(packet);
     await closed;
     assert.strictEqual(httpCalled, false);
@@ -1318,7 +1321,7 @@ test('a ClientHello over 16 KiB is destroyed', TIMEOUT, async () => {
     socket = await connect(bound.port, '127.0.0.1');
     const chunks = [];
     socket.on('data', (chunk) => chunks.push(chunk));
-    const closed = once(socket, 'close');
+    const closed = closeOf(socket);
     const header = Buffer.from([0x16, 0x03, 0x01, 0x40, 0x01]);
     socket.write(header);
     await closed;
@@ -1568,7 +1571,7 @@ test('contexts are released with their connections', TIMEOUT, async () => {
       const socket = tls.connect({ host: '127.0.0.1', ...options });
       await once(socket, 'secureConnect');
       socket.destroy();
-      await once(socket, 'close');
+      await closeOf(socket);
     }
     assert.strictEqual(new Set(names).size, 4);
     await until(() => {
@@ -1775,7 +1778,7 @@ const answerOf = async (socket, request) => {
   socket.on('data', (chunk) => chunks.push(chunk));
   socket.on('error', () => {});
   socket.write(request);
-  await once(socket, 'close');
+  await closeOf(socket);
   return Buffer.concat(chunks).toString().split('\r\n')[0];
 };
 

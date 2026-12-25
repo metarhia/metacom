@@ -3,6 +3,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
+const { Metacom } = require('../lib/metacom.js');
+const { ClientTransport } = require('../lib/client.js');
 const transport = require('../lib/transport.js');
 const { allTransports, getTransport, registerTransport } = transport;
 
@@ -209,6 +211,36 @@ test('ClientHttpTransport: send serialises object to JSON', async () => {
   const parsed = JSON.parse(written[0]);
   assert.equal(parsed.type, 'call');
   assert.equal(parsed.id, '1');
+});
+
+test('ClientHttpTransport: a call is parsed only by its maker', async (t) => {
+  const reply = { type: 'callback', id: 'x', result: 1 };
+  const respond = async () => Response.json(reply);
+  t.mock.method(globalThis, 'fetch', respond);
+  const parse = t.mock.method(JSON, 'parse');
+  const options = { generateId: () => 'x' };
+  const url = 'http://localhost:9999/api';
+  const client = await Metacom.connect(url, options);
+  t.after(() => client.close());
+  assert.equal(await client.call('unit', 'method', { a: 1 }), 1);
+  const texts = parse.mock.calls.map((entry) => entry.arguments[0]);
+  assert.deepEqual(texts, [JSON.stringify(reply)]);
+});
+
+test('ClientTransport: a transport of an application gets text alone', () => {
+  const seen = [];
+  class OneExchange extends ClientTransport {
+    duplex = false;
+    active = true;
+    // eslint-disable-next-line class-methods-use-this
+    write(...args) {
+      seen.push(args);
+    }
+  }
+  const client = new Metacom('one://host', new OneExchange('one://host'));
+  const packet = { type: 'event', name: 'unit/event' };
+  client.send(packet);
+  assert.deepEqual(seen, [[JSON.stringify(packet)]]);
 });
 
 test('http adapter: not duplex, no streams, no events', () => {

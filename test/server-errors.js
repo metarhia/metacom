@@ -7,12 +7,10 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const { chunkEncode } = require('../lib/chunks-node.js');
 const { Metacom } = require('../lib/metacom.js');
-const { logger, startServer } = require('./helpers/server.js');
+const { logger, coded, startServer } = require('./helpers/server.js');
 const { openRaw, maskedText } = require('./helpers/raw-ws.js');
 const { createKeys, identityOf } = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
-
-const coded = (message, code) => Object.assign(new Error(message), { code });
 
 // Procedures that fail in different ways, a console that keeps errors
 const startFailing = async (t) => {
@@ -389,36 +387,4 @@ test('Errors: arguments in an error write no lines of their own', async (t) => {
     for (const line of lines) assert.match(line, /^( {4}at |Cause: )/);
     assert.ok(lines.length < 100);
   }
-});
-
-test('Errors: any value has a text for the log', () => {
-  const { logError } = require('../lib/log.js');
-  const long = new Error('Long');
-  long.stack = `Error: Long${'\n    at x'.repeat(1000)}`;
-  assert.equal(logError(long).split('\n').length, 51);
-  const shortened = new Error('one\ntwo');
-  assert.match(shortened.stack, /one\ntwo\n {4}at /);
-  shortened.message = 'one';
-  assert.equal(logError(shortened).split('\n')[1].startsWith('    at '), true);
-  assert.match(logError(new TypeError('')), /^TypeError\n {4}at /);
-  const foreign = vm.runInNewContext('new TypeError("Not here")');
-  assert.match(logError(foreign), /^TypeError: Not here\n {4}at /);
-  assert.equal(logError({ message: 'plain\ntext' }), 'plain\\u{a}text');
-  const throws = () => {
-    throw new Error('No');
-  };
-  const bad = new Error('x');
-  Object.defineProperty(bad, 'stack', { get: throws });
-  const trap = new Proxy({}, { get: throws, getPrototypeOf: throws });
-  const values = [bad, trap, Object.create(null), { message: Symbol('a') }];
-  values.push(Symbol('a'), null, undefined, 0n, () => {}, new Error(''));
-  for (const value of values) {
-    for (const error of [value, new Error('Outer', { cause: value })]) {
-      const text = logError(error);
-      assert.equal(typeof text, 'string');
-      assert.ok(text.length > 0);
-    }
-  }
-  const outer = new Error('Outer', { cause: trap });
-  assert.match(logError(outer), /^Error: Outer\n {4}at /);
 });

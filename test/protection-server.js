@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const { Server, Client } = require('../lib/server.js');
 const { ServerTransport } = require('../lib/transport.js');
 const { Listener } = require('../lib/listener.js');
-const { logger } = require('./helpers/server.js');
+const { logger, startServer } = require('./helpers/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { until } = require('./helpers/until.js');
 
@@ -37,10 +37,9 @@ const createServer = (options = {}) => {
 };
 
 const listen = async (t, options) => {
-  const server = createServer(options);
-  await server.listen();
-  t.after(() => server.close());
-  return { server, port: server.httpServer.address().port };
+  const { server, port } = await startServer(t, options);
+  server.register('probe', { describe: describeCall });
+  return { server, port };
 };
 
 const probe = async (t, url) => {

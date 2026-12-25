@@ -7,11 +7,14 @@ const { Metacom } = require('../lib/metacom.js');
 const { MetacomPeer } = require('../lib/peer.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
+const { createEnvironment, createWorker } = require('./helpers/worker.js');
+const { readText } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
 const sealed = require('./helpers/sealed.js');
 const rtc = require('./helpers/rtc.js');
 
 const { createKeys, startServer, responder, initiator, identityOf } = sealed;
+const { createRtcClient } = sealed;
 const { RtcMockPeer, rtcSignals, rtcOptions } = rtc;
 
 globalThis.RTCPeerConnection = RtcMockPeer;
@@ -21,32 +24,17 @@ const readAll = async (readable) => {
   return Buffer.from(await blob.arrayBuffer()).toString();
 };
 
-const createEnvironment = (port) => {
-  const listeners = [];
-  return {
-    location: { protocol: 'http:', host: `127.0.0.1:${port}` },
-    addEventListener(type, listener) {
-      if (type === 'message') listeners.push(listener);
-    },
-    dispatch(event) {
-      for (const listener of listeners) listener(event);
-    },
-  };
-};
-
 // Worker proxy to the server and one tab behind it
 const startProxy = async (t, port, protection) => {
-  const environment = createEnvironment(port);
+  const environment = createEnvironment(`127.0.0.1:${port}`);
   const previous = globalThis.self;
   globalThis.self = environment;
   const proxy = new MetacomProxy({ protection });
   ClientEventTransport.instance = null;
-  const postMessage = (data, ports = []) => {
-    environment.dispatch({ data, ports, source: { id: 'tab' } });
-  };
+  const worker = createWorker(environment, 'tab');
   const url = `ws://127.0.0.1:${port}`;
   const transport = new ClientEventTransport(url);
-  const tab = new Metacom(url, transport, { worker: { postMessage } });
+  const tab = new Metacom(url, transport, { worker });
   t.after(() => {
     tab.close();
     proxy.close();
@@ -115,12 +103,7 @@ const startHost = (t, signaling, protection) => {
       contexts.push(context);
       return { args, sealed: context.sealed };
     },
-    upload: async ({ id }, context) => {
-      const stream = context.getStream(id);
-      const chunks = [];
-      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-      return Buffer.concat(chunks).toString();
-    },
+    upload: ({ id }, context) => readText(context.getStream(id)),
     download: ({ id, text }, context) => {
       const payload = Buffer.from(text);
       const stream = context.createStream('d', payload.length, id);
@@ -137,24 +120,13 @@ const startHost = (t, signaling, protection) => {
   return { host, contexts };
 };
 
-const createRtcClient = (t, signaling, protection) => {
-  const client = Metacom.create('rtc-host', {
-    transport: 'webrtc',
-    rtc: rtcOptions(signaling),
-    protection,
-    reconnectTimeout: 50,
-  });
-  t.after(() => client.close());
-  return client;
-};
-
 test('Routes: an RTC host runs protected methods sealed only', async (t) => {
   const { keys, fingerprint } = await createKeys();
   const signaling = rtcSignals();
   const hostPolicy = { session: 'auto', identity: identityOf(keys) };
   const { host, contexts } = startHost(t, signaling, hostPolicy);
   await host.open();
-  const client = createRtcClient(t, signaling, initiator(fingerprint));
+  const { client } = createRtcClient(t, signaling, initiator(fingerprint));
   await client.open();
   await client.load('secure', 'open');
   await until(() => client.protection.endpoint.state === 'established');
@@ -184,7 +156,7 @@ test('Routes: an RTC host refuses unsealed protected calls', async (t) => {
   const hostPolicy = { session: 'auto', identity: identityOf(keys) };
   const { host, contexts } = startHost(t, signaling, hostPolicy);
   await host.open();
-  const client = createRtcClient(t, signaling, { session: 'off' });
+  const { client } = createRtcClient(t, signaling, { session: 'off' });
   await client.open();
   await client.load('secure', 'open');
   await assert.rejects(client.api.secure.echo({}), { code: 'EPROTECTION' });

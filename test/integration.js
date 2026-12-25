@@ -8,6 +8,7 @@ const assert = require('node:assert');
 
 const { Server } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
+const { logger, readText } = require('./helpers/server.js');
 
 class ProcedureMock {
   constructor({ access = 'public', handler }) {
@@ -24,8 +25,6 @@ class ProcedureMock {
   }
 }
 
-const noop = () => {};
-
 const createApplication = (api) => {
   const introspect = (units = []) => {
     const result = {};
@@ -39,7 +38,7 @@ const createApplication = (api) => {
   };
 
   return {
-    console: { log: noop, info: noop, warn: noop, error: noop, debug: noop },
+    console: logger,
     static: { constructor: { name: 'Static' } },
     auth: { saveSession: async () => {} },
     getMethod: (unit, _version, method) => {
@@ -105,13 +104,8 @@ test('Integration / Metacom client with Server', async (t) => {
       readUpload: {
         handler: async ({ id }, context) => {
           const stream = context.client.getStream(id);
-          const chunks = [];
-          for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-          return {
-            name: stream.name,
-            size: stream.size,
-            data: Buffer.concat(chunks).toString('utf8'),
-          };
+          const data = await readText(stream);
+          return { name: stream.name, size: stream.size, data };
         },
       },
       download: {

@@ -10,6 +10,7 @@ const { ClientEventTransport, ClientTransport } = require('../lib/client.js');
 const { ClientRtcTransport } = require('../lib/client.js');
 const { describeProtection } = require('../lib/protection.js');
 const { startServer } = require('./helpers/server.js');
+const { createEnvironment, createWorker } = require('./helpers/worker.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
 const { RtcMockPeer, rtcSignals, rtcOptions, mockFingerprint } = helpers;
@@ -153,26 +154,8 @@ test('Client protection: WebRTC fingerprints and route', async (t) => {
   assert.equal(closed.name, 'host');
 });
 
-const createEnvironment = (port) => {
-  const listeners = [];
-  return {
-    location: { protocol: 'http:', host: `127.0.0.1:${port}` },
-    addEventListener(type, listener) {
-      listeners.push({ type, listener });
-    },
-    dispatch(event) {
-      for (const { type, listener } of listeners) {
-        if (type === 'message') listener(event);
-      }
-    },
-  };
-};
-
 const connectTab = async (t, environment, id, url) => {
-  const postMessage = (data, ports = []) => {
-    environment.dispatch({ data, ports, source: { id } });
-  };
-  const worker = { postMessage };
+  const worker = createWorker(environment, id);
   const tab = new Metacom(url, new ClientEventTransport(url), { worker });
   t.after(() => tab.close());
   await tab.open();
@@ -183,7 +166,7 @@ test('Tab protection: worker hop, upstream hops, updates', async (t) => {
   const first = await start(t);
   const second = await start(t);
   const url = `ws://127.0.0.1:${first.port}`;
-  const environment = createEnvironment(first.port);
+  const environment = createEnvironment(`127.0.0.1:${first.port}`);
   globalThis.self = environment;
   const proxy = new MetacomProxy({ url });
   t.after(() => {

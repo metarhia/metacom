@@ -7,7 +7,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { Server } = require('../lib/server.js');
-const { startServer: startLocal } = require('./helpers/server.js');
+const helpers = require('./helpers/server.js');
+const { noop, readText, startServer: startLocal } = helpers;
 const { Metacom } = require('../lib/metacom.js');
 const { ClientWsTransport } = require('../lib/client.js');
 const { ClientEventTransport } = require('../lib/client.js');
@@ -19,20 +20,13 @@ const {
   connectRelay,
   createKeys,
   createLogger,
+  ed25519,
+  identityOf,
   passThrough,
+  required,
 } = require('./helpers/sealed.js');
 
 const { subtle } = globalThis.crypto;
-const noop = () => {};
-
-const ed25519 = () =>
-  subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-
-const identityOf = ({ publicKey, privateKey }, credential) => ({
-  publicKey,
-  privateKey,
-  credential,
-});
 
 const startServer = async (t, protection, options = {}) => {
   const logger = createLogger();
@@ -58,12 +52,7 @@ const startServer = async (t, protection, options = {}) => {
       context.client.emit('test/changed', marker);
       return true;
     },
-    upload: async ({ id }, context) => {
-      const stream = context.client.getStream(id);
-      const chunks = [];
-      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-      return Buffer.concat(chunks).toString();
-    },
+    upload: ({ id }, context) => readText(context.client.getStream(id)),
     download: ({ id }, context) => {
       const payload = Buffer.from('sealed path bytes');
       const stream = context.client.createStream('d', payload.length, id);
@@ -80,13 +69,6 @@ const startServer = async (t, protection, options = {}) => {
 const responder = (keys, extra = {}) => ({
   session: 'auto',
   identity: identityOf(keys, { node: 'test' }),
-  ...extra,
-});
-
-const required = (fingerprint, extra = {}) => ({
-  session: 'required',
-  trusted: [fingerprint],
-  timeout: 2000,
   ...extra,
 });
 
@@ -696,10 +678,7 @@ const slowResponder = (keys, waitMs) => {
 
 const sendHello = async (transport, fingerprint) => {
   const policy = required(fingerprint);
-  const initiator = new EndpointSession(
-    createPolicy(policy, 'initiator'),
-    'initiator',
-  );
+  const initiator = new EndpointSession(createPolicy(policy, 'initiator'));
   const hello = await initiator.start(transport.url.slice(0, -1), '');
   transport.write(JSON.stringify(hello));
 };

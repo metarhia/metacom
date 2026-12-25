@@ -10,6 +10,7 @@ const { Metacom } = require('../lib/metacom.js');
 const { chunkEncode } = require('../lib/chunks-node.js');
 const { wirePlainChunk } = require('../lib/records.js');
 const { MetacomPeer } = require('../lib/peer.js');
+const { readText } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
 const sealed = require('./helpers/sealed.js');
 const rtc = require('./helpers/rtc.js');
@@ -18,12 +19,6 @@ const { createKeys, startServer, responder, initiator, identityOf } = sealed;
 const { RtcMockPeer, rtcSignals, rtcOptions } = rtc;
 
 globalThis.RTCPeerConnection = RtcMockPeer;
-
-const readText = async (stream) => {
-  const chunks = [];
-  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks).toString();
-};
 
 // RTC client whose plain packets are written as they are
 test('Review A2: a plain stream marked protect is not sealed', async (t) => {

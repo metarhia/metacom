@@ -12,15 +12,16 @@ const { ClientEventTransport, ClientWsTransport } = require('../lib/client.js');
 const { readProtection } = require('../lib/protection.js');
 const { readExport, exportBytes } = require('../lib/session.js');
 const { noop, startServer } = require('./helpers/server.js');
-const { createKeys, identityOf } = require('./helpers/sealed.js');
+const sealed = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
+
+const { createKeys, identityOf, hex, required } = sealed;
 
 const { subtle } = globalThis.crypto;
 const LABEL = 'test/binding';
 const VECTOR =
   'b53b27fbd5e744434f73281237e7a611415ebf1db3d2cc4654b9cd0c098abc02';
 
-const hex = (bytes) => Buffer.from(bytes).toString('hex');
 const codeOf = (promise) =>
   promise.then(
     () => 'resolved',
@@ -78,12 +79,6 @@ const startHost = async (t, keys, session = 'auto') => {
   });
   return { server, port, state };
 };
-
-const required = (fingerprint) => ({
-  session: 'required',
-  trusted: [fingerprint],
-  timeout: 2000,
-});
 
 const connect = async (t, url, protection) => {
   const client = Metacom.create(url, { protection, reconnectTimeout: 50 });

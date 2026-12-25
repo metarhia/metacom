@@ -253,7 +253,7 @@ test('Unsent: a late confirm is answered once', async (t) => {
     { verify: () => true, protect: ['a'] },
     'initiator',
   );
-  const session = new EndpointSession(initiator, 'initiator');
+  const session = new EndpointSession(initiator);
   const hello = await session.start('ws://link.test', '');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   link.receive(JSON.stringify(hello));

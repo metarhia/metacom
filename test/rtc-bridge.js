@@ -8,6 +8,8 @@ const { Metacom, MetacomPeer, MetacomProxy } = metacom;
 const { MetacomRtcBridge, ClientRtcBridgeTransport } = metacom;
 const { ClientEventTransport } = metacom;
 const { until } = require('./helpers/until.js');
+const { readText } = require('./helpers/server.js');
+const { createKeys, identityOf } = require('./helpers/sealed.js');
 const helpers = require('./helpers/rtc.js');
 const { RtcTarget, RtcMockPeer, rtcSignals, rtcOptions } = helpers;
 const { mockFingerprint } = helpers;
@@ -351,13 +353,8 @@ test('RTC bridge: attachment of the first version is rejected', async (t) => {
 test('RTC bridge: a required endpoint session reaches the tabs', async (t) => {
   const { worker } = bridgeWorker(t);
   const signaling = rtcSignals();
-  const { subtle } = globalThis.crypto;
-  const algorithm = { name: 'Ed25519' };
-  const keys = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
-  const spki = new Uint8Array(await subtle.exportKey('spki', keys.publicKey));
-  const digest = new Uint8Array(await subtle.digest('SHA-256', spki));
-  const hex = Buffer.from(digest).toString('hex');
-  const identity = { publicKey: keys.publicKey, privateKey: keys.privateKey };
+  const { keys, fingerprint } = await createKeys();
+  const identity = identityOf(keys);
   const host = new MetacomPeer({
     rtc: rtcOptions(signaling, 'answerer'),
     protection: { session: 'required', identity },
@@ -367,7 +364,7 @@ test('RTC bridge: a required endpoint session reaches the tabs', async (t) => {
     url: 'host',
     transport: 'rtc-bridge',
     bridge: { peerId: 'host', authorize: (client) => client.id === 'owner' },
-    protection: { session: 'required', trusted: [`sha-256:${hex}`] },
+    protection: { session: 'required', trusted: [fingerprint] },
   });
   const opening = proxy.open();
   const accepting = host.open();
@@ -405,24 +402,15 @@ test('RTC bridge: a required endpoint session reaches the tabs', async (t) => {
 test('RTC bridge: a tab calls and streams sealed to the host', async (t) => {
   const { worker } = bridgeWorker(t);
   const signaling = rtcSignals();
-  const { subtle } = globalThis.crypto;
-  const algorithm = { name: 'Ed25519' };
-  const keys = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
-  const spki = new Uint8Array(await subtle.exportKey('spki', keys.publicKey));
-  const digest = new Uint8Array(await subtle.digest('SHA-256', spki));
-  const hex = Buffer.from(digest).toString('hex');
-  const identity = { publicKey: keys.publicKey, privateKey: keys.privateKey };
+  const { keys, fingerprint } = await createKeys();
+  const identity = identityOf(keys);
   const host = new MetacomPeer({
     rtc: rtcOptions(signaling, 'answerer'),
     protection: { session: 'auto', identity },
   });
   const methods = {
     echo: (args, context) => context.sealed,
-    upload: async ({ id }, context) => {
-      const chunks = [];
-      for await (const chunk of context.getStream(id)) chunks.push(chunk);
-      return Buffer.concat(chunks).toString();
-    },
+    upload: ({ id }, context) => readText(context.getStream(id)),
     download: ({ id }, context) => {
       const stream = context.createStream('d', 4, id);
       queueMicrotask(() => {
@@ -437,7 +425,7 @@ test('RTC bridge: a tab calls and streams sealed to the host', async (t) => {
     url: 'host',
     transport: 'rtc-bridge',
     bridge: { peerId: 'host', authorize: (client) => client.id === 'owner' },
-    protection: { trusted: [`sha-256:${hex}`], protect: ['secure'] },
+    protection: { trusted: [fingerprint], protect: ['secure'] },
   });
   const opening = proxy.open();
   const accepting = host.open();

@@ -4,8 +4,9 @@ const timers = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Metacom, ClientTransport } = require('../metacom.js');
+const { Metacom } = require('../metacom.js');
 const { noop, logger, startServer } = require('./helpers/server.js');
+const { RecordingTransport } = require('./helpers/transport.js');
 const { until } = require('./helpers/until.js');
 
 // Ids are predictable, so tests can address calls with raw packets
@@ -297,30 +298,8 @@ test('Cancel: HTTP abort stops the handler without a reply', async (t) => {
   assert.equal(await client.api.slow.run({ finish: 5 }), 'finished');
 });
 
-class OfflineTransport extends ClientTransport {
-  static last = null;
-  sent = [];
-  constructor(url) {
-    super(url);
-    OfflineTransport.last = this;
-  }
-  async open() {
-    this.active = true;
-    this.emit('open');
-  }
-  close() {
-    if (!this.active) return;
-    this.active = false;
-    this.emit('close');
-  }
-  write(data) {
-    if (!this.active) throw new Error('Not connected');
-    this.sent.push(JSON.parse(data));
-  }
-}
-
 const createOffline = async (t, options = {}) => {
-  Metacom.transport.offline = OfflineTransport;
+  Metacom.transport.offline = RecordingTransport;
   const generateId = sequence('o');
   const settings = { transport: 'offline', queueSize: 10, generateId };
   const client = Metacom.create('offline', { ...settings, ...options });
@@ -329,7 +308,7 @@ const createOffline = async (t, options = {}) => {
     delete Metacom.transport.offline;
   });
   await client.open();
-  const transport = OfflineTransport.last;
+  const transport = RecordingTransport.last;
   return { client, transport };
 };
 

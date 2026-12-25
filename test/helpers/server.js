@@ -7,6 +7,15 @@ const { Server } = require('../../lib/server.js');
 const noop = () => {};
 const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 
+const coded = (message, code) => Object.assign(new Error(message), { code });
+
+// Whole stream as text
+const readText = async (stream) => {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString();
+};
+
 // Server on a free local port, closed after the test
 const startServer = async (
   t,
@@ -28,4 +37,4 @@ const startServer = async (
   return { server, port };
 };
 
-module.exports = { noop, logger, startServer };
+module.exports = { noop, logger, coded, readText, startServer };

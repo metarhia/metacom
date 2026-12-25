@@ -7,6 +7,7 @@ const { bytesToBase64url, base64urlToBytes } = require('metautil');
 
 const { createPolicy, keyFingerprint } = require('../lib/policy.js');
 const session = require('../lib/session.js');
+const { ed25519, p256, identityOf } = require('./helpers/sealed.js');
 const { EndpointSession, signTranscript, frameFields } = session;
 const { deriveBytes, readExport, exportBytes } = session;
 const { readAlert, createAlert, MAX_HANDSHAKE_LENGTH } = session;
@@ -14,22 +15,6 @@ const { readAlert, createAlert, MAX_HANDSHAKE_LENGTH } = session;
 const { subtle } = globalThis.crypto;
 
 const BINDING = 'dtls|sha-256 AA:01|sha-256 BB:02';
-
-const ed25519 = () =>
-  subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-
-const p256 = () =>
-  subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-    'sign',
-    'verify',
-  ]);
-
-const identityOf = (pair, credential) => {
-  const { publicKey, privateKey } = pair;
-  const identity = { publicKey, privateKey };
-  if (credential !== undefined) identity.credential = credential;
-  return identity;
-};
 
 const setup = async (options = {}) => {
   const generated = options.serverKeys ? null : await ed25519();
@@ -47,11 +32,9 @@ const setup = async (options = {}) => {
   };
   const initiator = new EndpointSession(
     createPolicy(initiatorPolicy, 'initiator'),
-    'initiator',
   );
   const responder = new EndpointSession(
     createPolicy(responderPolicy, 'responder'),
-    'responder',
   );
   return { initiator, responder, server, fingerprint };
 };

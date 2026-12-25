@@ -10,7 +10,7 @@ const { Metacom } = require('../lib/metacom.js');
 const { ClientRtcTransport } = require('../lib/client.js');
 const { ProtectedLink } = require('../lib/link.js');
 const { MetacomRouter } = require('../lib/router.js');
-const { createKeys } = require('./helpers/sealed.js');
+const { createKeys, createRtcClient } = require('./helpers/sealed.js');
 const { watcher } = require('./helpers/watcher.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
@@ -38,25 +38,12 @@ const startHost = (t, signaling, protection) => {
   return { host, events };
 };
 
-const createClient = (t, signaling, protection) => {
-  const client = Metacom.create('rtc-host', {
-    transport: 'webrtc',
-    rtc: rtcOptions(signaling),
-    protection,
-    reconnectTimeout: 50,
-  });
-  const errors = [];
-  client.on('error', (error) => void errors.push(error));
-  t.after(() => client.close());
-  return { client, errors };
-};
-
 test('RTC session: bound to both DTLS certificates', async (t) => {
   const { keys, fingerprint } = await createKeys();
   const signaling = rtcSignals();
   const { host, events } = startHost(t, signaling, hostPolicy(keys));
   const policy = { session: 'required', trusted: [fingerprint] };
-  const { client } = createClient(t, signaling, policy);
+  const { client } = createRtcClient(t, signaling, policy);
   await host.open();
   await client.open();
   assert.equal(client.active, true);
@@ -129,7 +116,7 @@ test('RTC session: a closed channel admits no sealed call', async (t) => {
     trusted: [fingerprint],
     protect: ['test'],
   };
-  const { client } = createClient(t, signaling, policy);
+  const { client } = createRtcClient(t, signaling, policy);
   const { seen, run } = watcher();
   host.register('test', { run });
   const created = t.mock.method(RtcMockPeer.prototype, 'createDataChannel');
@@ -277,7 +264,7 @@ test('Stripping (e): WebRTC relay with its own certificates', async (t) => {
     throw new Error('verify must not run for a broken binding');
   };
   const policy = { session: 'required', trusted: [fingerprint], verify };
-  const { client, errors } = createClient(t, toAttacker, policy);
+  const { client, errors } = createRtcClient(t, toAttacker, policy);
   const answering = front.open({ rtc: rtcOptions(toAttacker, 'answerer') });
   await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
   await answering;
@@ -345,7 +332,7 @@ test('RTC session: no binding without exactly one fingerprint', async (t) => {
       return true;
     };
     const policy = { session: 'required', trusted: [fingerprint], verify };
-    const { client, errors } = createClient(t, signaling, policy);
+    const { client, errors } = createRtcClient(t, signaling, policy);
     await host.open();
     await withPeerClass(OneFingerprintPeer, async () => {
       await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
@@ -371,7 +358,7 @@ test('RTC session: a host without a fingerprint fails it', async (t) => {
   const { host, events } = startHost(t, signaling, hostPolicy(keys));
   await host.open();
   const policy = { session: 'required', trusted: [fingerprint] };
-  const { client } = createClient(t, signaling, policy);
+  const { client } = createRtcClient(t, signaling, policy);
   await assert.rejects(client.open(), { code: 'EHANDSHAKE' });
   const seen = host.protection('caller');
   assert.equal(seen.endpoint.state, 'failed');
@@ -389,7 +376,7 @@ test('RTC session: open() restarts a failed peer', async (t) => {
   const protection = { ...hostPolicy(keys), ...strict };
   const { host, events } = startHost(t, signaling, protection);
   const policy = { session: 'required', trusted: [fingerprint] };
-  const { client, errors } = createClient(t, signaling, policy);
+  const { client, errors } = createRtcClient(t, signaling, policy);
   await host.open();
   await assert.rejects(client.open(), { code: 'EUNTRUSTED' });
   assert.equal(errors[0].code, 'EUNTRUSTED', 'no key to present');
@@ -431,7 +418,7 @@ test('RTC session: an optional host keeps the peer it attached', async (t) => {
   const disconnects = [];
   host.on('disconnect', (id) => void disconnects.push(id));
   const policy = { session: 'required', trusted: [fingerprint] };
-  const { client, errors } = createClient(t, signaling, policy);
+  const { client, errors } = createRtcClient(t, signaling, policy);
   const opens = [];
   client.on('open', () => void opens.push(client.protection.endpoint.state));
   await host.open();
@@ -461,7 +448,7 @@ test('RTC session: a late verdict stays with its connection', async (t) => {
   const { publicKey, privateKey } = clientKeys.keys;
   const identity = { publicKey, privateKey };
   const policy = { session: 'required', trusted: [fingerprint], identity };
-  const { client } = createClient(t, signaling, policy);
+  const { client } = createRtcClient(t, signaling, policy);
   await host.open();
   client.open().catch(() => {});
   await until(() => releases.length === 1);
@@ -489,7 +476,7 @@ test('RTC session: host calls, replies and streams are sealed', async (t) => {
   const protection = { ...hostPolicy(keys), protect: ['files'] };
   const { host } = startHost(t, signaling, protection);
   const policy = { session: 'required', trusted: [fingerprint] };
-  const { client } = createClient(t, signaling, policy);
+  const { client } = createRtcClient(t, signaling, policy);
   const copy = async ({ input, output }, context) => {
     const source = context.getStream(input);
     const target = context.createStream('copy', source.size, output);

@@ -63,26 +63,14 @@ globalThis.WebSocket = MockWebSocket;
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
+const { coded } = require('./helpers/server.js');
+const { createEnvironment } = require('./helpers/worker.js');
 const { until } = require('./helpers/until.js');
 
-const URL = 'ws://localhost:8020';
+const HOST = 'localhost:8020';
+const URL = `ws://${HOST}`;
 const DELIVERY_MS = 30;
 const RECONNECT_MS = 40;
-
-const createEnvironment = () => {
-  const listeners = [];
-  return {
-    location: { protocol: 'http:', host: 'localhost:8020' },
-    addEventListener(type, listener) {
-      listeners.push({ type, listener });
-    },
-    dispatch(event) {
-      for (const { type, listener } of listeners) {
-        if (type === 'message') listener(event);
-      }
-    },
-  };
-};
 
 const createContainer = () => {
   const listeners = new Map();
@@ -124,7 +112,7 @@ const createTab = (environment, id, options = {}) => {
 };
 
 const restartWorker = async (t, worker) => {
-  const environment = createEnvironment();
+  const environment = createEnvironment(HOST);
   globalThis.self = environment;
   const proxy = new MetacomProxy({ reconnectTimeout: RECONNECT_MS });
   t.after(() => void proxy.close());
@@ -160,7 +148,7 @@ const getPackets = (socket, type) => {
 };
 
 const setup = async (t, options = {}) => {
-  const environment = createEnvironment();
+  const environment = createEnvironment(HOST);
   globalThis.self = environment;
   MockWebSocket.autoOpen = true;
   MockWebSocket.respond = echoServer;
@@ -902,8 +890,6 @@ test('MetacomProxy: a closed tab cancels its calls upstream', async (t) => {
   const cancels = getPackets(MockWebSocket.last, 'cancel');
   assert.deepStrictEqual(cancels, [{ type: 'cancel', id: packet.id }]);
 });
-
-const coded = (message, code) => Object.assign(new Error(message), { code });
 
 test('MetacomProxy: a returned Error fails the call', async (t) => {
   const { proxy, connect } = await setup(t);

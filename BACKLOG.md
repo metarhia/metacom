@@ -75,10 +75,11 @@ exchange data locally. Authorization to participate comes from the application.
 
 ## P1 · Repository maintenance
 
-- [ ] **Check the browser build in CI.** After `npm ci`, run `npm run build`
-      and `git diff --exit-code -- metacom.mjs` to catch a stale bundle.
-      Verify that changing an ordered source without rebuilding fails the check.
-      Exclude the generated file from automatic fixes.
+- [x] **Check the browser build in CI.** After the install the Linux jobs run
+      `npm run build` and `git diff --exit-code -- metacom.mjs`, so a stale
+      bundle fails them.
+- [ ] **Keep automatic fixes away from the bundle.** Prettier ignores
+      `metacom.mjs`, `eslint . --fix` in `npm run fix` does not.
 - [x] **Compile the API usage examples.** `npm run types` now covers
       `types-check.ts` with the same strictness as the declarations. The
       signing callback, handler examples and RTC bridge version are aligned.
@@ -97,11 +98,10 @@ exchange data locally. Authorization to participate comes from the application.
       `listening` handler behind, so one success was announced several times.
       Each failure now removes it. `test/server.js` covers a busy port
       followed by success and by exhaustion.
-- [ ] **Share codec test cases.** `test/chunks-node.js` and
-      `test/chunks-browser.js` duplicate the basic encoding and decoding
-      cases. Run one set of vectors against both implementations. Retain the
-      platform-specific and cross-decoding cases. Cover multibyte IDs around
-      the 255-byte boundary.
+- [x] **Share codec test cases.** `test/chunks-node.js` and
+      `test/chunks-browser.js` run the cases of `test/helpers/chunks.js`,
+      multibyte IDs around the 255-byte boundary among them, and keep the
+      platform-specific and cross-decoding ones.
 
 ## P2 · Performance checks
 

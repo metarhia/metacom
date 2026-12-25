@@ -12,9 +12,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const { Server } = require('../lib/server.js');
 const { keyFingerprint } = require('../lib/policy.js');
-
-const noop = () => {};
-const quiet = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
+const { logger } = require('../test/helpers/server.js');
 
 // Ed25519 key of the test hosts: JWKs for the pages, its fingerprint
 const createHostKeys = async () => {
@@ -70,7 +68,7 @@ const startSecureServer = async (keys) => {
   const protection = { session: 'required', identity };
   const options = { host: '127.0.0.1', port: 0, protocol: 'http' };
   const settings = { ...options, timeouts: { bind: 100 }, protection };
-  const server = new Server({ console: quiet }, settings);
+  const server = new Server({ console: logger }, settings);
   server.register('test', {
     hello: ({ name }) => `Hello, ${name}`,
     who: (args, context) => context.protection,

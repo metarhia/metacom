@@ -313,3 +313,21 @@ test('MetaReadable: waiting counts chunks over highWaterMark', async () => {
   assert.strictEqual(stream.waiting, 0);
   assert.strictEqual(stream.bytesRead, 1);
 });
+
+test('Streams: the mark of a sealed one is not a public property', () => {
+  const { SEALED } = require('../lib/streams.js');
+  const arrival = { sealed: false };
+  const readable = new MetaReadable('a', 'name', 1, { arrival });
+  assert.strictEqual(readable[SEALED], false);
+  arrival.sealed = true;
+  assert.strictEqual(readable[SEALED], true);
+  assert.strictEqual(new MetaReadable('b', 'name', 1)[SEALED], false);
+  const { writable } = createWritable('c', 'name', 1);
+  assert.strictEqual(writable[SEALED], false);
+  for (const stream of [readable, writable]) {
+    assert.strictEqual('sealed' in stream, false);
+    assert.throws(() => {
+      stream[SEALED] = true;
+    }, TypeError);
+  }
+});

@@ -1,5 +1,10 @@
 'use strict';
 
+const { portHop } = require('../../lib/protection.js');
+
+// Hops of a port to a tab or a worker on this machine
+const localHops = () => [portHop()];
+
 class RtcTarget {
   listeners = new Map();
 
@@ -277,6 +282,7 @@ const rtcOptions = (signaling, role = 'offerer') => ({
 });
 
 module.exports = {
+  localHops,
   RtcTarget,
   mockFingerprint,
   RtcMockChannel,

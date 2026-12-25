@@ -10,17 +10,10 @@ const { checkIdentity, selects, hasSelection } = require('../lib/policy.js');
 const { Server } = require('../lib/server.js');
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomPeer } = require('../lib/peer.js');
+const { logger } = require('./helpers/server.js');
+const { ed25519, p256 } = require('./helpers/sealed.js');
 
 const { subtle } = globalThis.crypto;
-
-const ed25519 = () =>
-  subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-
-const p256 = () =>
-  subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-    'sign',
-    'verify',
-  ]);
 
 test('Policy: defaults for both roles', () => {
   for (const role of ['initiator', 'responder']) {
@@ -214,8 +207,6 @@ test('Policy: a private key must belong to its public key', async () => {
   const hooked = createPolicy({ identity: hook }, 'responder');
   assert.equal(checkIdentity(hooked), null, 'a hook is checked per handshake');
 
-  const noop = () => {};
-  const logger = { log: noop, info: noop, warn: noop, error: noop };
   const options = { host: '127.0.0.1', port: 0, protocol: 'http' };
   const protection = { session, identity: mixed };
   const server = new Server({ console: logger }, { ...options, protection });

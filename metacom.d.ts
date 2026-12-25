@@ -19,7 +19,8 @@ export class MetacomError extends Error {
 
 // Options of a call: `api[unit][name](args, options)` and `peer.call`.
 // `timeout` (ms, integer 0..2147483647, else TypeError) defaults to
-// `callTimeout`; `0` starts no timer and needs a `signal`, so a call without a timer always has an owner who can end it.
+// `callTimeout`; `0` starts no timer and needs a `signal`, so a call without
+// a timer always has an owner who can end it.
 // An abort rejects the call with `signal.reason` and cancels it on the callee.
 export interface CallOptions {
   signal?: AbortSignal;

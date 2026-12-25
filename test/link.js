@@ -687,6 +687,32 @@ test('Link: a plain init held for a stream expected protected', async () => {
   assert.equal(server.delivered[3].packet.id, 'after');
 });
 
+test('Link: plain binary is dropped under each protected id', async () => {
+  const plain = (id) => chunkEncode(id, new Uint8Array([7]));
+  const { client, server } = await setup();
+  await until(() => client.link.endpoint.state === 'established');
+  client.link.write(call('called'));
+  client.link.write(streamPacket('open'), { protect: true });
+  client.link.write(streamPacket('ended'), { protect: true });
+  await until(() => server.delivered.length === 3);
+  server.link.release('ended');
+  const ids = ['called', 'open', 'ended', 'other'];
+  for (const id of ids) server.link.receive(wirePlainChunk(plain(id)));
+  assert.deepEqual(server.delivered[3].data, plain('other'));
+  assert.equal(server.delivered.length, 4);
+  assert.equal(server.failures.length, 3);
+  // Before the handshake a chunk has no kind byte and is handled at once
+  const early = connect({}, {}).server;
+  early.link.open();
+  early.link.receive(plain('expected'));
+  early.link.expect('expected');
+  early.link.receive(plain('expected'));
+  early.link.receive(plain('other'));
+  const delivered = early.delivered.map(({ data }) => chunkDecode(data).id);
+  assert.deepEqual(delivered, ['expected', 'other']);
+  assert.equal(early.failures[0].code, 'EPROTECTION');
+});
+
 test('Link: chunks of plain streams stay plain, whatever bytes', async () => {
   const pair = await setup();
   const { client, server } = pair;

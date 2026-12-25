@@ -1,5 +1,6 @@
 import { Metacom, MetacomPeer, MetacomRtcBridge } from './metacom.mjs';
 
+import { bytesToHex } from './metautil.js';
 import { broadcastSignaling, windowSignaling } from './signaling.mjs';
 import { hostKeys } from './keys.mjs';
 
@@ -65,16 +66,29 @@ const equalBytes = (actual, expected) => {
   throw new Error('Browser stream bytes differ');
 };
 
-const toHex = (bytes) =>
-  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+// Plain data for the harness, which takes no class instances
+const toJson = (value) => JSON.parse(JSON.stringify(value));
+
+// Registers a worker and waits until it controls this page
+const controlledBy = async (url, options) => {
+  const { serviceWorker } = navigator;
+  const registered = await serviceWorker.register(url, options);
+  await serviceWorker.ready;
+  if (serviceWorker.controller) return registered;
+  await new Promise((resolve) => {
+    const once = { once: true };
+    serviceWorker.addEventListener('controllerchange', resolve, once);
+  });
+  return registered;
+};
 
 // The same label and context, derived here by the browser and on the
 // server from the two ends of one session
 const exchangeBinding = async (metacom) => {
   const label = 'test/browser';
   const data = new Uint8Array([1, 2, 3, 250]);
-  const own = toHex(await metacom.exportBinding(label, data));
-  const server = await metacom.api.test.bind({ label, data: toHex(data) });
+  const own = bytesToHex(await metacom.exportBinding(label, data));
+  const server = await metacom.api.test.bind({ label, data: bytesToHex(data) });
   return { own, server };
 };
 
@@ -173,7 +187,7 @@ globalThis.lab = {
       await secure.load('test');
       const reply = await secure.api.test.hello({ name: 'browser' });
       const server = await secure.api.test.who();
-      const own = JSON.parse(JSON.stringify(secure.protection));
+      const own = toJson(secure.protection);
       const sealed = await exerciseSealed(secure);
       const { active } = secure;
       const binding = await exchangeBinding(secure);
@@ -183,10 +197,10 @@ globalThis.lab = {
     }
   },
   protection() {
-    return JSON.parse(JSON.stringify(client.protection));
+    return toJson(client.protection);
   },
   hostProtection(peerId) {
-    return JSON.parse(JSON.stringify(host.protection(peerId)));
+    return toJson(host.protection(peerId));
   },
   sdpFingerprints() {
     return peerConnections.map((pc) => ({
@@ -232,17 +246,7 @@ globalThis.lab = {
     return { marker, bytes: bytes().length, active: client.active };
   },
   async startWorker() {
-    registration = await navigator.serviceWorker.register('/worker.mjs', {
-      type: 'module',
-    });
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller) {
-      await new Promise((resolve) => {
-        navigator.serviceWorker.addEventListener('controllerchange', resolve, {
-          once: true,
-        });
-      });
-    }
+    registration = await controlledBy('/worker.mjs', { type: 'module' });
     return registration.scope;
   },
   async attachOwner() {
@@ -268,17 +272,8 @@ globalThis.lab = {
   },
   // Tab of the worker at /ws/, whose upstream is the harness server
   async connectSealedWorker() {
-    const scope = '/ws/';
-    const options = { type: 'module', scope };
-    await navigator.serviceWorker.register('/ws/worker.mjs', options);
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller) {
-      await new Promise((resolve) => {
-        const options = { once: true };
-        const { serviceWorker } = navigator;
-        serviceWorker.addEventListener('controllerchange', resolve, options);
-      });
-    }
+    const options = { type: 'module', scope: '/ws/' };
+    await controlledBy('/ws/worker.mjs', options);
     const tab = await Metacom.connect(location.origin, {
       worker: navigator.serviceWorker.controller,
       reconnectTimeout: 100,
@@ -294,7 +289,7 @@ globalThis.lab = {
         check();
       });
       const sealed = await exerciseSealed(tab);
-      const protection = JSON.parse(JSON.stringify(tab.protection));
+      const protection = toJson(tab.protection);
       return { sealed, protection };
     } finally {
       tab.close();

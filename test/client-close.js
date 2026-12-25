@@ -1,6 +1,7 @@
 'use strict';
 
 const net = require('node:net');
+const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -8,14 +9,14 @@ const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
 const { noop, startServer } = require('./helpers/server.js');
-const { createKeys, identityOf } = require('./helpers/sealed.js');
+const sealed = require('./helpers/sealed.js');
 const { until } = require('./helpers/until.js');
+
+const { createKeys, identityOf, hex, required } = sealed;
 
 const { subtle } = globalThis.crypto;
 const LABEL = 'test/close';
 const BOUND_MS = 1000;
-
-const hex = (bytes) => Buffer.from(bytes).toString('hex');
 
 // Settles with the promise or rejects after ms, so a stall fails the test
 const within = (promise, ms, what) => {
@@ -89,22 +90,13 @@ const startSilencer = async (t, target) => {
 };
 
 // Grace for events that would arrive late
-const settle = () =>
-  new Promise((resolve) => {
-    setTimeout(resolve, 200);
-  });
+const settle = () => delay(200);
 
 // Unmasked text frame as a server sends it
 const textFrame = (text) => {
   const payload = Buffer.from(text);
   return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
 };
-
-const required = (fingerprint) => ({
-  session: 'required',
-  trusted: [fingerprint],
-  timeout: 2000,
-});
 
 const MODES = {
   off: () => ({ session: 'off' }),

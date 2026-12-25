@@ -1,20 +1,35 @@
 'use strict';
 
-const { noop, startServer: startLocal } = require('./server.js');
+const { noop, readText, startServer: startLocal } = require('./server.js');
+const { rtcOptions } = require('./rtc.js');
 const { Metacom } = require('../../lib/metacom.js');
 const { ClientTransport, ClientWsTransport } = require('../../lib/client.js');
 const { keyFingerprint } = require('../../lib/policy.js');
 
 const { subtle } = globalThis.crypto;
 
+const USAGES = ['sign', 'verify'];
+
+const ed25519 = () => subtle.generateKey({ name: 'Ed25519' }, true, USAGES);
+
+const p256 = () => {
+  const algorithm = { name: 'ECDSA', namedCurve: 'P-256' };
+  return subtle.generateKey(algorithm, true, USAGES);
+};
+
 const createKeys = async () => {
-  const usages = ['sign', 'verify'];
-  const keys = await subtle.generateKey({ name: 'Ed25519' }, true, usages);
+  const keys = await ed25519();
   const fingerprint = await keyFingerprint(keys.publicKey);
   return { keys, fingerprint };
 };
 
-const identityOf = ({ publicKey, privateKey }) => ({ publicKey, privateKey });
+const identityOf = ({ publicKey, privateKey }, credential) => {
+  const identity = { publicKey, privateKey };
+  if (credential !== undefined) identity.credential = credential;
+  return identity;
+};
+
+const hex = (bytes) => Buffer.from(bytes).toString('hex');
 
 const createLogger = () => {
   const errors = [];
@@ -58,12 +73,7 @@ const startServer = async (t, protection, options = {}) => {
       context.client.emit(name, marker);
       return true;
     },
-    upload: async ({ id }, context) => {
-      const stream = context.getStream(id);
-      const chunks = [];
-      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-      return Buffer.concat(chunks).toString();
-    },
+    upload: ({ id }, context) => readText(context.getStream(id)),
     download: ({ id, text }, context) => {
       const payload = Buffer.from(text);
       const stream = context.createStream('d', payload.length, id);
@@ -117,6 +127,14 @@ const responder = (keys, extra = {}) => ({
 const initiator = (fingerprint, extra = {}) => ({
   trusted: [fingerprint],
   protect: ['secure'],
+  timeout: 2000,
+  ...extra,
+});
+
+// Initiator that has a session with this key or no connection
+const required = (fingerprint, extra = {}) => ({
+  session: 'required',
+  trusted: [fingerprint],
   timeout: 2000,
   ...extra,
 });
@@ -195,17 +213,35 @@ const connectRelay = (port, protection, options = {}) => {
   return { client, relay, errors };
 };
 
+const createRtcClient = (t, signaling, protection) => {
+  const client = Metacom.create('rtc-host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+    protection,
+    reconnectTimeout: 50,
+  });
+  const errors = [];
+  client.on('error', (error) => void errors.push(error));
+  t.after(() => client.close());
+  return { client, errors };
+};
+
 module.exports = {
   noop,
+  ed25519,
+  p256,
   createKeys,
   identityOf,
+  hex,
   createLogger,
   isSealedText,
   textOf,
   startServer,
   responder,
   initiator,
+  required,
   passThrough,
   RelayTransport,
   connectRelay,
+  createRtcClient,
 };

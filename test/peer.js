@@ -7,6 +7,7 @@ const {
   setImmediate: settle,
 } = require('node:timers/promises');
 const { Metacom, MetacomPeer } = require('../metacom.js');
+const { coded } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
 const { watcher } = require('./helpers/watcher.js');
 const { RtcMockPeer, rtcSignals, rtcOptions } = require('./helpers/rtc.js');
@@ -341,7 +342,6 @@ test('Peer: a broadcast passes a peer that broke its session', async (t) => {
 test('Peer: a returned Error fails the call in an RTC host', async (t) => {
   const signaling = rtcSignals();
   const host = new MetacomPeer({ rtc: rtcOptions(signaling, 'answerer') });
-  const coded = (message, code) => Object.assign(new Error(message), { code });
   host.register('test', {
     refuse: () => coded('Not allowed', 403),
     plain: () => new Error('Returned'),
