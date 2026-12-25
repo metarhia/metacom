@@ -337,11 +337,12 @@ choose `source`. For nginx use
 `proxy_set_header X-Forwarded-Proto $scheme;`, which makes the session
 cookie `Secure`.
 
-### Origins of WebSocket clients
+### Origins of clients
 
-CORS does not limit WebSocket connections: a page of any site can open one
-from the browser of its visitor. `origins` lists the origins that may, any
-other one is refused with `403`:
+CORS only tells which pages may read a reply. A page of any site can open a
+WebSocket from the browser of its visitor, or call a method over HTTP without
+seeing the result. `origins` lists the origins that may do either, any other one
+is refused with `403`:
 
 ```js
 const server = new Server(application, {
@@ -352,11 +353,33 @@ const server = new Server(application, {
 });
 ```
 
-Without `origins` only `cors.origin` may, or any origin when it is not set
-or is `'*'`. `origins: ['*']` accepts any in each case. A server that also
-serves its own pages lists their origin too. A client that sends no
-`Origin`, as programs other than browsers do, is accepted. A handler reads
-the origin in `context.client.connection.origin`.
+Without `origins` only `cors.origin` may open a WebSocket, or any origin when
+it is not set or is `'*'`, and any page may call over HTTP. `origins: ['*']`
+accepts any in each case. A server that also serves its own pages lists their
+origin too. A client that sends no `Origin`, as programs other than browsers do,
+is accepted. A handler reads the origin of a WebSocket client in
+`context.client.connection.origin`.
+
+A browser names no `Origin` when a page loads an image or a frame or opens
+another page. It says in `Sec-Fetch-Site` that a page of another origin asked,
+and with `origins` such a call over HTTP is refused too. One case is let
+through, so that a visitor can come back from, say, a payment service: a request
+whose reply the browser opens as a page of its own. Know what that leaves open:
+
+- A page of any site can cause such a request, by itself and without a click. It
+  does not see the reply.
+- The browser sends the session cookie with it, which is `SameSite=Lax`.
+- Any method can be called so: `/api/unit/method?args` takes `GET` for each one.
+- A browser that sends no `Sec-Fetch-Site` is taken for a program, whatever the
+  page loads. Old browsers do not send it, and no browser does to a server that
+  it reaches over plain HTTP, other than `localhost`.
+
+So an application should change nothing on such a call. A handler does not see
+the HTTP method: one that changes something refuses a client whose
+`context.client.connection` is `null`, which is one over HTTP or a port, or asks
+for a secret in its arguments that a page of another site can not know. A host
+that keeps a session cookie of its own sets it `SameSite=Strict`, or `Lax` and
+checks the method before it trusts the cookie. And it serves over TLS.
 
 ## Listener
 

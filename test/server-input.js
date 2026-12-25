@@ -415,6 +415,72 @@ test('Server input: origins that may open a WebSocket', async (t) => {
   }
 });
 
+const FROM = { 'Sec-Fetch-Site': 'cross-site' };
+const LINK = { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' };
+const FRAME = { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe' };
+
+// What a browser or a program sends, and whether a list with a.test takes it
+const REQUEST_CASES = [
+  [{ Origin: 'https://a.test' }, true],
+  [{ Origin: 'https://A.test', ...FROM }, true],
+  [{ Origin: 'https://b.test' }, false],
+  [{ Origin: 'null' }, false],
+  [{ Origin: 'null', ...FROM }, false],
+  [{ Origin: 'null', 'Sec-Fetch-Site': 'same-site' }, false],
+  // A page with Referrer-Policy: no-referrer that calls its own server
+  [{ Origin: 'null', 'Sec-Fetch-Site': 'same-origin' }, true],
+  [{ Origin: 'https://b.test', ...FROM, ...LINK }, false],
+  [{}, true],
+  [{ 'Sec-Fetch-Site': 'none', ...LINK }, true],
+  [{ 'Sec-Fetch-Site': 'same-origin' }, true],
+  [{ 'Sec-Fetch-Site': 'same-site' }, false],
+  [{ ...FROM }, false],
+  [{ ...FROM, 'Sec-Fetch-Mode': 'no-cors', 'Sec-Fetch-Dest': 'image' }, false],
+  [{ ...FROM, ...FRAME }, false],
+  [{ ...FROM, ...LINK }, true],
+];
+
+test('Server input: origins that may call over HTTP', async (t) => {
+  let count = 0;
+  const run = () => ++count;
+  const start = async (options) => {
+    const { server, port } = await startServer(t, options);
+    server.register('test', { run });
+    return port;
+  };
+  const listed = await start({ origins: ['https://a.test'] });
+  const call = JSON.stringify({ type: 'call', id: '1', method: 'test/run' });
+  const paths = [
+    ['/api/test/run', 'GET', ''],
+    ['/api/test/run', 'POST', '{}'],
+    ['/api', 'POST', call],
+  ];
+  for (const [headers, isTaken] of REQUEST_CASES) {
+    const name = JSON.stringify(headers);
+    for (const [path, method, body] of paths) {
+      count = 0;
+      const options = { method, headers };
+      const reply = await requestApi(listed, path, options, body);
+      assert.equal(reply.status, isTaken ? 200 : 403, name);
+      assert.equal(count, isTaken ? 1 : 0, name);
+      if (isTaken) continue;
+      const { error } = JSON.parse(reply.text);
+      assert.deepEqual(error, { message: 'Forbidden', code: 403 });
+    }
+    const preflight = { method: 'OPTIONS', headers };
+    const { status } = await requestApi(listed, '/api', preflight);
+    assert.equal(status, isTaken ? 200 : 403, `OPTIONS ${name}`);
+  }
+  // Without a list of its own the server asks only who may read replies
+  const cors = { origin: 'https://a.test' };
+  for (const options of [{}, { cors }, { cors, origins: ['*'] }]) {
+    const port = await start(options);
+    const headers = { Origin: 'https://b.test', ...FROM };
+    const reply = await requestApi(port, '/api/test/run', { headers });
+    assert.equal(reply.status, 200);
+  }
+});
+
 test('Server input: a body is limited more without a session', async (t) => {
   const options = { maxBodySize: 4096, maxInitialBodySize: 1024 };
   const { server, port } = await startServer(t, options);

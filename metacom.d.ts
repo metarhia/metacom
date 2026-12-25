@@ -333,6 +333,8 @@ export interface TransportAttachOptions {
   // Time in which a message has to go on, see Options
   messageTimeout?: number;
   verifyClient?: (info: { req: IncomingMessage }) => boolean;
+  // Whether an HTTP request may call, given when Server has `origins`
+  verifyRequest?: (info: { req: IncomingMessage }) => boolean;
   // Built from the trustedProxies option of Server, null when it is empty
   trustedProxies?: BlockList | null;
 }
@@ -982,8 +984,9 @@ export interface Options extends UnclaimedStreamOptions {
   protocol?: string;
   ports?: Array<number>;
   cors?: { origin: string };
-  // Origins of pages that may open a WebSocket, ['*'] for any. By default
-  // cors.origin when it is set, else any. A client without an Origin may
+  // Origins of pages that may open a WebSocket or call over HTTP, ['*'] for
+  // any. By default a WebSocket is open to cors.origin when it is set, else
+  // to any, and HTTP to any. A program that sends no Origin may do both
   origins?: Array<string>;
   nagle?: boolean;
   key?: string;

@@ -14,6 +14,9 @@
 - HTTP/1 calls whose replies wait behind an earlier one always end when their
   connection closes. Before, their clients could stay and `server.close()` never
   resolve.
+- A WebSocket upgrade on a connection whose HTTP requests are not answered yet,
+  those outside `/api` included, is refused with `403` and the connection is
+  closed. Before, it got `101` and the replies were written between the frames.
 - A thrown `ETIMEOUT` of a system call, such as a DNS query, is hidden like other
   errors: its text names the host that was asked.
 - An `Error` of another realm, such as a `node:vm` context, returned by a handler
@@ -82,9 +85,12 @@
   something are answered with one pong, for the last of them.
 - The session cookie is `Secure` too when a trusted proxy sends
   `X-Forwarded-Proto: https`.
-- `Server` option `origins` lists the origins that may open a WebSocket, others
-  get `403`. By default it is `cors.origin`, or any origin when that is not
-  set or is `'*'`. `client.connection` has `origin`.
+- `Server` option `origins` lists the origins that may open a WebSocket or call
+  over HTTP, others get `403`. A call for which a browser names no origin but
+  says that a page of another one asked is refused too, except for a link the
+  browser opens as a page of its own. By default a WebSocket is open to
+  `cors.origin`, or to any origin when that is not set or is `'*'`, and HTTP to
+  any. `client.connection` has `origin`.
 - `Server` option `maxCalls` (1024): calls in flight of one connection, a call
   past them is answered `429`.
 - `MetacomRouter` option `maxCalls` (1024) limits the running handlers of a

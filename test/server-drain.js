@@ -212,11 +212,8 @@ for (const [name, version] of CASES) {
     const [accepted] = sockets;
     const closed = once(accepted, 'close');
     socket.write(takeover);
-    if (name === 'websocket') {
-      await until(() => pipe.state.received.includes(' 101 '));
-      socket.destroy();
-    }
     await closed;
+    assert.equal(pipe.state.received.includes(' 101 '), false);
     await until(() => signals.every((signal) => signal.aborted));
     assert.equal(await server.drain(1000), true);
     const isClosed = server.close().then(() => true);
@@ -253,6 +250,43 @@ test('a kept connection answers in order and adds no listeners', async (t) => {
   );
   assert.equal(socket.destroyed, false);
   assert.equal(await server.drain(1000), true);
+});
+
+test('a connection is upgraded once its calls are answered', async (t) => {
+  const { socket, sockets, release, state } = await openPipe(t);
+  socket.write(callText('0', 'slow') + upgradeText('/api', 'websocket'));
+  await until(() => / (101|403) /.test(state.received));
+  assert.equal(state.received.includes(' 403 '), true);
+  await until(() => sockets[0].destroyed);
+  release.resolve();
+  const kept = await openPipe(t);
+  kept.socket.write(callText('1', 'quick'));
+  await until(() => kept.state.received.includes('"id":"1"'));
+  kept.socket.write(upgradeText('/api', 'websocket'));
+  await until(() => kept.state.received.includes(' 101 '));
+  const replies = state.received + kept.state.received;
+  assert.equal(replies.split('HTTP/1.1 200 OK').length - 1, 1);
+  assert.equal(kept.sockets[0].destroyed, false);
+});
+
+test('a reply of the host waits before an upgrade too', async (t) => {
+  const pipe = await openPipe(t);
+  const { server, socket, sockets, state } = pipe;
+  const waiting = [];
+  server.on('request', ({ res }) => void waiting.push(res));
+  const file = 'GET /file HTTP/1.1\r\nHost: a\r\n\r\n';
+  socket.write(file + upgradeText('/api', 'websocket'));
+  await until(() => / (101|403) /.test(state.received));
+  assert.equal(state.received.includes(' 403 '), true);
+  await until(() => sockets[0].destroyed);
+  assert.equal(waiting.length, 1);
+  const kept = await openPipe(t);
+  kept.server.on('request', ({ res }) => void res.end('file'));
+  kept.socket.write(file);
+  await until(() => kept.state.received.includes('file'));
+  kept.socket.write(upgradeText('/api', 'websocket'));
+  await until(() => / (101|403) /.test(kept.state.received));
+  assert.equal(kept.state.received.includes(' 101 '), true);
 });
 
 test('the version a client writes changes no reply', async (t) => {
