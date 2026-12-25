@@ -2,6 +2,15 @@
 
 ## [Unreleased][unreleased]
 
+- Metautil 6 is required, for now from its branch `shared-utilities`. In a
+  browser `metautil.js` beside `metacom.mjs` has to be the bundle of the same
+  Metautil. An application installs one Metautil for all its Metarhia packages.
+- `emit('error', error)` of a Metacom class without a listener for `error`
+  rejects with that error. Before, it threw `Unhandled error`.
+- A cookie keeps its whole value when that has `=` in it.
+- An identity `credential` has at most 1000 nested levels. A deeper one throws
+  `TypeError`, and one of a peer fails the handshake. Before, it could be
+  accepted and then not be serialized again.
 - HTTP/1 calls whose replies wait behind an earlier one always end when their
   connection closes. Before, their clients could stay and `server.close()` never
   resolve.

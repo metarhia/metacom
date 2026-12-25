@@ -67,7 +67,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "metautil": "^5.5.2"
+    "metautil": "git+https://github.com/metarhia/metautil.git#shared-utilities"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

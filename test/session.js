@@ -3,11 +3,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
+const { bytesToBase64url, base64urlToBytes } = require('metautil');
+
 const { createPolicy, keyFingerprint } = require('../lib/policy.js');
 const session = require('../lib/session.js');
 const { EndpointSession, signTranscript, frameFields } = session;
-const { encodeBase64url, decodeBase64url, deriveBytes } = session;
-const { readExport, exportBytes } = session;
+const { deriveBytes, readExport, exportBytes } = session;
 const { readAlert, createAlert, MAX_HANDSHAKE_LENGTH } = session;
 
 const { subtle } = globalThis.crypto;
@@ -112,7 +113,7 @@ test('Session: both sides agree and keys pair by direction', async () => {
   const left = initiator.result;
   const right = responder.result;
   assert.equal(left.id, right.id);
-  assert.equal(decodeBase64url(left.id).length, 16);
+  assert.equal(base64urlToBytes(left.id).length, 16);
   const input = readExport('test/label');
   const leftBytes = await exportBytes(left.exporter, input);
   assert.deepEqual(leftBytes, await exportBytes(right.exporter, input));
@@ -252,25 +253,25 @@ test('Session: stripping and tampering fail the transcript', async () => {
     flip('hello', (packet) => ({ ...packet, sealing: 'all' })),
     flip('hello', (packet) => ({ ...packet, audience: 'wss://evil.com' })),
     flip('hello', (packet) => {
-      const nonce = decodeBase64url(packet.nonce);
+      const nonce = base64urlToBytes(packet.nonce);
       nonce[0] ^= 1;
-      return { ...packet, nonce: encodeBase64url(nonce) };
+      return { ...packet, nonce: bytesToBase64url(nonce) };
     }),
     flip('accept', (packet) => ({ ...packet, requireKey: true })),
     flip('accept', (packet) => ({ ...packet, sealing: 'all' })),
     flip('accept', (packet) => {
-      const nonce = decodeBase64url(packet.nonce);
+      const nonce = base64urlToBytes(packet.nonce);
       nonce[31] ^= 128;
-      return { ...packet, nonce: encodeBase64url(nonce) };
+      return { ...packet, nonce: bytesToBase64url(nonce) };
     }),
     flip('confirm', (packet) => ({
       ...packet,
       data: packet.data.slice(0, 40),
     })),
     flip('confirm', (packet) => {
-      const data = decodeBase64url(packet.data);
+      const data = base64urlToBytes(packet.data);
       data[data.length - 1] ^= 1;
-      return { ...packet, data: encodeBase64url(data) };
+      return { ...packet, data: bytesToBase64url(data) };
     }),
   ];
   for (const run of cases) await run();
@@ -331,7 +332,7 @@ test('Session: strict message schema', async () => {
 test('Session: X25519 refuses a low order share', async () => {
   const pair = await setup();
   const hello = await pair.initiator.start('wss://example.com', '');
-  const zero = encodeBase64url(new Uint8Array(32));
+  const zero = bytesToBase64url(new Uint8Array(32));
   await rejects(
     pair.responder.answer({ ...hello, share: zero }, ''),
     'EHANDSHAKE',
@@ -465,6 +466,36 @@ test('Session: oversized and limit sizes', async () => {
   assert.equal(pair.initiator.result.peer.credential, big);
 });
 
+const nested = (depth) => '['.repeat(depth) + ']'.repeat(depth);
+
+test('Session: a credential has at most 1000 nested levels', async () => {
+  const keys = await ed25519();
+  const allowed = JSON.parse(nested(1000));
+  const pair = await setup({ serverKeys: keys, credential: allowed });
+  await handshake(pair);
+  // By text: a deep comparison of 1000 levels can overflow the stack
+  const { credential } = pair.initiator.result.peer;
+  assert.equal(JSON.stringify(credential), nested(1000));
+  const refused = JSON.parse(nested(1001));
+  const denied = setup({ serverKeys: keys, credential: refused });
+  await assert.rejects(denied, { message: /nested too deep/ });
+});
+
+test('Session: a peer credential nested too deep is refused', async (t) => {
+  const { parse } = JSON;
+  for (const depth of [1000, 1001, 30000]) {
+    const text = nested(depth);
+    const pair = await setup({ credential: 'stand-in' });
+    // The sender of the credential does not check it, this side does
+    const reader = (source) => parse(source === '"stand-in"' ? text : source);
+    const reading = t.mock.method(JSON, 'parse', reader);
+    const done = handshake(pair);
+    if (depth > 1000) await rejects(done, 'EHANDSHAKE');
+    else await done;
+    reading.mock.restore();
+  }
+});
+
 test('Session: alerts have a fixed shape', () => {
   for (const code of ['unsupported', 'untrusted', 'handshake', 'record']) {
     const alert = createAlert(code);
@@ -478,18 +509,7 @@ test('Session: alerts have a fixed shape', () => {
   assert.equal(readAlert(extra), null);
 });
 
-test('Session: base64url is canonical and framing is unambiguous', async () => {
-  for (let size = 0; size < 40; size++) {
-    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(size));
-    const text = encodeBase64url(bytes);
-    assert.equal(text, Buffer.from(bytes).toString('base64url'));
-    assert.deepEqual(decodeBase64url(text), bytes);
-  }
-  assert.equal(decodeBase64url('AB'), null, 'non-zero trailing bits');
-  assert.equal(decodeBase64url('A'), null);
-  assert.equal(decodeBase64url('AA=='), null);
-  assert.equal(decodeBase64url('AA+/'), null);
-  assert.equal(decodeBase64url(null), null);
+test('Session: framing is unambiguous', async () => {
   const ab = frameFields(['ab', 'c']);
   const bc = frameFields(['a', 'bc']);
   assert.notDeepEqual(ab, bc);

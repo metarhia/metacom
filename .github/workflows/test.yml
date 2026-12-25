@@ -26,5 +26,8 @@ jobs:
           key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-node-
-      - run: npm ci
+      # Temporary while Metautil comes from Git: npm 12 refuses Git
+      # dependencies by default, and npm 11.12 of Node.js 25 refuses direct
+      # ones with --allow-git=root
+      - run: npm ci --allow-git=all
       - run: npm test

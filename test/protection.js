@@ -4,10 +4,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const protection = require('../lib/protection.js');
-const { isLoopback, urlHop, socketHop, portHop, webrtcHop } = protection;
+const { urlHop, socketHop, portHop, webrtcHop } = protection;
 const { describeProtection, readProtection, readHop } = protection;
 const { sdpFingerprints, routeFromStats, createHop } = protection;
-const { unknownHop, linkBinding, freezeJson } = protection;
+const { unknownHop, linkBinding } = protection;
 
 const LOCAL = 'sha-256 AA:BB:CC';
 const REMOTE = 'sha-256 11:22:33';
@@ -26,47 +26,6 @@ const BOUND = {
 const BINDING = `dtls|${LOCAL}|${REMOTE}`;
 
 const verified = (route = 'direct') => webrtcHop('peer', { ...FACTS, route });
-
-test('isLoopback: only the listed names and ranges', () => {
-  const yes = [
-    'localhost',
-    'LOCALHOST',
-    'app.localhost',
-    '127.0.0.1',
-    '127.255.255.254',
-    '[::1]',
-    '::1',
-    '0:0:0:0:0:0:0:1',
-    '::ffff:127.0.0.1',
-    '::ffff:7f00:1',
-    '[::FFFF:127.9.9.9]',
-  ];
-  const no = [
-    '',
-    'example.com',
-    'localhost.example.com',
-    'notlocalhost',
-    'localhost.',
-    '128.0.0.1',
-    '10.0.0.1',
-    '127.0.0',
-    '127.0.0.1.5',
-    '127.0.0.256',
-    '127.00.0.1',
-    '::2',
-    '::',
-    '::ffff:128.0.0.1',
-    '::ffff:10.0.0.1',
-    '1::1',
-    ':::1',
-    '1:2:3:4:5:6:7:8:9',
-    null,
-    undefined,
-    42,
-  ];
-  for (const host of yes) assert.equal(isLoopback(host), true, `${host}`);
-  for (const host of no) assert.equal(isLoopback(host), false, `${host}`);
-});
 
 test('urlHop: encryption and name come from the URL', () => {
   const wss = urlHop('websocket', 'wss://Example.com:8443/api');
@@ -299,15 +258,6 @@ test('linkBinding: both certificates in session role order', () => {
   assert.equal(linkBinding([tls], 'initiator'), '');
   assert.equal(linkBinding([portHop()], 'initiator'), '');
   assert.equal(linkBinding([hop, tls], 'initiator'), '');
-});
-
-test('freezeJson: parsed values are frozen in depth', () => {
-  const value = freezeJson({ a: [{ b: 1 }], c: 'x' });
-  assert.ok(Object.isFrozen(value));
-  assert.ok(Object.isFrozen(value.a));
-  assert.ok(Object.isFrozen(value.a[0]));
-  assert.equal(freezeJson(null), null);
-  assert.equal(freezeJson('text'), 'text');
 });
 
 test('webrtcHop: fingerprints authenticate the DTLS hop', () => {

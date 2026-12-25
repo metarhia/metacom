@@ -214,7 +214,7 @@ export type EndpointIdentity =
       publicKey: CryptoKey;
       privateKey: CryptoKey;
       sign?: undefined;
-      // JSON shown to the peer, at most 64 KiB
+      // JSON shown to the peer, at most 64 KiB and 1000 nested levels
       credential?: unknown;
     }
   | {

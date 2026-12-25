@@ -1,4 +1,4 @@
-import { split, jsonParse, Emitter, generateUUID, delay } from './metautil.js';
+import { split, toBytes, isIntegerInRange, deepFreeze, isLoopback, bytesToHex, hexToBytes, concatBytes, bytesToBase64url, base64urlToBytes, hasExactKeys, jsonParse, trimOldest, Emitter, generateUUID, delay } from './metautil.js';
 
 // utils.js
 
@@ -55,21 +55,19 @@ const emitError = (emitter, error) => {
   if (emitter.listenerCount('error') > 0) emitter.emit('error', error);
 };
 
-// Binary message as bytes, null for a Blob that is read first
-const binaryBytes = (data) => {
-  if (data instanceof Uint8Array) return data;
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  return null;
-};
+const isSharedMemory = (data) =>
+  Object.prototype.toString.call(data) === '[object SharedArrayBuffer]';
+
+// Binary message as bytes, null for a Blob that is read first. Shared memory
+// is no message: its sender could change it after it was checked
+const binaryBytes = (data) => (isSharedMemory(data) ? null : toBytes(data));
 
 // Bytes that wait may be a view that keeps the whole buffer they were
 // received in, of which only they are counted. A view that fills most of its
 // buffer is not copied, nor is what is no view: a text, a Blob
 const ownBytes = (data) => {
-  if (!(data instanceof Uint8Array)) return data;
+  const isBytes = data !== null && toBytes(data) === data;
+  if (!isBytes) return data;
   const isSmall = data.byteLength * 2 < data.buffer.byteLength;
   return isSmall ? Uint8Array.prototype.slice.call(data) : data;
 };
@@ -159,8 +157,7 @@ const resetReason = (message = 'Connection closed') =>
 // Timers longer than this fire at once, so it is the longest valid timeout
 const MAX_TIMEOUT_MS = 2147483647;
 
-const isTimeout = (value) =>
-  Number.isInteger(value) && value >= 0 && value <= MAX_TIMEOUT_MS;
+const isTimeout = (value) => isIntegerInRange(value, 0, MAX_TIMEOUT_MS);
 
 // Timeout in ms, 0 means no timer and then the caller must hold a signal
 const parseCallOptions = (options, defaultTimeout) => {
@@ -399,10 +396,8 @@ const textBytes = (text) => TEXT_ENCODER.encode(text).length;
 
 const PROTECTION_VERSION = 1;
 const MAX_CREDENTIAL_BYTES = 64 * 1024;
+const MAX_CREDENTIAL_DEPTH = 1000;
 const FINGERPRINT_LINE = 'a=fingerprint:';
-const IPV4 =
-  /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
-const IPV6_GROUP = /^[0-9a-f]{1,4}$/i;
 const FINGERPRINT = /^[a-z0-9-]+ [0-9A-F]{2}(:[0-9A-F]{2})*$/;
 const SECURE_SCHEMES = ['wss:', 'https:'];
 const LINKS = [
@@ -431,64 +426,6 @@ const SEALINGS = ['selected', 'all', ''];
 const ALGORITHMS = ['Ed25519', 'ECDSA-P256'];
 const BINDINGS = ['dtls', 'none'];
 const RTC_UNKNOWN = Object.freeze({ fingerprints: null, route: 'unknown' });
-
-const parseIpv4 = (text) => {
-  const match = IPV4.exec(text);
-  if (!match) return null;
-  const octets = match.slice(1).map(Number);
-  return octets.every((octet) => octet <= 255) ? octets : null;
-};
-
-// Dotted tail is rewritten as two groups: 1.2.3.4 is 102:304
-const expandIpv6Tail = (address) => {
-  if (!address.includes('.')) return address;
-  const cut = address.lastIndexOf(':') + 1;
-  const octets = parseIpv4(address.slice(cut));
-  if (!octets) return null;
-  const high = (octets[0] * 256 + octets[1]).toString(16);
-  const low = (octets[2] * 256 + octets[3]).toString(16);
-  return `${address.slice(0, cut)}${high}:${low}`;
-};
-
-// Eight 16-bit groups of a textual IPv6 address, null when it is not one
-const parseIpv6 = (text) => {
-  const zone = text.indexOf('%');
-  const address = expandIpv6Tail(zone === -1 ? text : text.slice(0, zone));
-  if (!address?.includes(':')) return null;
-  const halves = address.split('::');
-  if (halves.length > 2) return null;
-  const head = halves[0] ? halves[0].split(':') : [];
-  const isCompressed = halves.length === 2;
-  const tail = isCompressed && halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - head.length - tail.length;
-  if (isCompressed ? missing < 1 : missing !== 0) return null;
-  const gap = isCompressed ? new Array(missing).fill('0') : [];
-  const groups = head.concat(gap, tail);
-  if (!groups.every((group) => IPV6_GROUP.test(group))) return null;
-  return groups.map((group) => parseInt(group, 16));
-};
-
-const isLoopbackIpv6 = (groups) => {
-  const isZero = (group) => group === 0;
-  if (!groups.slice(0, 5).every(isZero)) return false;
-  const isLocal = groups[5] === 0 && groups[6] === 0 && groups[7] === 1;
-  const isMapped = groups[5] === 0xffff && groups[6] >> 8 === 127;
-  return isLocal || isMapped;
-};
-
-// Only the text of a URL or of an accepted socket address is looked at:
-// localhost, *.localhost, 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/104
-const isLoopback = (host) => {
-  if (typeof host !== 'string') return false;
-  const lower = host.toLowerCase();
-  const isBracketed = lower.startsWith('[') && lower.endsWith(']');
-  const name = isBracketed ? lower.slice(1, -1) : lower;
-  if (name === 'localhost' || name.endsWith('.localhost')) return true;
-  const octets = parseIpv4(name);
-  if (octets) return octets[0] === 127;
-  const groups = parseIpv6(name);
-  return groups !== null && isLoopbackIpv6(groups);
-};
 
 const freezeFingerprints = (fingerprints) => {
   if (!fingerprints) return null;
@@ -666,19 +603,10 @@ const deriveIntermediaries = (network) => {
     : 'unknown';
 };
 
-// Parsed JSON is frozen in depth, so a description stays immutable
-const freezeJson = (value) => {
-  if (typeof value !== 'object' || value === null) return value;
-  Object.freeze(value);
-  const keys = Object.keys(value);
-  for (let i = 0; i < keys.length; i++) freezeJson(value[keys[i]]);
-  return value;
-};
-
 const createPeer = (peer) => {
   if (!peer) return null;
   const { fingerprint, algorithm, verified } = peer;
-  const credential = freezeJson(peer.credential ?? null);
+  const credential = deepFreeze(peer.credential ?? null);
   return Object.freeze({ fingerprint, algorithm, verified, credential });
 };
 
@@ -826,6 +754,19 @@ const jsonText = (value) => {
   }
 };
 
+const isNested = (value) => typeof value === 'object' && value !== null;
+
+// A credential nested deeper can be parsed, but serializing it again may
+// overflow the stack. The levels are counted without recursion
+const isTooDeep = (credential) => {
+  let level = [credential].filter(isNested);
+  for (let depth = 0; depth < MAX_CREDENTIAL_DEPTH; depth++) {
+    if (level.length === 0) return false;
+    level = level.flatMap(Object.values).filter(isNested);
+  }
+  return level.length > 0;
+};
+
 // Credential is opaque JSON of at most 64 KiB, as a handshake carries it
 const isCredential = (value) => {
   if (value === null || value === undefined) return true;
@@ -923,20 +864,12 @@ const checkFields = (value, fields, what) => {
   }
 };
 
-const toHex = (bytes) => {
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, '0');
-  }
-  return hex;
-};
-
 // Public key fingerprint: SHA-256 of its SubjectPublicKeyInfo, hex
 const keyFingerprint = async (publicKey) => {
   const { subtle } = globalThis.crypto;
   const spki = await subtle.exportKey('spki', publicKey);
   const digest = await subtle.digest('SHA-256', spki);
-  return `sha-256:${toHex(new Uint8Array(digest))}`;
+  return `sha-256:${bytesToHex(new Uint8Array(digest))}`;
 };
 
 // Opaque JSON of an identity, sent to the peer: its exact text is signed
@@ -947,6 +880,9 @@ const credentialText = (credential) => {
   const sizeBytes = TEXT_ENCODER.encode(text).length;
   if (sizeBytes > MAX_CREDENTIAL_BYTES) {
     throw new TypeError('Identity credential exceeds 64 KiB');
+  }
+  if (isTooDeep(JSON.parse(text))) {
+    throw new TypeError('Identity credential is nested too deep');
   }
   return text;
 };
@@ -1273,15 +1209,6 @@ const SPKI_FORMS = [
     params: { name: 'ECDSA', namedCurve: 'P-256' },
   },
 ];
-const BASE64URL =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-const BASE64URL_TEXT = /^[A-Za-z0-9_-]*$/;
-// Character codes by digit and digits by character code
-const BASE64URL_CODES = TEXT_ENCODER.encode(BASE64URL);
-const BASE64URL_DIGITS = new Uint8Array(128);
-for (let i = 0; i < BASE64URL_CODES.length; i++) {
-  BASE64URL_DIGITS[BASE64URL_CODES[i]] = i;
-}
 const STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
 const EMPTY_BYTES = new Uint8Array(0);
 
@@ -1292,62 +1219,10 @@ const sessionFailure = (code) => {
   return new MetacomError({ message, code });
 };
 
-const encodeBase64url = (bytes) => {
-  const codes = new Uint8Array(Math.ceil((bytes.length * 4) / 3));
-  let bits = 0;
-  let value = 0;
-  let index = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    value = (value << 8) | bytes[i];
-    bits += 8;
-    while (bits >= 6) {
-      bits -= 6;
-      codes[index++] = BASE64URL_CODES[(value >> bits) & 63];
-    }
-    value &= (1 << bits) - 1;
-  }
-  if (bits > 0) codes[index] = BASE64URL_CODES[value << (6 - bits)];
-  return STRICT_DECODER.decode(codes);
-};
-
-// Only the canonical unpadded form is accepted, else null
-const decodeBase64url = (text) => {
-  const isText = typeof text === 'string' && BASE64URL_TEXT.test(text);
-  if (!isText || text.length % 4 === 1) return null;
-  const bytes = new Uint8Array(Math.floor((text.length * 3) / 4));
-  let bits = 0;
-  let value = 0;
-  let index = 0;
-  for (let i = 0; i < text.length; i++) {
-    value = (value << 6) | BASE64URL_DIGITS[text.charCodeAt(i)];
-    bits += 6;
-    if (bits < 8) continue;
-    bits -= 8;
-    bytes[index++] = (value >> bits) & 255;
-    value &= (1 << bits) - 1;
-  }
-  return value === 0 ? bytes : null;
-};
-
-const hexBytes = (hex) => {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return bytes;
-};
-
-const SPKI_HEADERS = SPKI_FORMS.map((form) => hexBytes(form.header));
+const SPKI_HEADERS = SPKI_FORMS.map((form) => hexToBytes(form.header));
 
 const toFieldBytes = (field) =>
   typeof field === 'string' ? TEXT_ENCODER.encode(field) : field;
-
-const concatBytes = (first, second) => {
-  const bytes = new Uint8Array(first.length + second.length);
-  bytes.set(first, 0);
-  bytes.set(second, first.length);
-  return bytes;
-};
 
 // Fields of a transcript or of a sealed handshake body: each one follows
 // its 4-byte big-endian length, so no two field lists encode alike
@@ -1427,16 +1302,6 @@ const deriveExporter = async (secret, final) => {
   return importSecret(bytes, 'HKDF', ['deriveBits']);
 };
 
-// Name of a typed array from its internal slot, undefined for anything
-// else: true for a Uint8Array or Buffer of any realm, a vm context
-// included, and false for an object that only borrows the prototype
-const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  Symbol.toStringTag,
-).get;
-
-const isUint8Array = (value) => TYPED_ARRAY_TAG.call(value) === 'Uint8Array';
-
 // Label and context of an export, checked before any session is looked
 // at: visible ASCII, no spaces, up to 64 bytes outside the reserved
 // metacom/ prefix, and a Uint8Array up to 1024 bytes, copied first so the
@@ -1449,7 +1314,8 @@ const readExport = (label, context = EMPTY_BYTES) => {
   if (label.startsWith(EXPORT_RESERVED)) {
     throw new TypeError('Export labels starting with metacom/ are reserved');
   }
-  const bytes = isUint8Array(context) ? new Uint8Array(context) : null;
+  const isBytes = context !== null && toBytes(context) === context;
+  const bytes = isBytes ? new Uint8Array(context) : null;
   if (bytes === null || bytes.length > MAX_EXPORT_CONTEXT) {
     throw new TypeError(
       'Export context must be a Uint8Array of at most 1024 bytes',
@@ -1616,27 +1482,23 @@ const checkSignature = async (peerKey, label, hash, signature) => {
 const readCredential = (bytes) => {
   if (bytes.length === 0) return null;
   try {
-    return freezeJson(JSON.parse(STRICT_DECODER.decode(bytes)));
+    const credential = JSON.parse(STRICT_DECODER.decode(bytes));
+    if (!isTooDeep(credential)) return deepFreeze(credential);
   } catch {
-    throw sessionFailure('EHANDSHAKE');
+    // ignore: refused below, like one nested too deep
   }
-};
-
-const hasExactFields = (packet, fields) => {
-  const keys = Object.keys(packet);
-  const isKnown = (key) => fields.includes(key);
-  return keys.length === fields.length && keys.every(isKnown);
+  throw sessionFailure('EHANDSHAKE');
 };
 
 const readFixed = (text, size) => {
   const isLength = typeof text === 'string' && text.length <= size * 2;
-  const bytes = isLength ? decodeBase64url(text) : null;
+  const bytes = isLength ? base64urlToBytes(text) : null;
   return bytes?.length === size ? bytes : null;
 };
 
 const readSealed = (text) => {
   const isLength = typeof text === 'string' && text.length <= MAX_DATA_LENGTH;
-  return isLength ? decodeBase64url(text) : null;
+  return isLength ? base64urlToBytes(text) : null;
 };
 
 const readHello = (packet) => {
@@ -1646,7 +1508,7 @@ const readHello = (packet) => {
   const isAudience =
     typeof audience === 'string' && audience.length <= MAX_AUDIENCE_LENGTH;
   const isValid =
-    hasExactFields(packet, HELLO_ALL_FIELDS) &&
+    hasExactKeys(packet, HELLO_ALL_FIELDS) &&
     version === HANDSHAKE_VERSION &&
     share !== null &&
     nonce !== null &&
@@ -1662,7 +1524,7 @@ const readAccept = (packet) => {
   const nonce = readFixed(packet.nonce, NONCE_BYTES);
   const data = readSealed(packet.data);
   const isValid =
-    hasExactFields(packet, ACCEPT_FIELDS) &&
+    hasExactKeys(packet, ACCEPT_FIELDS) &&
     version === HANDSHAKE_VERSION &&
     share !== null &&
     nonce !== null &&
@@ -1675,7 +1537,7 @@ const readAccept = (packet) => {
 
 const readConfirm = (packet) => {
   const data = readSealed(packet.data);
-  const isValid = hasExactFields(packet, CONFIRM_FIELDS) && data !== null;
+  const isValid = hasExactKeys(packet, CONFIRM_FIELDS) && data !== null;
   if (!isValid) throw sessionFailure('EHANDSHAKE');
   return data;
 };
@@ -1684,7 +1546,7 @@ const readConfirm = (packet) => {
 const readAlert = (packet) => {
   const { code } = packet;
   const isCode = typeof code === 'string' && Object.hasOwn(ALERT_CODES, code);
-  const isValid = isCode && hasExactFields(packet, ALERT_FIELDS);
+  const isValid = isCode && hasExactKeys(packet, ALERT_FIELDS);
   return isValid ? code : null;
 };
 
@@ -1779,8 +1641,8 @@ class EndpointSession {
     return {
       type: 'metacom:hello',
       version: HANDSHAKE_VERSION,
-      share: encodeBase64url(share),
-      nonce: encodeBase64url(nonce),
+      share: bytesToBase64url(share),
+      nonce: bytesToBase64url(nonce),
       sealing,
       audience,
     };
@@ -1837,11 +1699,11 @@ class EndpointSession {
     return {
       type: 'metacom:accept',
       version: HANDSHAKE_VERSION,
-      share: encodeBase64url(share),
-      nonce: encodeBase64url(nonce),
+      share: bytesToBase64url(share),
+      nonce: bytesToBase64url(nonce),
       sealing,
       requireKey,
-      data: encodeBase64url(data),
+      data: bytesToBase64url(data),
     };
   }
 
@@ -1882,7 +1744,7 @@ class EndpointSession {
     const data = await sealBytes(keys.seal, accepted, frameFields(parts));
     const final = await transcriptHash(proved, ownFinished);
     this.result = await this.#finish(secret, final, accept.sealing, peer);
-    return { type: 'metacom:confirm', data: encodeBase64url(data) };
+    return { type: 'metacom:confirm', data: bytesToBase64url(data) };
   }
 
   // Responder: checks the initiator's proof and, if required, its key
@@ -1964,7 +1826,7 @@ class EndpointSession {
     const idSize = SESSION_ID_BYTES;
     const idBytes = await deriveBytes(secret, final, 'session id', idSize);
     const exporter = await deriveExporter(secret, final);
-    const id = encodeBase64url(idBytes);
+    const id = bytesToBase64url(idBytes);
     this.#ephemeral = null;
     this.#secret = null;
     this.#keys = null;
@@ -2013,11 +1875,8 @@ const recordNonce = (iv, sequence) => {
 const chunkAad = (id) => concatBytes(CHUNK_LABEL, frameFields([id]));
 
 // Sealed text record: exactly a type and the base64url data
-const isSealedPacket = (packet) => {
-  const keys = Object.keys(packet);
-  const hasFields = SEALED_FIELDS.every((key) => Object.hasOwn(packet, key));
-  return keys.length === 2 && hasFields && typeof packet.data === 'string';
-};
+const isSealedPacket = (packet) =>
+  hasExactKeys(packet, SEALED_FIELDS) && typeof packet.data === 'string';
 
 // Offset of the kind byte of a chunk on the wire: right after its id
 const kindOffset = (bytes) => 1 + bytes[0];
@@ -2098,14 +1957,14 @@ class RecordLayer {
     const { key } = this.#send;
     const plaintext = TEXT_ENCODER.encode(text);
     const sealed = await sealBytes({ key, iv }, TEXT_AAD, plaintext);
-    const data = encodeBase64url(sealed);
+    const data = bytesToBase64url(sealed);
     return JSON.stringify({ type: 'sealed', data });
   }
 
   // Data of a sealed text record to the packet text it carries
   async openText(data) {
     const iv = this.#openNonce();
-    const sealed = decodeBase64url(data);
+    const sealed = base64urlToBytes(data);
     if (!sealed || sealed.length < RECORD_TAG_BYTES) throw recordFailure();
     const plaintext = await this.#decrypt(iv, TEXT_AAD, sealed);
     try {
@@ -2209,9 +2068,7 @@ const refuseEntry = (entry, error) => {
 // Latest ids up to the limit, oldest forgotten first
 const rememberBounded = (ids, id) => {
   ids.add(id);
-  if (ids.size <= ENDED_STREAMS) return;
-  const oldest = ids.values().next().value;
-  ids.delete(oldest);
+  trimOldest(ids, ENDED_STREAMS);
 };
 
 // Above its mark a cause stops reading, it lets go below a quarter of it
@@ -3575,8 +3432,7 @@ const SDP_CANDIDATE = /^a=[ \t:]*candidate/gim;
 // Finished generations are ignored, the oldest is forgotten over the limit
 const retireRtcGeneration = (retired, generation) => {
   retired.add(generation);
-  if (retired.size <= RTC_RETIRED_LIMIT) return;
-  retired.delete(retired.values().next().value);
+  trimOldest(retired, RTC_RETIRED_LIMIT);
 };
 
 // Candidates in a description count with those sent one by one
@@ -4047,15 +3903,13 @@ const RTC_MESSAGE_LIMIT = 'RTC message limit exceeded';
 const RTC_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const rtcBytes = (data) => {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
+  const bytes = binaryBytes(data);
+  if (bytes) return bytes;
   throw new TypeError('RTC data must be text or binary');
 };
 
 const rtcPositive = (value, name) => {
-  if (Number.isSafeInteger(value) && value > 0) return;
+  if (isIntegerInRange(value, 1)) return;
   throw new RangeError(`Invalid RTC ${name}`);
 };
 
@@ -5491,10 +5345,8 @@ const MAX_UNCLAIMED_BYTES = 64 * 1024 * 1024;
 // An unclaimed stream counts its id and name and this besides its chunks
 const UNCLAIMED_OVERHEAD_BYTES = 256;
 
-const isStreamMeta = (name, size) => {
-  const isSize = Number.isSafeInteger(size) && size >= 0;
-  return typeof name === 'string' && isSize;
-};
+const isStreamMeta = (name, size) =>
+  typeof name === 'string' && isIntegerInRange(size);
 
 // What an unclaimed stream counts before its first chunk
 const metaBytes = (id, name) =>
@@ -7234,9 +7086,7 @@ class RouteTable extends Map {
     const ids = this.#finished.get(port) ?? new Set();
     this.#finished.set(port, ids);
     ids.add(id);
-    if (ids.size <= FINISHED_ROUTES) return;
-    const [oldest] = ids;
-    this.delete(oldest);
+    trimOldest(ids, FINISHED_ROUTES, (oldest) => this.delete(oldest));
   }
 
   #unfinish(id, route) {
@@ -8912,7 +8762,6 @@ export {
   textBytes,
   PROTECTION_VERSION,
   MAX_CREDENTIAL_BYTES,
-  isLoopback,
   platformCertifies,
   createHop,
   urlHop,
@@ -8924,8 +8773,8 @@ export {
   webrtcHop,
   sdpFingerprints,
   routeFromStats,
-  freezeJson,
   jsonText,
+  isTooDeep,
   createEndpoint,
   linkBinding,
   describeProtection,
@@ -8948,9 +8797,6 @@ export {
   ALERT_CODES,
   FAILURE_ALERTS,
   sessionFailure,
-  encodeBase64url,
-  decodeBase64url,
-  concatBytes,
   sealBytes,
   frameFields,
   deriveBytes,

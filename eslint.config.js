@@ -14,4 +14,9 @@ module.exports = [
       },
     },
   },
+  {
+    // The builder writes all names imported from a package on one line
+    files: ['metacom.mjs'],
+    rules: { 'max-len': 'off' },
+  },
 ];

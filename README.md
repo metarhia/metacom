@@ -1055,7 +1055,8 @@ metacom.protection.endpoint;
   signature against `publicKey`; a hook that throws or signs anything else
   fails the handshake. A function as `identity` is asked again at every
   handshake; on a responder, one that returns `null` fails the handshake
-  with `EHANDSHAKE`. A `credential` is JSON of at most 64 KiB shown to the peer.
+  with `EHANDSHAKE`. A `credential` is JSON of at most 64 KiB and
+  1000 nested levels shown to the peer.
 - `await server.prepare()` checks the responder's key pair and requires
   an extractable public key. It samples an identity function once at startup
   and leaves custom signing hooks for the actual handshake. Repeated calls
