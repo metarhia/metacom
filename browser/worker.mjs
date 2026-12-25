@@ -1,9 +1,15 @@
 import { MetacomProxy } from './metacom.mjs';
+import { hostFingerprint } from './keys.mjs';
 
 const proxy = new MetacomProxy({
   url: 'logical-peer',
   transport: 'rtc-bridge',
   reconnectTimeout: 100,
+  protection: {
+    session: 'required',
+    trusted: [hostFingerprint],
+    protect: ['secure'],
+  },
   bridge: {
     peerId: 'host',
     authorize: (client) =>

@@ -18,6 +18,14 @@ by the execution environment.
 Coverage includes separate tabs and windows, both offer roles, concurrent peers,
 large JSON fragmentation, RPC success/errors, events, byte-identical streams,
 and a real service worker using an explicitly authorized owner-tab bridge.
+Endpoint sessions are established by a page with a Metacom server in the
+harness over WebSocket, and by the service worker through the owner bridge with
+the host page, whose key the harness generates and serves as `/keys.mjs`; the
+worker requires that session through every lifecycle check. Sealed traffic is
+checked with methods registered with `protect: true`: a sealed call, a protected
+upload and a protected download from the page over WebSocket, from a tab of a
+second service worker at `/ws/` whose upstream is the harness server over
+WebSocket, and from a tab of the RTC bridge worker.
 Lifecycle checks terminate the application's worker through DevTools, replace
 its controller, close the owner, and attach a fresh owner connection.
 
@@ -30,8 +38,8 @@ reopening the relay link, then verifies that clearing both slots stops the
 packets while the upstream link keeps delivering media. The Chrome launcher
 allows autoplay and mutes the browser's audio output.
 
-Verified on 2026-11-12 with Chrome 157.0.8103.50 on Linux. The successful report
-is `.log/2026-11-12-node-20.raw` (ten tests, zero failures, including the runnable
-examples and explicit-origin popup signaling adapter). Firefox, Safari,
+Verified on 2026-12-11 with Chrome 157.0.8103.78 on Linux. The successful report
+is `.log/2026-12-11-node-05.raw` (eleven tests, zero failures, including the
+runnable examples and explicit-origin popup signaling adapter). Firefox, Safari,
 and remote STUN/TURN paths were not tested by this harness; the local tests use
 host ICE candidates and no external signaling or ICE servers.
