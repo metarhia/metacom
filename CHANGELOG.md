@@ -34,9 +34,9 @@
 - A server logs one line for a connection it closes with `1008` or `1009`.
   `Connection` of the WebSocket server has the event `refuse` for it.
 - A text message over WebRTC has at most `maxTextSize` bytes (4 MiB), and
-  `maxInitialTextSize` (256 KiB) while the link has no endpoint session. New
-  options of `Metacom`, `MetacomPeer` and `MetacomProxy`. A longer one closes the
-  link.
+  `maxInitialTextSize` (256 KiB) until the link has an endpoint session with a
+  peer key that `trusted` or `verify` accepted. New options of `Metacom`,
+  `MetacomPeer` and `MetacomProxy`. A longer one closes the link.
 - Candidates of an SDP are counted after a colon before their name too.
 - An upload that fails, such as one past its declared size, is ended by its
   error alone, without a `terminate` before it: a Metacom client learns the
@@ -54,8 +54,8 @@
 - `Listener` lets go an HTTP/2 stream that its client reset without an error
   while a part of the reply was not sent yet.
 - `Server` option `maxMessageSize` defaults to 16 MiB instead of 100 MiB, new
-  `maxInitialBinarySize` (1 MiB) limits a binary message of a client without a
-  session. `createBlobUploader` sends chunks of at most 64 KiB.
+  `maxInitialBinarySize` (1 MiB) limits a binary message of a client that is
+  not known. `createBlobUploader` sends chunks of at most 64 KiB.
 - The WebSocket heartbeat pings only a client that since the last time sent
   nothing and took no waiting output, and closes it when it stays so. Bytes of
   an unfinished frame count, and the pong has time for the output ahead of it. A
@@ -114,13 +114,32 @@
 - `context.getStream` in an unsealed call throws `EPROTECTION` for a sealed
   stream. A sealed stream replaces an unsealed one with its id.
 - `Server` options `maxTextSize` (4 MiB) and `maxInitialTextSize` (256 KiB,
-  for a client without a session) limit a WebSocket text message, and
+  for a client that is not known) limit a WebSocket text message, and
   `messageTimeout` (30 seconds) a message that has begun and neither ends nor
   brings 64 KiB more in that time, counted while the server reads.
   `maxBodySize` defaults to 4 MiB instead of 10 MiB. A WebSocket message
   over its limit is refused by its declared length.
+- A client is known, and has the larger limits, while the application holds a
+  session for it (`startSession`, `initializeSession`, `restoreSession`) or
+  while `trusted` or `verify` accepted the key of its endpoint session. A key
+  that nobody judged does not count, nor one that `verify` still works on: a
+  WebSocket is not read meanwhile, other links keep the limits of a peer
+  without a session.
 - A WebSocket whose client ended its side without a close frame is closed at
   once, not by the heartbeat.
+- A pause of a WebSocket connection holds back the messages that were read
+  together with the last one too.
+- `Server` option `maxInitialBodySize` (256 KiB) limits the body of an HTTP
+  request without the cookie of a session in the memory of the process, a
+  longer one gets `413`.
+- Option `maxInitialUnclaimedBytes` (4 MiB) of `Server`, `Metacom`,
+  `MetacomPeer`, `MetacomProxy` and `MetacomRouter` replaces
+  `maxUnclaimedBytes` while the client or the peer is not known. Each chunk of
+  an unclaimed stream counts 256 bytes besides its own.
+- `Listener` option `maxConnections` limits the open TCP connections of all its
+  ports together, one past it is closed at once. Off by default.
+- A client that does not take its HTTP reply, 1 MiB of it or all in each 16
+  times `messageTimeout` (8 minutes), is closed as a WebSocket client is.
 - `Server` seals its refusal of a sealed stream, chunk or malformed packet.
 - A call whose session ended while it waited in `proc.enter()` is answered `403`
   first and gives its place in the queue to the next call then.

@@ -413,6 +413,7 @@ async function _rtcExamples(worker: ServiceWorker, signaling: RtcSignaling) {
     maxCalls: 32,
     maxUnclaimedStreams: 4,
     maxUnclaimedBytes: 4096,
+    maxInitialUnclaimedBytes: 1024,
   });
   const remove = client.register('files', {
     copy: async ({ input, output }, context) => {

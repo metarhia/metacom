@@ -252,10 +252,10 @@ test('StreamQuota: a stream counts until claimed or finished', async () => {
   const second = new MetaReadable('bb', 'f', 10, { quota });
   assert.strictEqual(quota.streams, 2);
   assert.strictEqual(quota.accepts('c', 'f'), false);
-  // Id, name and 256 bytes for each
+  // Id, name and 256 bytes for each, and 256 bytes besides those of a chunk
   assert.strictEqual(quota.bytes, 1 + 1 + 256 + 2 + 1 + 256);
   await first.push(new Uint8Array(4));
-  assert.strictEqual(quota.bytes, 1 + 1 + 256 + 4 + 2 + 1 + 256);
+  assert.strictEqual(quota.bytes, 1 + 1 + 256 + 4 + 256 + 2 + 1 + 256);
   first.claim();
   assert.strictEqual(first.claimed, true);
   assert.strictEqual(quota.streams, 1);
@@ -270,22 +270,59 @@ test('StreamQuota: a stream counts until claimed or finished', async () => {
 
 test('StreamQuota: bytes of unclaimed streams have one bound', async () => {
   const { StreamQuota } = require('../lib/streams.js');
-  const quota = new StreamQuota({ maxUnclaimedBytes: 1000 });
+  const quota = new StreamQuota({ maxUnclaimedBytes: 2000 });
   const first = new MetaReadable('a', 'f', 2000, { quota });
   const second = new MetaReadable('b', 'f', 2000, { quota });
   await first.push(new Uint8Array(400));
-  await assert.rejects(second.push(new Uint8Array(300)), {
+  await assert.rejects(second.push(new Uint8Array(600)), {
     message: 'Stream overflow occurred',
   });
   await second.push(new Uint8Array(30));
   await first.push(new Uint8Array(30));
-  assert.strictEqual(quota.bytes, 2 * 258 + 460);
+  assert.strictEqual(quota.bytes, 2 * 258 + 460 + 3 * 256);
   assert.strictEqual(quota.accepts('c', 'f'), false, 'it would not fit');
   first.claim();
-  assert.strictEqual(quota.bytes, 258 + 30);
-  assert.strictEqual(quota.accepts('c', 'x'.repeat(455)), true);
-  assert.strictEqual(quota.accepts('c', 'x'.repeat(456)), false);
-  assert.strictEqual(quota.accepts('c', '\u044f'.repeat(228)), false, 'UTF-8');
+  assert.strictEqual(quota.bytes, 258 + 30 + 256);
+  assert.strictEqual(quota.accepts('c', 'x'.repeat(1199)), true);
+  assert.strictEqual(quota.accepts('c', 'x'.repeat(1200)), false);
+  assert.strictEqual(quota.accepts('c', '\u044f'.repeat(600)), false, 'UTF-8');
+});
+
+test('StreamQuota: empty chunks are bounded too', async () => {
+  const { StreamQuota } = require('../lib/streams.js');
+  const quota = new StreamQuota({ maxUnclaimedBytes: 258 + 2 * 256 });
+  const stream = new MetaReadable('a', 'f', 1, { quota });
+  await stream.push(new Uint8Array(0));
+  await stream.push(new Uint8Array(0));
+  await assert.rejects(stream.push(new Uint8Array(0)), {
+    message: 'Stream overflow occurred',
+  });
+});
+
+test('StreamQuota: a peer that is not known has fewer bytes', async () => {
+  const { StreamQuota } = require('../lib/streams.js');
+  const MIB = 1024 * 1024;
+  let isKnown = false;
+  const create = (options) => new StreamQuota(options, () => isKnown);
+  const quota = create();
+  assert.strictEqual(quota.maxBytes, 4 * MIB);
+  const own = create({ maxInitialUnclaimedBytes: 1000 });
+  const stream = new MetaReadable('a', 'f', 2000, { quota: own });
+  const push = () => stream.push(new Uint8Array(800));
+  await assert.rejects(push(), { message: 'Stream overflow occurred' });
+  assert.strictEqual(own.accepts('b', 'x'.repeat(800)), false);
+  // Never more than a known one
+  const small = create({ maxUnclaimedBytes: 500 });
+  assert.strictEqual(small.maxBytes, 500);
+  isKnown = true;
+  assert.strictEqual(quota.maxBytes, 64 * MIB);
+  assert.strictEqual(own.accepts('b', 'x'.repeat(800)), true);
+  await push();
+  for (const maxInitialUnclaimedBytes of [0, -1, 1.5, '4096', null, NaN]) {
+    const options = { maxInitialUnclaimedBytes };
+    const error = { name: 'TypeError', message: /maxInitialUnclaimedBytes/ };
+    assert.throws(() => create(options), error);
+  }
 });
 
 test('StreamQuota: an unclaimed chunk holds only its bytes', async () => {

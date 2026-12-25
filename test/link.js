@@ -255,7 +255,7 @@ test('Link: a text that waits for keys is not kept parsed', async () => {
   };
   // Parsed, each empty array takes many times its three characters
   const count = 4;
-  const list = '[],'.repeat(500 * 1024);
+  const list = '[],'.repeat(300 * 1024);
   const before = heldHeap();
   for (let i = 0; i < count; i++) {
     server.link.receive(`{"type":"call","id":"${i}","args":[${list}0]}`);

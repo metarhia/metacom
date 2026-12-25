@@ -13,8 +13,8 @@ const SESSION_REQUIRED = {
 };
 const TEXT_ENCODER = new TextEncoder();
 // A text message is parsed whole while nothing else runs, so it has less
-// room than a binary chunk. Both have less again while their peer has no
-// session
+// room than a binary chunk. Both have less again while their peer is not
+// known
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 const MAX_INITIAL_TEXT_BYTES = 256 * 1024;
 const MAX_INITIAL_BINARY_BYTES = 1024 * 1024;
@@ -71,6 +71,13 @@ const ownBytes = (data) => {
   if (!isBytes) return data;
   const isSmall = data.byteLength * 2 < data.buffer.byteLength;
   return isSmall ? Uint8Array.prototype.slice.call(data) : data;
+};
+
+// A limit among options: an integer above zero, absent for the default
+const readLimit = (options, name, fallback) => {
+  const { [name]: value = fallback } = options;
+  if (value === fallback || isIntegerInRange(value, 1)) return value;
+  throw new TypeError(`Invalid ${name}: ${value}`);
 };
 
 const isId = (value) => typeof value === 'string' && value !== '';
@@ -252,10 +259,10 @@ class MessageLimits {
     if (maxInitialBinarySize) this.#initialBinary = maxInitialBinarySize;
   }
 
-  // In a session the transport alone limits binary
-  bytes(isBinary, hasSession) {
-    if (isBinary) return hasSession ? Infinity : this.#initialBinary;
-    return hasSession ? this.#text : Math.min(this.#initialText, this.#text);
+  // The transport alone limits binary of a known peer
+  bytes(isBinary, isKnown) {
+    if (isBinary) return isKnown ? Infinity : this.#initialBinary;
+    return isKnown ? this.#text : Math.min(this.#initialText, this.#text);
   }
 }
 
@@ -1980,7 +1987,8 @@ class RecordLayer {
 // initiator sends nothing while the responder answers, and a responder
 // little while the initiator confirms. Once its confirm arrives the
 // initiator has keys and sends whatever the application writes, so the
-// responder completes under the limits of a session
+// responder completes under the limits of a session, but for a key that
+// trusted or verify still judges
 const PRE_SESSION_PACKETS = 1024;
 const PRE_SESSION_BYTES = 4 * 1024 * 1024;
 // Once the peer can be established: bytes waiting for delivery, each item
@@ -2035,6 +2043,10 @@ const createQueued = (data, seal, options = {}) => {
   const size = sizeOf(data) + QUEUED_OVERHEAD_BYTES;
   return { data, text, size, seal, fail, sealing: null, id };
 };
+
+// The key of the peer was accepted by the policy; one that came without a
+// key, or to a responder that judges none, only made keys of its own
+const isAccepted = ({ peer }) => peer?.verified === true;
 
 // Whoever queued the packet learns that it will not be written
 const refuseEntry = (entry, error) => {
@@ -2191,11 +2203,24 @@ class ProtectedLink {
     return this.#policy;
   }
 
-  // The peer has shown its keys: what it writes from now on is under the
-  // limits of a session, also while its confirm is still being checked
-  get keyed() {
+  // The confirm of the peer came and its key is not accepted yet. verify may
+  // take long and any peer can make a key, so nothing more is read meanwhile
+  // where the transport can stop, and little is kept where it can not
+  get #isJudging() {
+    return this.#peerReady && !this.#records && canJudge(this.#policy);
+  }
+
+  // The peer has keys and sends whatever its application writes. It tells how
+  // much may wait here, not whom to trust, see known
+  get #keyed() {
+    if (this.#isJudging) return false;
     const isEstablished = this.#state === 'established';
     return this.#peerReady || isEstablished || this.#records !== null;
+  }
+
+  // The key of the peer was accepted through trusted or verify
+  get known() {
+    return this.#records !== null && isAccepted(this.#session.result);
   }
 
   // Values of the endpoint state for a description of the connection
@@ -2943,7 +2968,7 @@ class ProtectedLink {
     if (isIdle && isDirect) return void this.#handle(data);
     const item = createInbound(data);
     if (!this.#admit(item)) {
-      const subject = this.keyed ? 'delivery' : 'the endpoint session';
+      const subject = this.#keyed ? 'delivery' : 'the endpoint session';
       return void this.#overflow(`Too much waits for ${subject}`);
     }
     this.#waiting.push(item);
@@ -2978,7 +3003,8 @@ class ProtectedLink {
     this.#backlogged = isOver(this.#backlogged, waiting, PAUSE_BYTES);
     this.#unsent = isOver(wasUnsent, unsent, this.#maxUnsentBytes);
     if (this.#unsent !== wasUnsent) this.#watchUnsent();
-    const isPaused = this.#backlogged || this.#unsent || this.#throttled;
+    const isFull = this.#backlogged || this.#unsent;
+    const isPaused = isFull || this.#throttled || this.#isJudging;
     if (isPaused === this.#paused) return;
     this.#paused = isPaused;
     if (isPaused) this.#channel.pause?.();
@@ -3030,7 +3056,7 @@ class ProtectedLink {
   #admit(item) {
     const count = this.#waiting.length + 1;
     const bytes = this.#waiting.bytes + item.size;
-    if (this.keyed) {
+    if (this.#keyed) {
       const charged = bytes + count * INBOUND_OVERHEAD_BYTES;
       if (charged > MAX_WAITING_BYTES) return false;
     } else if (count > PRE_SESSION_PACKETS || bytes > PRE_SESSION_BYTES) {
@@ -3389,6 +3415,7 @@ class ProtectedLink {
     const endpointSession = this.#current;
     this.#expected = '';
     this.#peerReady = true;
+    this.#flow();
     this.#step(endpointSession, async () => {
       await endpointSession.complete(packet);
       if (!this.#isCurrent(endpointSession)) return;
@@ -5358,7 +5385,9 @@ const MAX_PENDING_PUSHES = 1000;
 const MAX_BUFFERED_STREAM_BYTES = 64 * 1024 * 1024;
 const MAX_UNCLAIMED_STREAMS = 4096;
 const MAX_UNCLAIMED_BYTES = 64 * 1024 * 1024;
-// An unclaimed stream counts its id and name and this besides its chunks
+const MAX_INITIAL_UNCLAIMED_BYTES = 4 * 1024 * 1024;
+// An unclaimed stream counts its id and name and this, and so does each of
+// its chunks besides its bytes: tiny and empty ones cost more
 const UNCLAIMED_OVERHEAD_BYTES = 256;
 const PLAIN_ARRIVAL = Object.freeze({ sealed: false });
 
@@ -5369,18 +5398,31 @@ const isStreamMeta = (name, size) =>
 const metaBytes = (id, name) =>
   textBytes(id) + textBytes(name) + UNCLAIMED_OVERHEAD_BYTES;
 
+const readInitialUnclaimed = (options) =>
+  readLimit(options, 'maxInitialUnclaimedBytes', MAX_INITIAL_UNCLAIMED_BYTES);
+
 // Inbound streams of one peer that no handler claimed yet share these
-// bounds: how many of them may be open and how many bytes they hold
+// bounds: how many of them may be open and how many bytes they hold, fewer
+// while the peer is not known
 class StreamQuota {
   streams = 0;
   bytes = 0;
   maxStreams = MAX_UNCLAIMED_STREAMS;
-  maxBytes = MAX_UNCLAIMED_BYTES;
+  #maxBytes = MAX_UNCLAIMED_BYTES;
+  #maxInitialBytes = 0;
+  #isKnown = null;
 
-  constructor(options = {}) {
+  constructor(options = {}, isKnown = () => true) {
     const { maxUnclaimedStreams, maxUnclaimedBytes } = options;
     if (maxUnclaimedStreams) this.maxStreams = maxUnclaimedStreams;
-    if (maxUnclaimedBytes) this.maxBytes = maxUnclaimedBytes;
+    if (maxUnclaimedBytes) this.#maxBytes = maxUnclaimedBytes;
+    this.#maxInitialBytes = readInitialUnclaimed(options);
+    this.#isKnown = isKnown;
+  }
+
+  get maxBytes() {
+    if (this.#isKnown()) return this.#maxBytes;
+    return Math.min(this.#maxInitialBytes, this.#maxBytes);
   }
 
   // A new stream that does not fit is refused with 429
@@ -5484,7 +5526,8 @@ class MetaReadable extends Emitter {
     const buffered = this.#buffered + bytes;
     const quota = this.#quota;
     const isFull = this.#pending.length >= MAX_PENDING_PUSHES;
-    const isOverQuota = quota !== null && quota.bytes + bytes > quota.maxBytes;
+    const charge = bytes + UNCLAIMED_OVERHEAD_BYTES;
+    const isOverQuota = quota !== null && quota.bytes + charge > quota.maxBytes;
     if (isFull || isOverQuota || buffered > MAX_BUFFERED_STREAM_BYTES) {
       throw new Error('Stream overflow occurred');
     }
@@ -5492,8 +5535,8 @@ class MetaReadable extends Emitter {
     this.#received += bytes;
     if (quota) {
       this.#clearTimer();
-      this.#charged += bytes;
-      quota.bytes += bytes;
+      this.#charged += charge;
+      quota.bytes += charge;
     }
     const chunk = quota ? ownBytes(data) : data;
     if (this.queue.length <= this.highWaterMark) return this.#enqueue(chunk);
@@ -6160,6 +6203,7 @@ class Metacom extends Emitter {
   #port = null;
   #host = false;
   #quota = null;
+  #limits = null;
   #options = {};
   #protection = null;
   #link = null;
@@ -6196,9 +6240,14 @@ class Metacom extends Emitter {
       if (host && options.reconnectTimeout === 0) this.#reconnectTimeout = 0;
       this.#router = host ?? new LocalRouter(this);
     }
-    this.#quota = new StreamQuota(options);
+    this.#limits = new MessageLimits(options);
+    // A server is the choice of the application, another end that a transport
+    // measures is a peer, as a client is to a server
+    const isPeer = typeof transport.limitMessages === 'function';
+    const isKnown = () => !isPeer || this.#link.known;
+    this.#quota = new StreamQuota(options, isKnown);
     this.#link = this.#createLink(options.protection);
-    this.#limitTexts();
+    transport.limitMessages?.((isBinary) => this.#textLimit(isBinary));
     this.#protection = describeProtection(transport.hops());
     this.#bindTransport();
   }
@@ -6238,11 +6287,8 @@ class Metacom extends Emitter {
 
   // A peer over WebRTC writes what it likes, as a client of a server does.
   // Binary is not parsed, the channel alone limits it
-  #limitTexts() {
-    const limits = new MessageLimits(this.#options);
-    this.#transport.limitMessages?.((isBinary) =>
-      isBinary ? Infinity : limits.bytes(false, this.#link.keyed),
-    );
+  #textLimit(isBinary) {
+    return isBinary ? Infinity : this.#limits.bytes(false, this.#link.known);
   }
 
   // Shared transport, like tab connection to worker, gets one Metacom
@@ -7305,10 +7351,15 @@ class MetacomRouter extends Emitter {
     super();
     const { callTimeout, sweepInterval } = options;
     const { maxUnclaimedStreams, maxUnclaimedBytes } = options;
+    const maxInitialUnclaimedBytes = readInitialUnclaimed(options);
     this.#callTimeout = readPeriod(callTimeout, CALL_TIMEOUT_MS);
     if (options.maxCalls) this.#maxCalls = options.maxCalls;
     this.#sweepInterval = readPeriod(sweepInterval, SWEEP_INTERVAL_MS);
-    this.#unclaimed = { maxUnclaimedStreams, maxUnclaimedBytes };
+    this.#unclaimed = {
+      maxUnclaimedStreams,
+      maxUnclaimedBytes,
+      maxInitialUnclaimedBytes,
+    };
     this.#localStreams = options.localStreams ?? false;
     this.#localIntrospection = options.localIntrospection ?? false;
     this.#forwards = options.forwards ?? null;
@@ -7504,7 +7555,7 @@ class MetacomRouter extends Emitter {
       callTimeout,
       units: new Set(),
       listeners,
-      quota: new StreamQuota(this.#unclaimed),
+      quota: new StreamQuota(this.#unclaimed, () => this.#isKnown(port)),
     });
     if (id) this.#peers.set(id, port);
     port.addEventListener('message', onMessage);
@@ -7514,6 +7565,14 @@ class MetacomRouter extends Emitter {
     this.emit('connect', id);
     if (!this.#upstream || this.active || isHalted(this.#upstream)) return;
     this.open().catch((error) => this.#escalate(error));
+  }
+
+  // A tab is a part of this application, any other port is known by the key
+  // of its session
+  #isKnown(port) {
+    if (isLocalPort(port)) return true;
+    const { endpoint } = this.#ports.get(port).client.protection;
+    return endpoint.peer?.verified === true;
   }
 
   detach(id) {
@@ -8442,6 +8501,7 @@ class RtcHost extends PeerMode {
     }
     const { rtc, callTimeout, generateId, maxCalls, protection } = options;
     const { maxUnclaimedStreams, maxUnclaimedBytes } = options;
+    const maxInitialUnclaimedBytes = readInitialUnclaimed(options);
     const { maxTextSize, maxInitialTextSize } = options;
     this.#peer = peer;
     this.#rtc = rtc;
@@ -8453,6 +8513,7 @@ class RtcHost extends PeerMode {
       maxCalls,
       maxUnclaimedStreams,
       maxUnclaimedBytes,
+      maxInitialUnclaimedBytes,
       maxTextSize,
       maxInitialTextSize,
       reconnectTimeout: options.reconnectTimeout,
@@ -8764,6 +8825,7 @@ export {
   emitError,
   binaryBytes,
   ownBytes,
+  readLimit,
   isId,
   isStreamList,
   requirePublicAccess,
@@ -8776,6 +8838,7 @@ export {
   isLive,
   cancelReason,
   resetReason,
+  MAX_TIMEOUT_MS,
   isTimeout,
   parseCallOptions,
   expectCall,
@@ -8859,6 +8922,7 @@ export {
   ClientRtcBridgeTransport,
   MetacomRtcBridge,
   SEALED,
+  readInitialUnclaimed,
   StreamQuota,
   MetaReadable,
   MetaWritable,

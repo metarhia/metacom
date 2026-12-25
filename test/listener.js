@@ -1129,6 +1129,80 @@ test('HTTP/2 streams of a connection have a limit', TIMEOUT, async (t) => {
   }
 });
 
+// The server may learn later than the client that a connection closed
+const openUntil = async (open) => {
+  for (let i = 0; i < 100; i++) {
+    const opened = await open();
+    if (opened) return opened;
+    await delay(10);
+  }
+  return null;
+};
+
+test('A group of ports has a limit of connections', TIMEOUT, async (t) => {
+  const start = async (options) => {
+    const listener = new Listener({ ...options, maxConnections: 2 });
+    await listener.listen();
+    t.after(() => listener.close());
+    return listener.ports.map(({ port }) => port);
+  };
+  const open = async (port) => {
+    const socket = await connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    t.after(() => socket.destroy());
+    const state = { socket, isClosed: false };
+    socket.on('close', () => {
+      state.isClosed = true;
+    });
+    return state;
+  };
+  const server = echoServer();
+  const handlers = { 'http/1.1': server };
+  const [first, second] = await start(optionsFor({ ports: [0, 0], handlers }));
+  // One that has sent nothing yet counts too, on whichever port it came
+  const kept = [await open(first), await open(second)];
+  const refused = await open(first);
+  await until(() => refused.isClosed);
+  assert.strictEqual(kept[0].isClosed || kept[1].isClosed, false);
+  // One that closes gives its place, whoever closed it
+  kept[0].socket.destroy();
+  const answered = await openUntil(async () => {
+    const state = await open(first);
+    state.socket.write('GET / HTTP/1.1\r\nHost: a\r\n\r\n');
+    const reply = new Promise((resolve) => {
+      state.socket.once('data', () => resolve(true));
+    });
+    return Promise.race([reply, closeOf(state.socket).then(() => false)]);
+  });
+  assert.strictEqual(answered, true);
+  // A connection over TLS and one of HTTP/2 count once each
+  const h2 = (request, response) => void response.end();
+  const protocols = ['h2', 'http/1.1'];
+  const secure = tlsOptions({ protocols, handlers: { h2, ...handlers } });
+  const [port] = await start(secure);
+  const client = connectH2(t, port);
+  await once(client, 'remoteSettings');
+  const tlsSocket = await openTls(port, { ALPNProtocols: ['http/1.1'] });
+  t.after(() => tlsSocket.destroy());
+  const past = await open(port);
+  await until(() => past.isClosed);
+  tlsSocket.destroy();
+  client.close();
+  await once(client, 'close');
+  const { length } = await openUntil(async () => {
+    const opening = [1, 2].map(() => openTls(port).catch(() => null));
+    const sockets = (await Promise.all(opening)).filter(Boolean);
+    if (sockets.length === 2) return sockets;
+    for (const socket of sockets) socket.destroy();
+    return null;
+  });
+  assert.strictEqual(length, 2);
+  for (const maxConnections of [0, -1, 1.5, '100', null, NaN]) {
+    const create = () => new Listener(optionsFor({ maxConnections }));
+    assert.throws(create, { name: 'TypeError', message: /maxConnections/ });
+  }
+});
+
 test('ALPN stun.turn delivers plaintext and tls info', TIMEOUT, async () => {
   let seen = null;
   const provider = {

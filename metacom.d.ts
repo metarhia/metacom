@@ -35,16 +35,18 @@ export interface RemoteCallOptions extends CallOptions {
 }
 
 // Inbound streams of one peer that no handler claimed yet: how many are
-// open and how many bytes they hold, each its id, its name and 256 bytes
-// besides its chunks. A new one past either bound is refused with 429, a
-// chunk past maxBytes fails its stream
+// open and how many bytes they hold, each its id, its name and 256 bytes,
+// and 256 more for each chunk besides its own. A new one past either bound is
+// refused with 429, a chunk past maxBytes fails its stream
 export class StreamQuota {
   streams: number;
   bytes: number;
   maxStreams: number;
-  maxBytes: number;
-  // Defaults: 4096 streams and 64 MiB
-  constructor(options?: UnclaimedStreamOptions);
+  // The lower one of both limits while the peer is not known
+  readonly maxBytes: number;
+  // Defaults: 4096 streams, 64 MiB and 4 MiB. isKnown is asked for each use,
+  // without it the peer is known
+  constructor(options?: UnclaimedStreamOptions, isKnown?: () => boolean);
   // Whether a new stream with this id and name fits
   accepts(id: string, name: string): boolean;
 }
@@ -53,8 +55,15 @@ export class StreamQuota {
 // on a server, a server on its client, or an RTC peer on the other. A stream
 // a client expects with createReadable() does not count
 export interface UnclaimedStreamOptions {
+  // 4096 by default
   maxUnclaimedStreams?: number;
+  // 64 MiB by default
   maxUnclaimedBytes?: number;
+  // The same while the peer is not known, 4 MiB by default. A server knows a
+  // client by its application session or by an endpoint session whose client
+  // key `trusted` or `verify` accepted, an end of a WebRTC link its peer by
+  // such an endpoint session
+  maxInitialUnclaimedBytes?: number;
 }
 
 export interface ReadableOptions {
@@ -317,6 +326,12 @@ export interface TransportAttachOptions {
   maxBodySize?: number;
   maxMessageSize?: number;
   path?: string;
+  // Bytes of a body of a request without the cookie of a live session
+  maxInitialBodySize?: number;
+  // Whether a session of the application with this token is in memory
+  hasSession?: (token: string) => boolean;
+  // Time in which a message has to go on, see Options
+  messageTimeout?: number;
   verifyClient?: (info: { req: IncomingMessage }) => boolean;
   // Built from the trustedProxies option of Server, null when it is empty
   trustedProxies?: BlockList | null;
@@ -567,8 +582,9 @@ export interface MetacomOptions extends UnclaimedStreamOptions {
   // that has a network behind it. Tabs have no such limit
   maxCalls?: number;
   // Bytes of a text message a peer over WebRTC may send, 4 MiB by default,
-  // and 256 KiB while the link has no endpoint session. A longer one closes
-  // the link. Texts of a server have no such limit
+  // and 256 KiB until the link has an endpoint session whose peer key was
+  // accepted by `trusted` or `verify`. A longer one closes the link. Texts of
+  // a server have no such limit
   maxTextSize?: number;
   maxInitialTextSize?: number;
   rtc?: RtcOptions;
@@ -982,12 +998,16 @@ export interface Options extends UnclaimedStreamOptions {
   generateId?: () => string;
   // Bytes of an HTTP request body, 4 MiB by default
   maxBodySize?: number;
+  // The same for a request without the cookie of a session that is in the
+  // memory of the process, 256 KiB by default
+  maxInitialBodySize?: number;
   // Bytes of any WebSocket message, 16 MiB by default
   maxMessageSize?: number;
   // Bytes of a WebSocket text message, 4 MiB by default
   maxTextSize?: number;
-  // The same while the client has neither an application session nor an
-  // endpoint session, 256 KiB by default
+  // The same while the client is not known, 256 KiB by default: it has no
+  // application session, and no endpoint session with a client key that
+  // `trusted` or `verify` accepted
   maxInitialTextSize?: number;
   // Bytes of a binary WebSocket message of such a client, 1 MiB by default
   maxInitialBinarySize?: number;
@@ -1000,7 +1020,8 @@ export interface Options extends UnclaimedStreamOptions {
   // Milliseconds in which a WebSocket message that has begun has to end or to
   // bring 64 KiB more, 30000 by default. So a message may take the limit of
   // its size divided by 64 KiB of them: 256 for the 16 MiB of a binary one.
-  // Output that waits has to move by 1 MiB, or all of it, in each 16 of them
+  // Output that waits, a reply over HTTP too, has to move by 1 MiB, or all of
+  // it, in each 16 of them
   messageTimeout?: number;
   // Responder policy for every client
   protection?: ProtectionPolicy;
@@ -1024,6 +1045,9 @@ export interface ErrorOptions {
 export interface TransportOptions {
   headers?: Record<string, string>;
   maxBodySize?: number;
+  maxInitialBodySize?: number;
+  hasSession?: (token: string) => boolean;
+  messageTimeout?: number;
   generateId?: () => string;
   trustedProxies?: BlockList | null;
 }
@@ -1070,6 +1094,7 @@ export class Client extends Emitter {
       | 'maxUnsentBytes'
       | 'maxUnclaimedStreams'
       | 'maxUnclaimedBytes'
+      | 'maxInitialUnclaimedBytes'
     >,
   );
   error(code: number, options?: ErrorOptions): void;
@@ -1193,6 +1218,9 @@ export interface ListenerOptions {
   // Requests of one HTTP/2 connection that are not answered yet, 100 by
   // default; a client that keeps to it has the next ones wait
   maxConcurrentStreams?: number;
+  // Open TCP connections of all ports together, no limit by default. One past
+  // it is closed at once
+  maxConnections?: number;
   console?: Console;
 }
 

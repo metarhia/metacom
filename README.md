@@ -173,6 +173,26 @@ application, for example in its database.
 
 ### Limits of a connection
 
+Some limits are lower while a client is not known to the server. It is known
+while one of these holds:
+
+- It has an application session: a handler called
+  `client.startSession(token, data)`, `client.initializeSession(token, data)` or
+  `client.restoreSession(token)` for it, usually after its sign-in, and nobody
+  called `finalizeSession()` since.
+- Its endpoint session is established and `trusted` or `verify` in the
+  `protection` of the server accepted the key of the client.
+
+While `verify` works on a key the client is not known. The server does not read
+a WebSocket meanwhile, so an honest client may write a large message right
+behind its handshake: it is measured after the verdict.
+
+A key alone does not count, a client can make as many as it likes. Nor does a
+sign-in the application only remembers itself, in a field of its own or in a
+database: it has to call one of the three methods, or give a `verify`. A server
+that needs larger messages from clients it does not know raises the options
+`maxInitial...` below.
+
 - A reply waits in memory while the socket is full. Above `maxUnsentBytes`
   (16 MiB by default, counting 256 bytes for each packet besides its own) the
   server stops reading that connection, so it sends no more calls, and reads
@@ -201,9 +221,11 @@ application, for example in its database.
 - A stream that a client opened and no handler took with `getStream` is
   unclaimed. A connection holds at most `maxUnclaimedStreams` (4096) of
   them, together at most `maxUnclaimedBytes` (64 MiB), each counting its
-  id, its name and 256 bytes besides its chunks. A stream past either
-  bound is answered `429`, a chunk past the bytes fails its stream with
-  `400`. A stream may still arrive before the call that reads it.
+  id, its name and 256 bytes, and 256 for each chunk besides its own. While
+  the client is not known the bytes are at most `maxInitialUnclaimedBytes` (4
+  MiB). A stream past either bound is answered `429`, a chunk past the bytes
+  fails its stream with `400`. A stream may still arrive before the call that
+  reads it.
 - While a claimed stream has more chunks than its reader took (its
   `highWaterMark`, 32 chunks), the server stops reading the connection,
   so other calls of the connection wait as well. A stream whose reader
@@ -211,13 +233,11 @@ application, for example in its database.
   taking chunks does not, however many wait. At most 64 MiB of one stream
   waits for its reader.
 - A WebSocket text message has at most `maxTextSize` bytes (4 MiB by
-  default), and `maxInitialTextSize` (256 KiB) while the client has no
-  session: neither one the application started or restored for it nor an
-  endpoint session of its connection. A server that takes larger calls
-  without either raises `maxInitialTextSize`. A sealed call is about a
+  default), and `maxInitialTextSize` (256 KiB) while the client is not
+  known. A sealed call is about a
   third longer than its packet. A binary message, such as a chunk of a
   stream, has at most `maxMessageSize` (16 MiB), which bounds texts too, and
-  `maxInitialBinarySize` (1 MiB) while the client has no session. An
+  `maxInitialBinarySize` (1 MiB) while the client is not known. An
   uploader of `createBlobUploader` sends chunks of 64 KiB, `stream.write`
   sends what it is given as one message. A message past its limit closes the
   connection with code `1009` once its length is declared, before its payload
@@ -248,7 +268,16 @@ application, for example in its database.
   `1009`, leaves one line with the source, the code and the reason. A failed
   endpoint session leaves one with its own code instead.
 - The body of an HTTP request has at most `maxBodySize` bytes (4 MiB by
-  default), a longer one is answered `413`.
+  default), and `maxInitialBodySize` (256 KiB) unless the request has the
+  cookie of a session that is in the memory of the process, so one a WebSocket
+  client or a running call holds. A longer one is answered `413`. Nothing else
+  is known of a client before its body is read. An application whose HTTP
+  clients send longer bodies otherwise raises `maxInitialBodySize`.
+- A reply over HTTP has to move by 1 MiB, or all of it if less, in each 16
+  times `messageTimeout`, 8 minutes, like output of a WebSocket. Else its
+  connection is closed, over HTTP/2 only its stream. The time a reply waits
+  behind an earlier one of its connection does not count. A host that answers
+  requests outside `/api` limits its own replies.
 
 ### Sending replies before shutdown
 
@@ -356,6 +385,14 @@ await listener.listen();
 One HTTP/2 connection has at most `maxConcurrentStreams` (100) requests that
 are not answered yet. Browsers know the limit from the settings of the server
 and let further requests wait, one sent past it is refused.
+
+`maxConnections` limits the open TCP connections of all ports of the listener
+together, from the moment they are accepted, whatever their protocol. One past
+it is closed at once, without an answer. There is no limit by default. Set it
+to what the memory of the process allows. It does not tell clients apart: one
+address can take all the places. Limiting the connections of an address is the
+work of the proxy in front, such as `limit_conn` of nginx. Datagrams over UDP
+have no connection and are not counted.
 
 An HTTP server behind `Listener` does not listen itself. `listen()` starts
 its `headersTimeout` and `requestTimeout` checks as `server.listen()` would,
@@ -575,9 +612,14 @@ session holds traffic until established. A failed session blocks it.
 
 Each end limits active handlers per link with `maxCalls` (1024), and
 streams awaiting `getStream` with `maxUnclaimedStreams` (4096) and
-`maxUnclaimedBytes` (64 MiB). A new call or stream past its limit gets
-`429`. A cancelled handler counts until it returns. An upload that no one
-claims and that receives no chunks expires after `callTimeout`.
+`maxUnclaimedBytes` (64 MiB), or `maxInitialUnclaimedBytes` (4 MiB) until its
+peer has an endpoint session with a key that `trusted` or `verify` of this end
+accepted. A new call or stream past its limit gets `429`. While `verify` works
+on a key, at most 4 MiB and 1024 packets of the peer wait for it, more closes
+the link: WebRTC can not stop reading. A peer with `session: 'required'` sends
+nothing before the verdict. A cancelled handler counts until it returns. An
+upload that no one claims and that receives no chunks expires after
+`callTimeout`.
 
 ### Peer over a MessagePort
 
@@ -640,7 +682,8 @@ a 256 KiB buffered high-water mark. `rtc.maxMessageBytes`, `maxFragments`,
 `assemblyTimeout`, `maxQueueBytes`, and `highWaterBytes` configure those bounds.
 A message goes on while each assembly timeout brings 64 KiB of it.
 A text message, which every call, reply and event is, has less room, as on a
-server: `maxTextSize` (4 MiB) and, while the link has no endpoint session,
+server: `maxTextSize` (4 MiB) and, until the link has an endpoint session with
+a peer key that `trusted` or `verify` of this end accepted,
 `maxInitialTextSize` (256 KiB), options of `MetacomPeer`, of a WebRTC client
 and of a proxy with an RTC bridge. Each end applies its own limits to what it
 receives. A longer text closes the link before it is parsed: calls on it
@@ -808,21 +851,22 @@ metacom.on('status', ({ connected }) => {
 
 Proxy options, all optional:
 
-| Option                | Default                 | Description                     |
-| --------------------- | ----------------------- | ------------------------------- |
-| `url`                 | `ws(s)://<worker host>` | Server url, `ws` or `http`      |
-| `callTimeout`         | `7000`                  | Route lifetime for a call, ms   |
-| `reconnectTimeout`    | `2000`                  | Delay between connect attempts  |
-| `queueSize`           | `1000`                  | Calls kept while offline        |
-| `restore`             |                         | `async (server) => {}` hook     |
-| `generateId`          | `generateUUID`          | Id generator for worker calls   |
-| `sweepInterval`       | `10000`                 | Cleanup period, ms              |
-| `localStreams`        | `false`                 | Uploads may go to worker code   |
-| `localIntrospection`  | `false`                 | Local units answered locally    |
-| `forwards`            |                         | `(unit, name) => boolean`       |
-| `maxUnclaimedStreams` | `4096`                  | Untaken uploads of a tab        |
-| `maxUnclaimedBytes`   | `67108864`              | Their bytes, together           |
-| `maxCalls`            | `1024`                  | Running calls of a network port |
+| Option                     | Default                 | Description                                   |
+| -------------------------- | ----------------------- | --------------------------------------------- |
+| `url`                      | `ws(s)://<worker host>` | Server url, `ws` or `http`                    |
+| `callTimeout`              | `7000`                  | Route lifetime for a call, ms                 |
+| `reconnectTimeout`         | `2000`                  | Delay between connect attempts                |
+| `queueSize`                | `1000`                  | Calls kept while offline                      |
+| `restore`                  |                         | `async (server) => {}` hook                   |
+| `generateId`               | `generateUUID`          | Id generator for worker calls                 |
+| `sweepInterval`            | `10000`                 | Cleanup period, ms                            |
+| `localStreams`             | `false`                 | Uploads may go to worker code                 |
+| `localIntrospection`       | `false`                 | Local units answered locally                  |
+| `forwards`                 |                         | `(unit, name) => boolean`                     |
+| `maxUnclaimedStreams`      | `4096`                  | Untaken uploads of a tab                      |
+| `maxUnclaimedBytes`        | `67108864`              | Their bytes, together                         |
+| `maxInitialUnclaimedBytes` | `4194304`               | The same for a network port that is not known |
+| `maxCalls`                 | `1024`                  | Running calls of a network port               |
 
 With `localStreams` the init of an upload waits in the worker for a local
 handler that takes it with `context.getStream(id)`. Otherwise it
@@ -832,9 +876,11 @@ never searched for. An upload no one takes expires after `callTimeout`
 unless it received chunks; a taken one has no deadline. Uploads no handler
 took count against
 `maxUnclaimedStreams` and `maxUnclaimedBytes` of their tab; past them a new
-one is answered `429`. A port can not stop reading: a local reader that
+one is answered `429`. A port with a network behind it has
+`maxInitialUnclaimedBytes` (4 MiB) until it describes an endpoint session with
+an accepted key. A port can not stop reading: a local reader that
 falls 64 MiB behind fails its stream. An RTC host of `MetacomPeer` keeps
-all uploads local, with the same two options per peer.
+all uploads local, with the same three options per peer.
 
 With `forwards` a call without a local method goes to the server only when
 `forwards(unit, name)` returns `true`; any other is answered `503` at once,

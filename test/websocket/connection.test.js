@@ -344,6 +344,30 @@ test('Connection: binary has a limit of its own', () => {
   state.connection.terminate();
 });
 
+test('Connection: a pause holds what was read with a message', () => {
+  const state = createLimited({ maxBuffer: 4096 });
+  const { socket, connection, messages, errors } = state;
+  let limit = 100;
+  connection.limitMessages(() => limit);
+  connection.on('message', () => socket.emit('pause'));
+  const sizes = [10, 1000, 2000, 5000];
+  const frames = sizes.map((size) => bytesOf(Frame.text('a'.repeat(size))));
+  // The last frame is not whole yet
+  const read = Buffer.concat(frames);
+  state.receive(read.subarray(0, -1));
+  assert.deepStrictEqual(messages, [10]);
+  limit = 4096;
+  socket.emit('resume');
+  assert.deepStrictEqual(messages, [10, 1000]);
+  socket.emit('resume');
+  assert.deepStrictEqual(messages, [10, 1000, 2000]);
+  assert.deepStrictEqual(errors, []);
+  socket.emit('resume');
+  assert.deepStrictEqual(errors, ['Message too big']);
+  assert.strictEqual(state.closeCode(), CLOSE_CODES['Message too big']);
+  connection.terminate();
+});
+
 test('Connection: fragments of a text count towards its limit', () => {
   const state = createLimited({ maxBuffer: 65536 }, 1024);
   state.receive(bytesOf(Frame.text('a'.repeat(100), false)));

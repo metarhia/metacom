@@ -37,7 +37,7 @@ const startUploads = async (t, options) => {
     client.send({ type: 'call', id, method: `up/${method}`, args });
     return client.reply(id);
   };
-  return { client, call, sockets, hooks };
+  return { server, client, call, sockets, hooks };
 };
 
 test('Streams: past the count of unclaimed streams 429', async (t) => {
@@ -58,11 +58,12 @@ test('Streams: past the count of unclaimed streams 429', async (t) => {
 });
 
 test('Streams: past the bytes of unclaimed streams 429', async (t) => {
-  const options = { maxUnclaimedBytes: 1200 };
+  const options = { maxUnclaimedBytes: 1500 };
   const { client, call } = await startUploads(t, options);
   client.send(init('s1', 2000));
   client.sendBinary(chunkEncode('s1', new Uint8Array(600)));
-  // 259 for each stream besides its chunks: the third does not fit
+  // 259 for each stream and 256 for a chunk besides its bytes: the third
+  // does not fit
   client.send(init('s2', 2000));
   client.send(init('s3', 2000));
   assert.equal((await client.reply('s3')).error.code, 429);
@@ -75,6 +76,31 @@ test('Streams: past the bytes of unclaimed streams 429', async (t) => {
   assert.equal((await call('c1', 'claim', { id: 's1' })).result, 'a');
   client.send(init('s4', 2000, 'b'));
   assert.equal((await call('c2', 'claim', { id: 's4' })).result, 'b');
+});
+
+test('Streams: a client has fewer bytes until it is known', async (t) => {
+  const options = { maxInitialUnclaimedBytes: 1000 };
+  const { server, client, call } = await startUploads(t, options);
+  const enter = (args, context) => context.client.startSession('unclaimed');
+  const leave = (args, context) => context.client.finalizeSession();
+  server.register('up', { enter, leave });
+  const upload = (id) => {
+    client.send(init(id, 2000));
+    client.sendBinary(chunkEncode(id, new Uint8Array(900)));
+  };
+  const overflow = { message: 'Stream overflow occurred', code: 400 };
+  upload('s1');
+  assert.deepEqual((await client.reply('s1')).error, overflow);
+  await call('c1', 'enter');
+  upload('s2');
+  assert.equal((await call('c2', 'claim', { id: 's2' })).result, 'a');
+  await call('c3', 'leave');
+  upload('s3');
+  assert.deepEqual((await client.reply('s3')).error, overflow);
+  for (const maxInitialUnclaimedBytes of [0, '1', 1.5]) {
+    const starting = startServer(t, { maxInitialUnclaimedBytes });
+    await assert.rejects(starting, { name: 'TypeError' });
+  }
 });
 
 test('Streams: a claimed stream stops reading for a slow reader', async (t) => {

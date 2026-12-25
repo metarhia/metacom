@@ -128,26 +128,28 @@ test('Peer: a sender learns why its stream ended', async (t) => {
   assert.deepEqual(received, [message]);
 });
 
-test('Peer: a text has a limit, a lower one without a session', async (t) => {
+test('Peer: a text has a lower limit until the peer is known', async (t) => {
   const { keys, fingerprint } = await createKeys();
+  const own = await createKeys();
   const limits = { maxTextSize: 20000, maxInitialTextSize: 4000 };
-  const identity = identityOf(keys);
-  const open = async (hasSession) => {
+  const session = 'required';
+  const answering = { session, identity: identityOf(keys) };
+  const trusting = { session, trusted: [fingerprint] };
+  const proving = { ...trusting, identity: identityOf(own.keys) };
+  const open = async ([answerer, offerer]) => {
     const signaling = rtcSignals();
-    const answering = { session: 'required', identity };
-    const trusting = { session: 'required', trusted: [fingerprint] };
     const host = new MetacomPeer({
       rtc: rtcOptions(signaling, 'answerer'),
       reconnectTimeout: 60000,
       ...limits,
-      protection: hasSession ? answering : undefined,
+      protection: answerer,
     });
     const client = Metacom.create('host', {
       transport: 'webrtc',
       rtc: rtcOptions(signaling),
       reconnectTimeout: 60000,
       ...limits,
-      protection: hasSession ? trusting : undefined,
+      protection: offerer,
     });
     t.after(() => {
       client.close();
@@ -169,17 +171,23 @@ test('Peer: a text has a limit, a lower one without a session', async (t) => {
     };
     return { call, seen, client };
   };
-  for (const [hasSession, fits] of [
-    [false, 3000],
-    [true, 19000],
+  const judging = { ...answering, trusted: [own.fingerprint] };
+  // What the host accepts and what the client does: a client always judges
+  // the key of its host, a host knows only a key it judged itself
+  for (const [policies, asks, gets] of [
+    [[undefined, undefined], 3000, 3000],
+    [[answering, trusting], 3000, 19000],
+    [[answering, proving], 3000, 19000],
+    [[judging, trusting], 3000, 19000],
+    [[judging, proving], 19000, 19000],
   ]) {
-    const asked = await open(hasSession);
-    assert.equal(await asked.call(fits, fits), fits);
-    await assert.rejects(asked.call(fits + 2000), { code: 'ECONNRESET' });
-    assert.deepEqual(asked.seen, [fits], 'refused before the handler');
+    const asked = await open(policies);
+    assert.equal(await asked.call(asks, gets), gets);
+    await assert.rejects(asked.call(asks + 2000), { code: 'ECONNRESET' });
+    assert.deepEqual(asked.seen, [asks], 'refused before the handler');
     // The limit holds for both ends
-    const replied = await open(hasSession);
-    const reply = replied.call(0, fits + 2000);
+    const replied = await open(policies);
+    const reply = replied.call(0, gets + 2000);
     await assert.rejects(reply, { code: 'ECONNRESET' });
   }
 });
@@ -430,11 +438,12 @@ test('Peer: an RTC host bounds the count of unclaimed streams', async (t) => {
 });
 
 test('Peer: an RTC host bounds the bytes of unclaimed streams', async (t) => {
-  const bounds = { maxUnclaimedBytes: 1250 };
+  const bounds = { maxUnclaimedBytes: 1500 };
   const { open, refusals } = await startBounded(t, bounds);
   const first = open(2000);
   await first.write(new Uint8Array(600));
-  // Each stream counts about 300 bytes itself: the third does not fit
+  // Each stream counts about 300 bytes itself and its chunk 256: the third
+  // does not fit
   open(2000);
   const third = open(2000);
   await until(() => refusals.length === 1);
@@ -457,6 +466,119 @@ const openPeers = async (t, hostOptions = {}, clientOptions = {}) => {
   await Promise.all([host.open(), client.open()]);
   return { host, client };
 };
+
+test('Peer: a peer has fewer unclaimed bytes until it is known', async (t) => {
+  const [server, own] = await Promise.all([createKeys(), createKeys()]);
+  const limits = { maxInitialUnclaimedBytes: 1000 };
+  const answering = { session: 'required', identity: identityOf(server.keys) };
+  const trusting = { session: 'required', trusted: [server.fingerprint] };
+  const proving = { ...trusting, identity: identityOf(own.keys) };
+  const judging = { ...answering, verify: async () => true };
+  const upload = async (from, to) => {
+    const writable = from.createStream('f', 2000);
+    const failures = [];
+    writable.on('error', ({ message }) => failures.push(message));
+    writable.write(new Uint8Array(900));
+    await settle();
+    await until(() => {
+      if (failures.length > 0) return true;
+      return to.getStream(writable.id).queue.length > 0;
+    });
+    return failures.length === 0;
+  };
+  for (const [host, client, isClientKnown, isHostKnown] of [
+    [undefined, undefined, false, false],
+    [answering, proving, false, true],
+    [judging, trusting, false, true],
+    [judging, proving, true, true],
+  ]) {
+    const hosting = { ...limits, protection: host };
+    const calling = { ...limits, protection: client };
+    const peers = await openPeers(t, hosting, calling);
+    for (const peer of [peers.host, peers.client]) peer.on('error', () => {});
+    assert.equal(await upload(peers.client, peers.host), isClientKnown);
+    assert.equal(await upload(peers.host, peers.client), isHostKnown);
+  }
+  const rtc = rtcOptions(rtcSignals(), 'answerer');
+  const invalid = { rtc, maxInitialUnclaimedBytes: '1000' };
+  assert.throws(() => new MetacomPeer(invalid), TypeError);
+});
+
+// A caller whose key the host judges until the verdict is given
+const openJudged = async (t) => {
+  const [server, own] = await Promise.all([createKeys(), createKeys()]);
+  const verdict = Promise.withResolvers();
+  let isJudging = false;
+  const verify = () => {
+    isJudging = true;
+    return verdict.promise;
+  };
+  const identity = identityOf(server.keys);
+  const hosting = { identity, verify };
+  const calling = {
+    protect: ['secure'],
+    trusted: [server.fingerprint],
+    identity: identityOf(own.keys),
+  };
+  const { host, client } = await openPeers(
+    t,
+    { protection: hosting },
+    { protection: calling },
+  );
+  const errors = [];
+  host.on('error', ({ code }) => errors.push(code));
+  client.on('error', () => {});
+  let count = 0;
+  host.register('test', { size: ({ text }) => ++count && text.length });
+  await until(() => isJudging);
+  const send = (bytes) =>
+    client.call('test', 'size', { text: 'a'.repeat(bytes) }).then(
+      (size) => size === bytes,
+      ({ code }) => code,
+    );
+  return { send, verdict, errors, runs: () => count };
+};
+
+const KIB = 1024;
+
+test('Peer: a key that is judged has the limits before it', async (t) => {
+  // One text past the limit of its size, then many past that of what waits
+  for (const [count, bytes] of [
+    [1, 300 * KIB],
+    [24, 200 * KIB],
+  ]) {
+    const { send, verdict, runs } = await openJudged(t);
+    const calls = Array.from({ length: count }, () => send(bytes));
+    // The link closes before the verdict, which then changes nothing
+    const results = await Promise.all(calls);
+    assert.deepEqual(new Set(results), new Set(['ECONNRESET']));
+    verdict.resolve(true);
+    await settle();
+    assert.equal(runs(), 0);
+  }
+});
+
+test('Peer: a key refused late brings nothing', async (t) => {
+  const { send, verdict, errors, runs } = await openJudged(t);
+  const calls = Array.from({ length: 10 }, () => send(200 * KIB));
+  await delay(50);
+  verdict.resolve(false);
+  const results = await Promise.all(calls);
+  assert.deepEqual(new Set(results), new Set(['ECONNRESET']));
+  assert.deepEqual(errors, ['EUNTRUSTED']);
+  assert.equal(runs(), 0);
+});
+
+test('Peer: a key accepted late raises the limits', async (t) => {
+  const { send, verdict, errors } = await openJudged(t);
+  const early = Array.from({ length: 10 }, () => send(200 * KIB));
+  await delay(50);
+  verdict.resolve(true);
+  assert.deepEqual(new Set(await Promise.all(early)), new Set([true]));
+  const late = Array.from({ length: 8 }, () => send(1024 * KIB));
+  assert.deepEqual(new Set(await Promise.all(late)), new Set([true]));
+  assert.deepEqual(errors, []);
+});
 
 test('Peer: simultaneous RTC calls with the same id', async (t) => {
   const options = { generateId: () => 'same' };
@@ -608,7 +730,7 @@ test('Peer: RTC client bounds unclaimed streams and bytes', async (t) => {
   first.write(new Uint8Array(600));
   first.end();
   assert.equal(await reading, 600);
-  const overhead = 256 + second.id.length + second.name.length;
+  const overhead = 2 * 256 + second.id.length + second.name.length;
   second.write(new Uint8Array(limits.maxUnclaimedBytes - overhead));
   assert.equal((await open().toPromise('error')).code, 429);
   second.terminate();

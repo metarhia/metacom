@@ -6,7 +6,7 @@ const { setImmediate: settle } = require('node:timers/promises');
 const { MetacomRouter, Metacom, ClientTransport } = require('../metacom.js');
 const { RtcTarget, localHops } = require('./helpers/rtc.js');
 const { chunkEncode } = require('../lib/chunks-browser.js');
-const { webrtcHop } = require('../lib/protection.js');
+const { webrtcHop, createEndpoint } = require('../lib/protection.js');
 const { startServer } = require('./helpers/server.js');
 const { until } = require('./helpers/until.js');
 
@@ -477,6 +477,39 @@ test('Router: unclaimed streams of a port are bounded', async (t) => {
   init('s5');
   assert.equal((await reply('s5')).error.code, 429);
   assert.equal(replies.has('s4'), false);
+});
+
+test('Router: a port that is not known has fewer bytes', async (t) => {
+  const options = { localStreams: true, maxInitialUnclaimedBytes: 1000 };
+  const router = new MetacomRouter(options);
+  t.after(() => router.close());
+  const upload = (port, id) => {
+    const init = { type: 'stream', id, name: 'f', size: 2000 };
+    router.receive(port, JSON.stringify(init));
+    router.receive(port, chunkEncode(id, new Uint8Array(900)));
+  };
+  const attach = (id, fields) => {
+    const port = Object.assign(new RouterPort(), fields);
+    router.attach(port, { id });
+    return port;
+  };
+  const hops = () => [webrtcHop('peer')];
+  const keyed = (verified) => () => {
+    const peer = { fingerprint: 'f', algorithm: 'Ed25519', verified };
+    return createEndpoint({ state: 'established', peer });
+  };
+  const known = attach('known', { hops, endpoint: keyed(true) });
+  upload(known, 's1');
+  const tab = attach('tab', { hops: localHops });
+  upload(tab, 's2');
+  const anonymous = attach('anonymous', { hops, endpoint: keyed(false) });
+  upload(anonymous, 's3');
+  await until(() => anonymous.packets.length > 0);
+  assert.deepEqual(known.packets.concat(tab.packets), []);
+  const { id, error } = JSON.parse(anonymous.packets[0]);
+  assert.deepEqual([id, error.code], ['s3', 400]);
+  const invalid = () => new MetacomRouter({ maxInitialUnclaimedBytes: 0 });
+  assert.throws(invalid, TypeError);
 });
 
 const relayedTo = (t, upstream) => {
