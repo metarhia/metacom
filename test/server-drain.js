@@ -107,7 +107,7 @@ test('drain flushes an HTTP reply after a handler deadline', async (t) => {
   assert.equal(await server.drain(), true);
   await listener.close();
   const reply = await response;
-  assert.equal(reply.status, 408);
+  assert.equal(reply.status, 504);
   assert.equal((await reply.json()).error.code, 408);
 });
 

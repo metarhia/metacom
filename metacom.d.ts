@@ -17,6 +17,13 @@ export class MetacomError extends Error {
   constructor(options: { message: string; code: number | string });
 }
 
+// Whether the code, one of text such as 'ETIMEOUT' or 'EPROTECTION', and the
+// message of an error are ones Metacom writes itself: the message can be shown
+// to a client. True also for such an error of another thread or server, if it
+// kept its code: a server answers a thrown 'ETIMEOUT' with the code 408.
+// MetacomError does not tell: a reply with any message makes one
+export function isMetacomError(error: unknown): boolean;
+
 // Options of a call: `api[unit][name](args, options)` and `peer.call`.
 // `timeout` (ms, integer 0..2147483647, else TypeError) defaults to
 // `callTimeout`; `0` starts no timer and needs a `signal`, so a call without
@@ -362,7 +369,6 @@ export class ClientTransport extends Emitter {
   // Optional: bytes a received message may have, asked for each
   limitMessages?(limit: (isBinary: boolean) => number): void;
   cancel(id: string): void;
-  announce(id: string): void;
   online(): void;
   offline(): void;
   // Links from this side outward. A transport that does not override it is
@@ -371,6 +377,9 @@ export class ClientTransport extends Emitter {
   hops(): ProtectionHop[];
   // False for one exchange per request, like HTTP: it carries no session
   duplex: boolean;
+  // True when a router at the other end has to be told of each readable
+  // the client expects, by the packet `metacom:stream`; false by default
+  announces: boolean;
   // Endpoint a session is meant for: the URL origin or 'rtc:<peerId>'
   audience(): string;
   // Endpoint state when another context negotiates for this connection
@@ -621,13 +630,15 @@ export interface MetacomProxyOptions extends MetacomOptions {
 
 export interface RouterClient extends Emitter {
   readonly id: string;
+  // True once the port is detached, before signals of its calls abort
+  readonly closed: boolean;
   // The port of this client: local for a MessagePort (a tab), the RTC link
   // for an RTC peer, unknown for any other port
   readonly protection: Protection;
   emit(name: EventName, data?: unknown): Promise<void>;
   // `sealed` as for Client of Server
   getStream(id: string, sealed?: boolean): MetaReadable;
-  // A protected stream goes sealed or to a local port, else EPROTECTION
+  // A protected stream needs a local port, else EPROTECTION
   createStream(
     name: string,
     size: number,
@@ -1072,6 +1083,10 @@ export class Client extends Emitter {
   // address it forwarded. connection.remoteAddress stays the TCP peer
   source: string;
   readonly connection: WebSocketPeerInfo | null;
+  // True from the moment the connection is closed, before the event 'close':
+  // who keeps something for the client until 'close' refuses it then. An HTTP
+  // client is closed once its reply is sent
+  readonly closed: boolean;
   // Facts about the link of this client, fixed for the connection
   readonly protection: Protection;
   // 32 bytes both ends of the established endpoint session derive for an
@@ -1143,8 +1158,8 @@ export class Client extends Emitter {
     id?: string,
     options?: StreamProtection,
   ): MetaWritable;
-  // A session stays in memory while a client holds it. False after the
-  // client disconnected
+  // A session stays in memory while a client holds it. False once the
+  // client is closed
   initializeSession(token: string, data?: object): boolean;
   // Ends the session for every client that holds it: their next calls have
   // none and nobody restores it

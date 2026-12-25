@@ -6,7 +6,7 @@ const { once } = require('node:events');
 const { MessageChannel } = require('node:worker_threads');
 
 const { MetacomRouter } = require('../lib/router.js');
-const { webrtcHop } = require('../lib/protection.js');
+const { webrtcHop, portHop } = require('../lib/protection.js');
 const { chunkEncode } = require('../lib/chunks-node.js');
 const { RtcTarget } = require('./helpers/rtc.js');
 const { until } = require('./helpers/until.js');
@@ -43,6 +43,7 @@ const links = (protection) => protection.hops.map((hop) => hop.link);
 test('Router protection: a port that is not known is unknown', async (t) => {
   const router = createRouter(t);
   const port = new BarePort();
+  port.description = 'a name of the application';
   router.attach(port, { id: 'tab' });
   router.receive(port, JSON.stringify(call));
   await until(() => port.packets.length > 0);
@@ -91,7 +92,7 @@ test('Router protection: a port that describes itself is read', async (t) => {
 
 const isError = ({ error }) => error !== undefined;
 
-// Port of a peer with an endpoint session, its uploads stay in the worker
+// Port that marks what arrived sealed, its uploads stay in the worker
 const attachSealed = (t) => {
   const router = new MetacomRouter({ localStreams: true });
   t.after(() => router.close());
@@ -102,7 +103,6 @@ const attachSealed = (t) => {
   router.register('files', { read });
   const port = new BarePort();
   port.hops = () => [webrtcHop('peer')];
-  port.protect = (data) => port.packets.push(data);
   router.attach(port, { id: 'peer' });
   const send = (packet, sealed) =>
     router.receive(port, JSON.stringify(packet), sealed);
@@ -166,6 +166,26 @@ test('Router protection: an ended plain upload is replaced', async (t) => {
   assert.equal((await reply('sealed')).result, 'abc');
   const ids = port.packets.map((data) => JSON.parse(data).id);
   assert.deepEqual(ids, ['sealed'], 'nothing under the id of the upload');
+});
+
+test('Router protection: a protected stream needs a local port', (t) => {
+  const router = createRouter(t);
+  const port = new BarePort();
+  const hops = [webrtcHop('peer')];
+  port.hops = () => hops;
+  // No method of a port makes the router seal through it
+  port.protect = (data) => port.packets.push(data);
+  port.protects = () => true;
+  router.attach(port, { id: 'peer' });
+  const create = (id, protect) =>
+    router.createStream(port, 'x', 3, id, { protect });
+  assert.throws(() => create('s', true), { code: 'EPROTECTION' });
+  assert.deepEqual(port.packets, []);
+  create('s', false).write(Buffer.from('abc'));
+  assert.equal(port.packets.length, 2);
+  hops[0] = portHop();
+  create('local', true).write(Buffer.from('abc'));
+  assert.equal(port.packets.length, 4);
 });
 
 const openPeer = (router, id) => {

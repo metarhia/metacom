@@ -10,6 +10,7 @@ const { MessageChannel, Worker } = require('node:worker_threads');
 const { DomainError } = require('metautil');
 const { watcher } = require('./helpers/watcher.js');
 const { MetacomPeer } = require('../lib/peer.js');
+const { MetacomError, isMetacomError } = require('../lib/utils.js');
 
 const createPair = (options = {}) => {
   const { port1, port2 } = new MessageChannel();
@@ -280,6 +281,32 @@ test('Port: call options are validated', async () => {
   const controller = new AbortController();
   const options = { timeout: 0, signal: controller.signal };
   assert.equal(await left.call('a', 'b', 0, options), 1);
+  await left.close();
+  await right.close();
+});
+
+test('Port: an error of Metacom is told from others', async () => {
+  const { left, right } = await openPair();
+  const fail = async ({ message, code }) => {
+    throw Object.assign(new Error(message), { code });
+  };
+  const nested = () => right.call('slow', 'run', 0, { timeout: 5 });
+  right.register('a', { fail, nested });
+  left.register('slow', { run: () => wait(50) });
+  const reject = async (method, args) => {
+    let failure = null;
+    await left.call('a', method, args).catch((error) => {
+      failure = error;
+    });
+    return failure;
+  };
+  const relayed = await reject('nested');
+  assert.equal(relayed.code, 'ETIMEOUT');
+  assert.equal(isMetacomError(relayed), true, 'made in another thread');
+  const message = 'connect ETIMEOUT 10.0.0.1:5432';
+  const foreign = await reject('fail', { message, code: 'ETIMEOUT' });
+  assert.ok(foreign instanceof MetacomError);
+  assert.equal(isMetacomError(foreign), false);
   await left.close();
   await right.close();
 });

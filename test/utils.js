@@ -6,7 +6,7 @@ const { Emitter } = require('metautil');
 const metacom = require('../metacom.js');
 
 const { parseMethod, isStreamMeta, emitError, encodeEvent } = metacom;
-const { retireRtcGeneration } = metacom;
+const { retireRtcGeneration, isMetacomError } = metacom;
 
 test('parseMethod: unit, version, and name', () => {
   assert.deepEqual(parseMethod('chat/send'), {
@@ -148,4 +148,42 @@ test('SizedFifo: bytes follow every change of the queue', () => {
   queue.shift();
   assert.equal(queue.shift(), null);
   assert.equal(queue.bytes, 0);
+});
+
+test('isMetacomError: code and text are of Metacom', () => {
+  const own = [
+    ['ETIMEOUT', 'Request timeout'],
+    ['ETIMEDOUT', 'Bind timed out'],
+    ['EPROTECTION', 'Endpoint session unavailable'],
+    ['EPROTECTION', 'Endpoint session required'],
+    ['EPROTECTION', 'Unsealed packet dropped'],
+    ['EUNTRUSTED', 'Endpoint key not accepted'],
+    ['EHANDSHAKE', 'Endpoint handshake failed'],
+    ['ERECORD', 'Endpoint record failed'],
+    ['EUNENCRYPTED', 'Unencrypted connection refused'],
+    ['ELIMIT', 'Record limit reached'],
+    ['ECANCELED', 'Call canceled'],
+    ['ECONNRESET', 'Connection closed'],
+    ['ECONNRESET', 'Peer disconnected'],
+    ['ECONNRESET', 'Link closed'],
+  ];
+  for (const entry of own) {
+    const [code, message] = entry;
+    const error = new metacom.MetacomError({ message, code });
+    assert.equal(isMetacomError(error), true, message);
+  }
+  const foreign = [
+    ['ETIMEOUT', 'connect ETIMEOUT 10.0.0.1:5432'],
+    ['EPROTECTION', 'Request timeout'],
+    [undefined, 'Request timeout'],
+    [408, 'Request timeout'],
+    [Symbol('code'), 'Request timeout'],
+  ];
+  for (const entry of foreign) {
+    const [code, message] = entry;
+    const error = new metacom.MetacomError({ message, code });
+    assert.equal(isMetacomError(error), false, message);
+  }
+  const values = [null, undefined, 'ETIMEOUT', 1, {}, new Error('any')];
+  for (const value of values) assert.equal(isMetacomError(value), false);
 });

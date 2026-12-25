@@ -23,7 +23,7 @@ const streams = require('./lib/streams.js');
 const { StreamQuota, MetaReadable, MetaWritable, isStreamMeta } = streams;
 const utils = require('./lib/utils.js');
 const { startInterval, parseMethod, encodeEvent, emitError } = utils;
-const { MetacomError } = utils;
+const { MetacomError, isMetacomError } = utils;
 const { chunkEncode, chunkDecode } = require('./lib/chunks-node.js');
 const ws = require('./lib/websocket/ws.js');
 
@@ -35,6 +35,7 @@ module.exports = {
   ClientRtcBridgeTransport,
   MetacomRtcBridge,
   MetacomError,
+  isMetacomError,
   Server,
   Listener,
   matchDomain,

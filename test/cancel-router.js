@@ -55,6 +55,31 @@ const createRouter = async (t, options = {}) => {
 
 const tick = () => timers.setTimeout(20);
 
+test('Router: a client tells that its port is detached', async (t) => {
+  const { router, attach } = await createRouter(t);
+  const clients = [];
+  const seen = [];
+  const run = (args, { client, signal }) => {
+    clients.push(client);
+    signal.addEventListener('abort', () => void seen.push(client.closed));
+    return new Promise(() => {});
+  };
+  router.register('unit', { run });
+  const port = attach('tab');
+  port.call(router, '1', 'unit/run');
+  await until(() => clients.length === 1);
+  const [client] = clients;
+  assert.equal(client.closed, false);
+  client.on('close', () => void seen.push(client.closed));
+  router.detach('tab');
+  assert.deepEqual(seen, [true, true]);
+  // The same port attached again is another client
+  router.attach(port, { id: 'tab' });
+  port.call(router, '2', 'unit/run');
+  await until(() => clients.length === 2);
+  assert.deepEqual([client.closed, clients[1].closed], [true, false]);
+});
+
 test('Router: cancel from the port aborts a local handler', async (t) => {
   const { router, attach } = await createRouter(t);
   const { seen, run } = watcher();

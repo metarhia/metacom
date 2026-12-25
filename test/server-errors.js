@@ -103,7 +103,9 @@ test('Errors: thrown text is hidden over HTTP', async (t) => {
   const { port, errors } = await startFailing(t);
   for (const [name, code, message] of EXPECTED) {
     const reply = await callHttp(port, name);
-    const status = typeof code === 'number' ? code : 500;
+    const known = typeof code === 'number' ? code : 500;
+    // 408 would let the client repeat a call that may still run
+    const status = known === 408 ? 504 : known;
     assert.deepEqual(reply, { status, message, code }, name);
   }
   assert.match(errors.join('\n'), /Error: Secret detail\n\s+at /);

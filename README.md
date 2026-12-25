@@ -27,6 +27,15 @@ await metacom.load('example'); // Load `example` interface
 const result = api.example.methodName({ arg1, arg2 });
 ```
 
+### In a browser
+
+`metacom.mjs` imports `./metautil.js`. A bundler that reads the field `browser`
+of `package.json` takes the package `metautil` for it. Without a bundler serve
+the browser bundle of the same Metautil as `metautil.js` beside `metacom.mjs`.
+
+The oldest browsers it runs in are approximately Chrome 119, Firefox 121 and
+Safari 17.4, the first with `Promise.withResolvers`.
+
 ### Cancelling calls
 
 Every call takes options as the second argument,
@@ -141,9 +150,21 @@ call and has nothing to cancel.
 A handler that returns an `Error` fails the call with its `message` and
 `code` (`500` when absent). Over HTTP, WebSocket and in both directions
 over WebRTC, a thrown error keeps its text only with a numeric `code`,
-`ETIMEOUT` (answered `408`, but not one of a system call such as a DNS
-query) or `EPROTECTION`. For any other exception
+`ETIMEOUT` (answered with the code `408`, but not one of a system call such as
+a DNS query) or `EPROTECTION`. For any other exception
 the caller gets `500 Internal Server Error`.
+
+The HTTP status is the code of the error, but for a call that ran out of time:
+its status is `504` while the `code` in the body stays `408`. The status `408`
+would let a client send the request again by itself, and the handler may still
+be at work on the first one.
+
+`isMetacomError(error)` tells whether Metacom itself wrote the text of an error
+whose `code` is not a number, such as `ETIMEOUT` or `EPROTECTION`. A driver may
+use the same codes with a text about the host, and `MetacomError` may carry any
+text a peer replied with. An error of Metacom that came over a `MessagePort` is
+recognized too, and so is `EPROTECTION` from a server. A server answers a thrown
+`ETIMEOUT` with the code `408`, which is not recognized.
 
 `Server` logs the stack. An unexpected exception in `proc.enter()` gives
 `503 Service Unavailable`. On WebRTC, listen for `error` on the local
@@ -168,7 +189,14 @@ restores it. A call still waiting in `proc.enter()` loses it too.
 `session.active` tells a running handler whether it still holds. After the
 client disconnected, `startSession` returns `false`. An HTTP request is one
 client, so a session it starts ends with its response unless a WebSocket
-client holds it. Keep sessions that outlive connections in the
+client holds it.
+
+`client.closed` is `true` from the moment the connection is closed, before the
+event `close`. A handler that keeps something for a client until its `close`
+looks at it first, after the last `await`: the event of a closed client does not
+come again. The client of a `MetacomRouter` handler has it too.
+
+Keep sessions that outlive connections in the
 application, for example in its database.
 
 ### Limits of a connection
@@ -1067,14 +1095,18 @@ and emits `'protection'` when they change; a custom server transport does it
 in `hop()`. A link nothing is known about is a hop with `link: 'unknown'`
 (`network: true`, `encryption: 'none'`, no name): a transport that does not
 report its links, and a description with no hop at all, are never `local`,
-so they give `ordinary: 'none'` and `selected: 'refused'`.
+so they give `ordinary: 'none'` and `selected: 'refused'`. A custom
+`ClientTransport` to a router sets its field `announces` to `true`: the router
+is then told of each stream the client expects.
 
 ### Endpoint sessions
 
 An endpoint session authenticates the other end by its own key, whatever
 terminates TLS or relays the path. Each side gives a policy in `protection`:
 the client is the initiator, a `Server` or an RTC host `MetacomPeer` the
-responder. Keys are WebCrypto `CryptoKey`s, Ed25519 or ECDSA P-256.
+responder. Keys are WebCrypto `CryptoKey`s, Ed25519 or ECDSA P-256. The
+exchange itself uses X25519, which browsers have approximately since Chrome 133,
+Firefox 130 and Safari 17.
 
 ```js
 const { publicKey, privateKey } = await crypto.subtle.generateKey(
@@ -1374,6 +1406,7 @@ Small functions shared by metacom modules are exported too:
 | `encodeEvent(name, data)`                  | Event packet, frozen data serialized once      |
 | `isStreamMeta(name, size)`                 | String name and non-negative integer size      |
 | `startInterval(listener, interval)`        | `setInterval` that does not keep Node.js alive |
+| `isMetacomError(error)`                    | Whether Metacom itself wrote the error text    |
 | `emitError(emitter, error)`                | Emits `error` only when someone listens        |
 | `retireRtcGeneration(retired, generation)` | Remembers last 256 finished RTC generations    |
 

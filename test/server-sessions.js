@@ -94,6 +94,7 @@ test('Sessions: a client that only ends its side is closed', async (t) => {
     delay(2000, false, { ref: false }),
   ]);
   assert.equal(isInTime, true);
+  assert.equal(client.closed, true);
   const other = await Metacom.connect(`ws://127.0.0.1:${port}/`);
   t.after(() => other.close());
   await other.load('auth');
@@ -155,6 +156,48 @@ test('Sessions: a call that waited does not outlive its session', async (t) => {
   await assert.rejects(guarded, { code: 403 });
   await open;
   assert.deepEqual(ran, [['open', null]]);
+});
+
+test('Sessions: a client tells that its connection is closed', async (t) => {
+  const { server, port } = await startServer(t);
+  const url = `ws://127.0.0.1:${port}/`;
+  const opened = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const seen = [];
+  const note = (name, client) => void seen.push([name, client.closed]);
+  const hold = async (args, { client, signal }) => {
+    note('call', client);
+    client.on('close', () => note('close', client));
+    signal.addEventListener('abort', () => note('abort', client));
+    opened.resolve(client);
+    await gate.promise;
+    note('late', client);
+  };
+  server.register('test', { hold });
+  const first = await Metacom.connect(url);
+  first.call('test', 'hold').catch(() => {});
+  const left = await opened.promise;
+  first.close();
+  await left.toPromise('close');
+  gate.resolve();
+  await settle();
+  const names = ['abort', 'close', 'late'];
+  const expected = names.map((name) => [name, true]);
+  assert.deepEqual(seen, [['call', false], ...expected]);
+  assert.throws(() => {
+    left.closed = false;
+  }, TypeError);
+  // From its own close() on, before the transport reports it
+  const kicked = Promise.withResolvers();
+  const kick = (args, { client }) => {
+    client.close();
+    kicked.resolve([client.closed, client.startSession('late')]);
+  };
+  server.register('kick', { kick });
+  const second = await Metacom.connect(url);
+  t.after(() => second.close());
+  second.call('kick', 'kick').catch(() => {});
+  assert.deepEqual(await kicked.promise, [true, false]);
 });
 
 test('Sessions: a handler left by its client holds no session', async (t) => {

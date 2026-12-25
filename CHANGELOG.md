@@ -19,6 +19,8 @@
   closed. Before, it got `101` and the replies were written between the frames.
 - A thrown `ETIMEOUT` of a system call, such as a DNS query, is hidden like other
   errors: its text names the host that was asked.
+- `isMetacomError(error)` tells errors whose text Metacom wrote from others with
+  the same code, `ETIMEOUT`, `EPROTECTION` or another one of text.
 - An `Error` of another realm, such as a `node:vm` context, returned by a handler
   of `MetacomPeer` or `MetacomProxy` fails the call as on `Server`.
 - Every packet sent to `POST /api` is answered: a stream with `400`, a handshake
@@ -146,9 +148,27 @@
   ports together, one past it is closed at once. Off by default.
 - A client that does not take its HTTP reply, 1 MiB of it or all in each 16
   times `messageTimeout` (8 minutes), is closed as a WebSocket client is.
+- A call that ran out of time gets the HTTP status `504` instead of `408`, which
+  allows a client to repeat it. The `code` in the body stays `408`.
+- `client.closed` of `Server` and `MetacomRouter` tells whether the connection
+  is closed, from before the event `close`.
 - `Server` seals its refusal of a sealed stream, chunk or malformed packet.
 - A call whose session ended while it waited in `proc.enter()` is answered `403`
   first and gives its place in the queue to the next call then.
+- Bundlers find Metautil for the browser build: `package.json` maps
+  `./metautil.js` to the package.
+- Breaking change: the browser build exports only the names of
+  `metacom.d.ts` that it has. The internal helpers that the modules share,
+  94 names, are no longer exported
+- The browser build needs `Promise.withResolvers`: approximately Chrome 119,
+  Firefox 121, Safari 17.4.
+- Breaking change: `MetaReadable.stop()` is removed, use `close()` or
+  `terminate()`.
+- Breaking change: a `ClientTransport` to a router sets its field `announces` to
+  `true`. The method `announce()` is removed.
+- Breaking change: `MetacomRouter` no longer calls `protect`, `protects`,
+  `release` and `drain` of an attached port. A protected stream needs a local
+  port, for any other one it throws `EPROTECTION`.
 
 - `finalizeSession` ends the session of every client that holds it, also
   for calls that wait in `proc.enter()`. `session.active` tells whether it

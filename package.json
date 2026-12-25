@@ -42,7 +42,8 @@
     "#ws": "./lib/websocket/ws.js"
   },
   "browser": {
-    "./metacom.js": "./metacom.mjs"
+    "./metacom.js": "./metacom.mjs",
+    "./metautil.js": "metautil"
   },
   "files": [
     "lib/",
@@ -73,7 +74,7 @@
     "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
     "eslint-config-metarhia": "^10.0.1",
-    "metarhia-build": "^0.0.3",
+    "metarhia-build": "git+https://github.com/metarhia/metarhia-build.git#export-names",
     "metaskills": "^1.0.6",
     "prettier": "^3.10.3",
     "typescript": "^7.0.2"

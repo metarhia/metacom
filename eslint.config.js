@@ -15,8 +15,9 @@ module.exports = [
     },
   },
   {
-    // The builder writes all names imported from a package on one line
+    // The builder writes all names imported from a package on one line and
+    // keeps the helpers that only modules outside the bundle use
     files: ['metacom.mjs'],
-    rules: { 'max-len': 'off' },
+    rules: { 'max-len': 'off', 'no-unused-vars': 'off' },
   },
 ];

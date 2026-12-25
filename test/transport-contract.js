@@ -243,6 +243,31 @@ test('ClientTransport: a transport of an application gets text alone', () => {
   assert.deepEqual(seen, [[JSON.stringify(packet)]]);
 });
 
+test('ClientTransport: only one that announces tells of readables', () => {
+  const seen = [];
+  class Quiet extends ClientTransport {
+    active = true;
+    // eslint-disable-next-line class-methods-use-this
+    write(data) {
+      seen.push(JSON.parse(data));
+    }
+  }
+  class Announcing extends Quiet {
+    announces = true;
+  }
+  const quiet = new Metacom('own://host', new Quiet('own://host'));
+  quiet.createReadable().abort();
+  assert.deepEqual(seen, []);
+  const client = new Metacom('own://host', new Announcing('own://host'));
+  const readable = client.createReadable();
+  assert.deepEqual(seen, [{ type: 'metacom:stream', id: readable.id }]);
+  readable.abort();
+  const { event, webrtc, ws, http } = Metacom.transport;
+  const announces = (Transport) => new Transport('own://host').announces;
+  const seenBy = [event, webrtc, ws, http].map(announces);
+  assert.deepEqual(seenBy, [true, true, false, false]);
+});
+
 test('http adapter: not duplex, no streams, no events', () => {
   const { capabilities } = getTransport('http');
   assert.equal(capabilities.duplex, false);
