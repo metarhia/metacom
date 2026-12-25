@@ -114,6 +114,41 @@ test('Cancel: call options are validated', async (t) => {
   assert.equal(await client.api.slow.run({}, { timeout: 2 ** 31 - 1 }), 1);
 });
 
+test('Cancel: a call with timeout 0 ends with the link', async (t) => {
+  const { server, port } = await startServer(t);
+  const { seen, run } = watcher();
+  server.register('slow', { run });
+  const client = await connect(t, port, { callTimeout: 20 });
+  await client.load('slow');
+  const { signal } = new AbortController();
+  const call = client.api.slow.run({}, { timeout: 0, signal });
+  const failed = assert.rejects(call, { code: 'ECONNRESET' });
+  await until(() => seen.contexts.length > 0, 'Handler not started');
+  await timers.setTimeout(80);
+  assert.equal(seen.reasons.length, 0);
+  client.close();
+  await failed;
+});
+
+test('Cancel: a refused HTTP request ends its call', async (t) => {
+  const { server, port } = await startServer(t, { maxBodySize: 256 });
+  const { seen, run } = watcher();
+  server.register('slow', { run });
+  const client = await Metacom.connect(`http://127.0.0.1:${port}/api`);
+  t.after(() => client.close());
+  const errors = [];
+  client.on('error', (error) => void errors.push(error));
+  const { signal } = new AbortController();
+  const options = { timeout: 0, signal };
+  const call = (args) => client.call('slow', 'run', args, options);
+  const long = call({ text: 'x'.repeat(512) });
+  await assert.rejects(long, { code: 413, message: 'Payload Too Large' });
+  const failed = assert.rejects(call({}), { code: 503 });
+  await until(() => seen.contexts.length > 0, 'Handler not started');
+  await Promise.all([server.close(), failed]);
+  assert.deepEqual(errors, []);
+});
+
 test('Cancel: timeout 0 has no timer, the signal ends it', async (t) => {
   const { server, port } = await startServer(t);
   const { seen, run } = watcher();

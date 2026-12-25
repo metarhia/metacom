@@ -108,6 +108,34 @@ test('Procedure: a call cancelled before invoke still leaves', async (t) => {
   assert.deepEqual(held.invoked, []);
 });
 
+test('Procedure: a call of an ended session leaves once', async (t) => {
+  const signIn = new RecordingProcedure((args, { client }) =>
+    client.startSession('token'),
+  );
+  const held = new RecordingProcedure(() => 'never');
+  held.access = 'session';
+  const gate = Promise.withResolvers();
+  held.gate = gate.promise;
+  const { call, reply } = await startProcedures(t, { signIn, held });
+  await reply(call('signIn'));
+  const id = call('held');
+  await until(() => held.entered.length === 1);
+  const context = held.entered[0];
+  const { client } = context;
+  const steps = [];
+  const answer = client.error.bind(client);
+  client.error = (code, options) => {
+    steps.push(code);
+    answer(code, options);
+  };
+  held.leave = (left) => void steps.push(left);
+  client.finalizeSession();
+  gate.resolve();
+  assert.equal((await reply(id)).error.code, 403);
+  assert.deepEqual(steps, [403, context]);
+  assert.deepEqual(held.invoked, []);
+});
+
 test('Procedure: an enter refusal is answered with its code', async (t) => {
   const limited = new RecordingProcedure(() => 'never');
   limited.refusal = Object.assign(new Error('Too many calls'), { code: 429 });

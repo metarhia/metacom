@@ -217,6 +217,48 @@ test('Router: timeout 0 call outlives the route lifetime', async (t) => {
   assert.equal(port.replies('own')[0].result, 3);
 });
 
+test('Router: a callTimeout that is no time leaves the default', async (t) => {
+  const options = { callTimeout: 300, sweepInterval: 10 };
+  const { router, upstream } = await createRouter(t, options);
+  const values = [NaN, 'soon', '30000', 0, -1, 1.5, Infinity, 2 ** 40, {}];
+  const ports = values.map((callTimeout, i) => {
+    const port = new Port();
+    router.attach(port, { id: `p${i}`, callTimeout });
+    port.call(router, `c${i}`, 'unit/method');
+    const expected = { type: 'metacom:stream', id: `d${i}` };
+    router.receive(port, JSON.stringify(expected));
+    return port;
+  });
+  await timers.setTimeout(60);
+  assert.deepEqual(upstream.ofType('cancel'), [], 'no route expires early');
+  assert.ok(ports.every((port) => port.packets.length === 0));
+  const count = values.length;
+  await until(() => upstream.ofType('cancel').length === count);
+  await until(() => ports.every((port) => port.packets.length === 1));
+  for (let i = 0; i < count; i++) {
+    const terminate = { type: 'stream', id: `d${i}`, status: 'terminate' };
+    assert.deepEqual(ports[i].packets, [terminate], String(values[i]));
+  }
+});
+
+test('Router: a sweepInterval that is no time is not used', async (t) => {
+  const createSwept = (sweepInterval) => {
+    const state = { sweeps: 0 };
+    const getClients = async () => void state.sweeps++;
+    const router = new MetacomRouter({ sweepInterval, getClients });
+    t.after(() => router.close());
+    router.attach(new Port(), { id: 'tab' });
+    return state;
+  };
+  const values = [NaN, 'soon', '1', 0, -1, 1.5, Infinity, 2 ** 40, {}];
+  const states = values.map(createSwept);
+  const swept = createSwept(5);
+  await until(() => swept.sweeps > 3);
+  for (let i = 0; i < values.length; i++) {
+    assert.equal(states[i].sweeps, 0, String(values[i]));
+  }
+});
+
 test('Router: no queue rejects an offline call once', async (t) => {
   const { router, attach, upstream } = await createRouter(t, { queueSize: 0 });
   const tab = attach('tab');

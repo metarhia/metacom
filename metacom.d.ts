@@ -1075,8 +1075,14 @@ export class Client extends Emitter {
   error(code: number, options?: ErrorOptions): void;
   // Answers a call that needed an endpoint session with EPROTECTION
   refuse(id: string, method?: string): void;
-  // Answers an error in a packet and logs it as one line without a stack
-  refusePacket(code: number, id: string, error?: Error | null): void;
+  // Answers an error in a packet and logs it as one line without a stack.
+  // protect: seal the answer, as that of a sealed packet is
+  refusePacket(
+    code: number,
+    id: string,
+    error?: Error | null,
+    protect?: boolean,
+  ): void;
   // protect: seal the packet or throw EPROTECTION
   send(
     obj: object,

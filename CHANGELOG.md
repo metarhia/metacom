@@ -41,6 +41,10 @@
 - An upload that fails, such as one past its declared size, is ended by its
   error alone, without a `terminate` before it: a Metacom client learns the
   reason. An RTC peer answers such a stream with its error too.
+- A sealed stream that `Server` refuses, such as one past
+  `maxUnclaimedStreams`, no longer counts among the open streams of its
+  connection. Before, 4096 refusals closed the connection with `1008`. The same
+  holds for one with bad metadata at an end of a direct WebRTC link.
 - A text that waits for the endpoint session of its connection is parsed in its
   turn: before, the parsed packet was kept, many times the size of the text.
 - A WebSocket message within its limit is accepted whatever else arrives in the
@@ -86,6 +90,11 @@
 - `MetacomRouter` option `maxCalls` (1024) limits the running handlers of a
   port that is not local. A stream it refuses under the id of a running call
   of the same port is answered without the id.
+- `callTimeout` of `MetacomRouter` and of a port given to `attach`, as a tab
+  sends it, is an integer from 1 to 2147483647: any other value leaves the
+  default. Before, `0` or a value that is no number let the next sweep end
+  the downloads a tab expected, and some values kept routes without an end.
+  The same holds for `sweepInterval`: text or `NaN` made it 1 ms.
 - `Server` option `maxMalformedPackets` (8): a connection that sends more
   packets that break the protocol is closed.
 - Errors in packets are logged as one line without a stack; text of the client
@@ -110,6 +119,11 @@
   brings 64 KiB more in that time, counted while the server reads.
   `maxBodySize` defaults to 4 MiB instead of 10 MiB. A WebSocket message
   over its limit is refused by its declared length.
+- A WebSocket whose client ended its side without a close frame is closed at
+  once, not by the heartbeat.
+- `Server` seals its refusal of a sealed stream, chunk or malformed packet.
+- A call whose session ended while it waited in `proc.enter()` is answered `403`
+  first and gives its place in the queue to the next call then.
 
 - `finalizeSession` ends the session of every client that holds it, also
   for calls that wait in `proc.enter()`. `session.active` tells whether it
@@ -139,6 +153,17 @@
   only handlers installed with `Metacom.register`. Other client transports
   ignore incoming calls. `Metacom.call` calls a known method without
   `load`. Older RTC clients ignore calls from the host.
+- An end of a direct WebRTC link answers a stream it refuses under the id of
+  a call of its peer that still runs without the id, as `Server` and
+  `MetacomRouter` do. Before, the caller took the refusal for the reply.
+- A handler of a direct WebRTC link that outlives its connection keeps the last
+  description of that connection in `context.protection`. Before, it read the
+  one of the next connection under the same `peerId`, with another peer.
+- A stream packet with an empty, `null` or `0` status no longer opens a stream
+  on `Server`.
+- A call over HTTP ends with the refusal of its request when that does not name
+  the call, such as `413` or the `503` of a server that closes. Before, the
+  client reported `Packet structure error` and the call waited for its timer.
 - RTC hosts have `createStream`, `createReadable` and `getStream` per peer.
   Both ends apply endpoint protection and the same limits on unclaimed
   streams and bytes. `maxCalls` defaults to 1024 active handlers per link
@@ -198,6 +223,9 @@
   A failed connection attempt leaves no handshake timer behind.
 - The link no longer keeps a table of plain inbound streams: test option
   `plainLimit` and `tracked.plain` are removed.
+- A stream a host opens sealed under the id of a sealed stream of its peer
+  takes that id out of the count of streams the peer has open. Before, the
+  id stayed counted for the rest of the connection.
 - A `restore` that ends after the next connection started its own leaves
   the queue of calls alone.
 - A session stays in memory while a client holds it and `finalizeSession`
@@ -207,6 +235,9 @@
   instead of 1024 packets, and a packet past it closes the bridge. A
   failed RTC attempt closes the connection only while it is the current one.
 - Queues of the link take from their head in constant time.
+- A link past its 4096 sealed streams of a peer lets go the one the peer ended
+  first, in constant time. Before, it searched them all for the oldest one
+  that had ended, for each new stream.
 - Breaking change for RTC hosts. `MetacomPeer` serves registered methods
   locally and rejects `upstream` and top-level `url`.
   Only local ports may share an upstream through `MetacomRouter`.
@@ -376,6 +407,9 @@
   string; `MetacomPacket.error.code` is `number | string`
 - WebSocket `Connection.send` accepts any `ArrayBufferView`, server frames
   are written without intermediate objects
+- `Frame.binary` takes the bytes of any `ArrayBufferView`. Before, a view of
+  wider elements gave one byte for each element and a `DataView` an empty
+  payload.
 - WebSocket server ping timer does not keep the process alive
 - `MetacomProxy` owns the tab protocol: it sends `metacom:ready` and
   `metacom:status`, while `MetacomRouter` carries only packets

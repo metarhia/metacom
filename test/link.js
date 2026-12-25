@@ -584,6 +584,56 @@ test('Link: reader entries are bounded', async () => {
   assert.ok(server.written.includes('{"type":"metacom:alert","code":"limit"}'));
 });
 
+test('Link: the reader that ended first makes room first', async () => {
+  const pair = await setup({}, {}, { readerLimit: 4 });
+  const { client, server, state } = pair;
+  await until(() => client.link.endpoint.state === 'established');
+  const ids = ['a', 'b', 'c', 'd'];
+  for (const id of ids) client.link.write(streamPacket(id), { protect: true });
+  client.link.write(streamPacket('c', 'end'));
+  client.link.write(streamPacket('a', 'terminate'));
+  client.link.write(streamPacket('e'), { protect: true });
+  await until(() => server.delivered.length === 7);
+  const { link } = server;
+  assert.deepEqual(
+    ids.map((id) => link.protects(id)),
+    [true, true, false, true],
+  );
+  // One that is opened again is no ended one
+  client.link.write(streamPacket('a'), { protect: true });
+  client.link.write(streamPacket('b', 'end'));
+  client.link.write(streamPacket('f'), { protect: true });
+  await until(() => server.delivered.length === 10);
+  assert.equal(link.protects('a'), true);
+  assert.equal(link.protects('b'), false);
+  assert.deepEqual(link.tracked, { calls: 0, streams: 4, ended: 2 });
+  assert.equal(state.closed, false);
+});
+
+test('Link: a stream of this side under a reader id frees it', async () => {
+  const pair = await setup({}, {}, { readerLimit: 4 });
+  const { client, server, state } = pair;
+  await until(() => client.link.endpoint.state === 'established');
+  const ids = ['a', 'b', 'c', 'd'];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    client.link.write(streamPacket(id), { protect: true });
+    await until(() => server.delivered.length === i + 1);
+    server.link.write(streamPacket(id), { protect: true });
+    server.link.write(streamPacket(id, 'end'));
+  }
+  assert.equal(server.link.tracked.streams, 0);
+  for (let i = 0; i < 4; i++) {
+    client.link.write(streamPacket(`o${i}`), { protect: true });
+  }
+  const count = ids.length + 4;
+  await until(() => server.delivered.length === count || state.closed);
+  assert.equal(state.closed, false, 'four readers are within the bound');
+  assert.equal(server.link.tracked.streams, 4);
+  client.link.write(streamPacket('o4'), { protect: true });
+  await until(() => state.closed, 'the fifth is past it');
+});
+
 test('Link: plain packets waiting for keys are sealed under all', async () => {
   const pair = await setup({}, { protect: '*' });
   const { client, server } = pair;

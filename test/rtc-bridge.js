@@ -350,6 +350,38 @@ test('RTC bridge: attachment of the first version is rejected', async (t) => {
   assert.deepEqual(errors, [failure]);
 });
 
+// Owner that takes the port and answers what the worker accepted
+const acceptBridge = async (t, message) => {
+  const { worker } = bridgeWorker(t);
+  const transport = new ClientRtcBridgeTransport('host');
+  const bridge = { peerId: 'host', authorize: () => true };
+  const pending = transport.open({ bridge });
+  t.after(() => transport.close());
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => port1.close());
+  const protocol = 'metacom:rtc-bridge';
+  const head = { protocol, version: 2, generation: 'g' };
+  port1.addEventListener('message', ({ data }) => {
+    if (data.kind !== 'accepted') return;
+    const { instance } = data;
+    const ready = { ...head, kind: 'ready', instance, peerId: 'host' };
+    port1.postMessage({ ...ready, ...message });
+  });
+  port1.start();
+  worker.postMessage({ ...head, kind: 'attach', peerId: 'host' }, [port2]);
+  return { pending, transport };
+};
+
+test('RTC bridge: the ready message is checked', async (t) => {
+  const { pending, transport } = await acceptBridge(t, {});
+  await pending;
+  assert.equal(transport.active, true);
+  const other = await acceptBridge(t, { peerId: 'other' });
+  await assert.rejects(other.pending, /^Error: Invalid RTC bridge ready/);
+  const old = await acceptBridge(t, { version: 1 });
+  await assert.rejects(old.pending, /^Error: RTC bridge version mismatch$/);
+});
+
 test('RTC bridge: a required endpoint session reaches the tabs', async (t) => {
   const { worker } = bridgeWorker(t);
   const signaling = rtcSignals();

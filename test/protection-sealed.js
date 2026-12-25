@@ -1,5 +1,6 @@
 'use strict';
 
+const { once } = require('node:events');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { MessageChannel } = require('node:worker_threads');
@@ -101,6 +102,46 @@ test('Sealed: a local port carries protected calls as is', async (t) => {
   const result = await tab.api.secure.echo({ local: true });
   assert.deepEqual(result, { args: { local: true }, sealed: false });
   assert.equal(state.contexts[0].protection.selected, 'local');
+});
+
+// A sealed stream under the id of a sealed call that runs: the refusal names
+// no id by which the link would seal it
+const refuseUnderCall = async (t, server, use) => {
+  const ids = ['load', 'same', 'same'];
+  const generateId = () => ids.shift();
+  const { keys, fingerprint } = await createKeys();
+  const started = await startServer(t, responder(keys), server);
+  const policy = initiator(fingerprint);
+  const connected = connectRelay(started.port, policy, { generateId });
+  const { client, relay, errors } = connected;
+  t.after(() => client.close());
+  await client.open();
+  await client.load('secure');
+  await until(() => client.protection.endpoint.state === 'established');
+  client.api.secure.wait().catch(noop);
+  await until(() => started.state.contexts.length === 1);
+  const count = relay.received.length;
+  const stream = client.createStream('f', 1, { protect: true });
+  stream.on('error', noop);
+  assert.equal(stream.id, 'same');
+  use?.(stream);
+  await until(() => errors.length > 0);
+  const answers = relay.received.slice(count);
+  assert.ok(answers.length > 0);
+  for (const text of answers) assert.ok(isSealedText(text), textOf(text));
+  assert.equal(started.state.aborted.length, 0, 'the call goes on');
+};
+
+test('Sealed: a refusal under a call id stays sealed', async (t) => {
+  await t.test('of a stream past the quota', (t) =>
+    refuseUnderCall(t, { maxUnclaimedBytes: 1 }),
+  );
+  await t.test('of a chunk past the size', (t) =>
+    refuseUnderCall(t, {}, (stream) => stream.write(new Uint8Array(2))),
+  );
+  await t.test('of an end before the size', (t) =>
+    refuseUnderCall(t, {}, (stream) => stream.end()),
+  );
 });
 
 test('Sealed: cancel and signals of a sealed call', async (t) => {
@@ -370,6 +411,69 @@ test('Sealed: a sealed call reads only sealed streams', async (t) => {
   plain.terminate();
   sealed.terminate();
   await delay(10);
+});
+
+test('Sealed: refused uploads leave the tables of the link', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const quota = { maxUnclaimedStreams: 1 };
+  const { port, state } = await startServer(t, responder(keys), quota);
+  const { client, relay } = connectRelay(port, initiator(fingerprint));
+  t.after(() => client.close());
+  await client.open();
+  await client.load('secure');
+  await until(() => client.protection.endpoint.state === 'established');
+  // One more than the link tracks at once: all but the first are refused
+  const count = 4097;
+  const codes = [];
+  for (let i = 0; i < count; i++) {
+    const writable = client.createStream('up', 1, { protect: true });
+    writable.on('error', (error) => void codes.push(error.code));
+  }
+  await until(() => codes.length === count - 1 || relay.closes > 0);
+  assert.equal(relay.closes, 0, 'the connection stays');
+  assert.ok(codes.every((code) => code === 429));
+  assert.equal((await client.api.secure.echo({})).sealed, true);
+  assert.equal(state.connections, 1);
+});
+
+test('Sealed: a stream with an empty status is not opened', async (t) => {
+  const { client, relay, state } = await setup(t);
+  await client.open();
+  await client.call('open', 'attach');
+  const [peer] = state.clients;
+  const refusals = () =>
+    relay.received.filter((data) => textOf(data).includes('not initialized'));
+  const init = { type: 'stream', name: 'f', size: 1 };
+  client.send({ ...init, id: 'a', status: '' });
+  client.send({ ...init, id: 'b', status: null });
+  await until(() => refusals().length === 2);
+  assert.equal(peer.streams.size, 0);
+});
+
+test('Sealed: a refused stream ends the plain one it replaced', async (t) => {
+  const ids = ['attach', 'x'];
+  const options = { generateId: () => ids.shift() };
+  const quota = { maxUnclaimedStreams: 1 };
+  const { keys, fingerprint } = await createKeys();
+  const { port, state } = await startServer(t, responder(keys), quota);
+  const { client, relay } = connectRelay(port, initiator(fingerprint), options);
+  t.after(() => client.close());
+  await client.open();
+  await until(() => client.protection.endpoint.state === 'established');
+  await client.call('open', 'attach');
+  const [peer] = state.clients;
+  const forge = (packet) => relay.forge(JSON.stringify(packet));
+  const count = { type: 'call', method: 'open/count' };
+  forge({ type: 'stream', id: 'x', name: 'claimed', size: 1 });
+  forge({ ...count, id: 'count', args: { id: 'x' } });
+  await until(() => peer.streams.get('x')?.claimed);
+  forge({ type: 'stream', id: 'y', name: 'unclaimed', size: 1 });
+  await until(() => peer.streams.has('y'));
+  const sealed = client.createStream('sealed', 1, { protect: true });
+  const [error] = await once(sealed, 'error');
+  assert.equal(error.code, 429);
+  assert.deepEqual([...peer.streams.keys()], ['y']);
+  assert.equal(peer.protects('x'), false);
 });
 
 test('Sealed: register validates protect', async (t) => {

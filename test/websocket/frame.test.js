@@ -70,6 +70,19 @@ test('Frame: create binary frame', () => {
   assert.deepStrictEqual(parsedFrame.payload, data);
 });
 
+test('Frame: a binary frame carries the bytes of any view', () => {
+  const memory = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]).buffer;
+  const views = [
+    new Uint8Array(memory, 2, 4),
+    new Uint16Array(memory, 2, 2),
+    new DataView(memory, 2, 4),
+  ];
+  for (const view of views) {
+    const { payload } = Frame.binary(view);
+    assert.deepStrictEqual(payload, Buffer.from([2, 3, 4, 5]));
+  }
+});
+
 test('Frame: extended 16-bit length', () => {
   const data = Buffer.alloc(200, 0x42);
   const frame = Frame.binary(data);

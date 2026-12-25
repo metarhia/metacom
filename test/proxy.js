@@ -65,6 +65,7 @@ const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
 const { coded } = require('./helpers/server.js');
 const { createEnvironment } = require('./helpers/worker.js');
+const { RtcTarget, localHops } = require('./helpers/rtc.js');
 const { until } = require('./helpers/until.js');
 
 const HOST = 'localhost:8020';
@@ -489,6 +490,24 @@ test('MetacomProxy: local handler context', async (t) => {
   await timers.setTimeout(DELIVERY_MS);
   const expected = ['tab1:all', 'tab1:own', 'tab2:all', 'tab2:other'];
   assert.deepStrictEqual(received.toSorted(), expected);
+});
+
+test('MetacomProxy: keeps the mark of what arrived sealed', async (t) => {
+  const { proxy } = await setup(t);
+  const marks = [];
+  const read = async (args, context) => void marks.push(context.sealed);
+  proxy.register('local', { read });
+  const port = new RtcTarget();
+  const noop = () => {};
+  Object.assign(port, { hops: localHops, postMessage: noop });
+  Object.assign(port, { start: noop, close: noop });
+  proxy.attach(port, { id: 'port' });
+  const call = { type: 'call', method: 'local/read', args: {} };
+  port.dispatch('message', { data: JSON.stringify({ ...call, id: '1' }) });
+  const data = JSON.stringify({ ...call, id: '2' });
+  port.dispatch('message', { data, sealed: true });
+  await until(() => marks.length === 2);
+  assert.deepStrictEqual(marks, [false, true]);
 });
 
 test('MetacomProxy: offline load is extended when online', async (t) => {

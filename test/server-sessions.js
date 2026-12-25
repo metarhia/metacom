@@ -5,7 +5,10 @@ const path = require('node:path');
 const tls = require('node:tls');
 const http2 = require('node:http2');
 const { EventEmitter, once } = require('node:events');
-const { setImmediate: settle } = require('node:timers/promises');
+const {
+  setImmediate: settle,
+  setTimeout: delay,
+} = require('node:timers/promises');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -13,6 +16,7 @@ const { Metacom } = require('../lib/metacom.js');
 const { Server } = require('../lib/server.js');
 const { Listener } = require('../lib/listener.js');
 const { logger, startServer } = require('./helpers/server.js');
+const { openRaw } = require('./helpers/raw-ws.js');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 const TLS_CONTEXT = tls.createSecureContext({
@@ -66,6 +70,34 @@ test('Sessions: a shared session stays until its last client', async (t) => {
   await b.leave();
   assert.equal(await c.api.restore({ token: 't1' }), false);
   assert.equal(await c.api.restore({ token: 't2' }), true);
+});
+
+test('Sessions: a client that only ends its side is closed', async (t) => {
+  const { server, port } = await startServer(t);
+  const clients = [];
+  const start = (args, { client }) => {
+    clients.push(client);
+    return client.startSession('half');
+  };
+  server.register('auth', { ...methods, start });
+  const raw = openRaw(port);
+  t.after(() => raw.close());
+  await raw.opened();
+  raw.send({ type: 'call', id: '1', method: 'auth/start' });
+  assert.equal((await raw.reply('1')).result, true);
+  const [client] = clients;
+  const closed = once(client, 'close');
+  // Its process ended: the system sends FIN, nobody a close frame
+  raw.socket.end();
+  const isInTime = await Promise.race([
+    closed.then(() => true),
+    delay(2000, false, { ref: false }),
+  ]);
+  assert.equal(isInTime, true);
+  const other = await Metacom.connect(`ws://127.0.0.1:${port}/`);
+  t.after(() => other.close());
+  await other.load('auth');
+  assert.equal(await other.api.auth.restore({ token: 'half' }), false);
 });
 
 test('Sessions: finalizeSession ends it for every client', async (t) => {

@@ -11,6 +11,7 @@ const { ClientRtcTransport } = require('../lib/client.js');
 const { ProtectedLink } = require('../lib/link.js');
 const { MetacomRouter } = require('../lib/router.js');
 const { createKeys, createRtcClient } = require('./helpers/sealed.js');
+const { isSealedText } = require('./helpers/sealed.js');
 const { watcher } = require('./helpers/watcher.js');
 const { until } = require('./helpers/until.js');
 const helpers = require('./helpers/rtc.js');
@@ -138,6 +139,133 @@ test('RTC session: a closed channel admits no sealed call', async (t) => {
   await disconnected;
   assert.equal(calls, 0);
   assert.equal(seen.contexts.length, 0);
+});
+
+test('RTC session: a refused stream leaves the tables', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const { host, events } = startHost(t, signaling, hostPolicy(keys));
+  const policy = { trusted: [fingerprint], protect: '*' };
+  const { client } = createRtcClient(t, signaling, policy);
+  const opened = t.mock.method(ProtectedLink.prototype, 'open');
+  await host.open();
+  await client.open();
+  await client.load('test');
+  const links = opened.mock.calls.map((entry) => entry.this);
+  const link = links.find((item) => item.endpoint.role === 'responder');
+  client.send({ type: 'stream', id: 'c:bad', name: 'bad', size: -1 });
+  await until(() => events.errors.length > 0);
+  assert.equal(events.errors[0].message, 'Invalid stream metadata');
+  assert.equal(link.tracked.streams, 0);
+});
+
+test('RTC session: a handler reads one kept description', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const { host } = startHost(t, signaling, hostPolicy(keys));
+  const policy = { session: 'required', trusted: [fingerprint], protect: '*' };
+  const { client } = createRtcClient(t, signaling, policy);
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  const created = t.mock.method(RtcMockPeer.prototype, 'createDataChannel');
+  const opened = t.mock.method(ProtectedLink.prototype, 'open');
+  await host.open();
+  await client.open();
+  client.send({ type: 'call', id: 'first', method: 'test/run' });
+  await until(() => seen.contexts.length === 1);
+  const [context] = seen.contexts;
+  const { protection } = context;
+  assert.equal(protection.endpoint.state, 'established');
+  assert.equal(protection.hops[0].authenticated, 'fingerprint');
+  assert.equal(context.protection, protection);
+  assert.equal(host.protection('caller'), protection);
+  // The channel closes before its last record is opened: until then the
+  // facts are those of the connection the record came from
+  const links = opened.mock.calls.map((entry) => entry.this);
+  const link = links.find((item) => item.endpoint.role === 'responder');
+  const close = link.close.bind(link);
+  let last = null;
+  t.mock.method(link, 'close', () => {
+    last = context.protection;
+    close();
+  });
+  const channel = created.mock.calls[0].result.other;
+  channel.addEventListener('message', () => channel.close());
+  const disconnected = host.toPromise('disconnect');
+  client.send({ type: 'event', name: 'test/last' });
+  await disconnected;
+  assert.equal(last, protection);
+  assert.equal(context.protection, protection);
+  assert.equal(host.protection('caller')?.endpoint.state ?? 'off', 'off');
+});
+
+test('RTC session: a late handler keeps its own connection', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const { host } = startHost(t, signaling, hostPolicy(keys));
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  await host.open();
+  const connectAs = async ({ publicKey, privateKey }) => {
+    const identity = { publicKey, privateKey };
+    const policy = { session: 'required', trusted: [fingerprint], identity };
+    const { client } = createRtcClient(t, signaling, policy);
+    await client.open();
+    return client;
+  };
+  const first = await createKeys();
+  const second = await createKeys();
+  const client = await connectAs(first.keys);
+  client.send({ type: 'call', id: 'first', method: 'test/run' });
+  await until(() => seen.contexts.length === 1);
+  const [context] = seen.contexts;
+  const disconnected = host.toPromise('disconnect');
+  client.close();
+  await disconnected;
+  await until(() => signaling.listeners.size > 0, 'host listens again');
+  await connectAs(second.keys);
+  const peerOf = ({ endpoint }) => endpoint.peer?.fingerprint;
+  await until(() => {
+    const current = host.protection('caller');
+    return current !== null && peerOf(current) === second.fingerprint;
+  });
+  assert.equal(peerOf(context.protection), first.fingerprint);
+});
+
+test('RTC session: a refusal under a call id stays sealed', async (t) => {
+  const { keys, fingerprint } = await createKeys();
+  const signaling = rtcSignals();
+  const { host } = startHost(t, signaling, hostPolicy(keys));
+  const ids = ['same'];
+  const client = Metacom.create('rtc-host', {
+    transport: 'webrtc',
+    rtc: rtcOptions(signaling),
+    protection: {
+      session: 'required',
+      trusted: [fingerprint],
+      protect: ['test'],
+    },
+    generateId: () => ids.shift(),
+  });
+  t.after(() => client.close());
+  const { seen, run } = watcher();
+  host.register('test', { run });
+  await host.open();
+  await client.open();
+  const write = t.mock.method(ClientRtcTransport.prototype, 'write');
+  const refusals = [];
+  client.on('error', (error) => void refusals.push(error.message));
+  client.send({ type: 'call', id: 'c:same', method: 'test/run' });
+  await until(() => seen.contexts.length === 1);
+  const stream = client.createStream('f', 1, { protect: true });
+  assert.equal(stream.id, 'c:same');
+  stream.write(new Uint8Array(2));
+  await until(() => refusals.length > 0);
+  assert.deepEqual(refusals, ['Packet structure error']);
+  const data = write.mock.calls.map((entry) => entry.arguments[0]);
+  const texts = data.filter((item) => typeof item === 'string');
+  assert.equal(texts.length, 3, 'the call, the stream and its refusal');
+  for (const text of texts) assert.ok(isSealedText(text), text);
 });
 
 test('RTC session: a closing peer takes no calls or broadcasts', async (t) => {

@@ -884,7 +884,8 @@ When `restore` fails, calls that waited for it are answered `503` and the
 failure goes to `error`: they never run without the restored session. The
 connection stays open. A queued call that cannot be written fails alone,
 the ones behind it go on.
-The route of a call lives `callTimeout` ms (a tab may set its own); a call
+The route of a call lives `callTimeout` ms (a tab may set its own, an integer
+from 1 to 2147483647; any other value leaves the default); a call
 packet with `timeout` (an integer, 0 to 2147483647, else `400`) overrides it per
 call, and `timeout: 0` keeps the route
 until the reply, a cancel, or the tab is gone. A second active call with an

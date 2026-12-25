@@ -639,6 +639,25 @@ test('Peer: idle RTC uploads give back their slots on both ends', async (t) => {
   assert.equal(await (await client.getStream(started.id).toBlob()).text(), 'a');
 });
 
+test('Peer: a refused stream is no reply to a running call', async (t) => {
+  // Ids of the introspection, the call and the stream, which gets c: added
+  const ids = ['load', 'c:same', 'same'];
+  const caller = { generateId: () => ids.shift() };
+  const { host, client } = await openPeers(t, { maxUnclaimedBytes: 1 }, caller);
+  const reply = Promise.withResolvers();
+  host.register('math', { double: () => reply.promise });
+  await client.load('math');
+  const seen = [];
+  client.on('error', (error) => void seen.push(error.message));
+  const waiting = client.api.math.double();
+  waiting.catch((error) => void seen.push(error.message));
+  assert.equal(client.createStream('f', 1).id, 'c:same');
+  await until(() => seen.length === 1);
+  reply.resolve(42);
+  assert.equal(await waiting, 42);
+  assert.deepEqual(seen, ['Packet structure error']);
+});
+
 test('Peer: RTC handlers choose stream ids on both ends', async (t) => {
   const options = { generateId: () => 'same' };
   const { host, client } = await openPeers(t, options, options);
