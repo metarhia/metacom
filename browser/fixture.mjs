@@ -1,6 +1,45 @@
 import { Metacom, MetacomPeer, MetacomRtcBridge } from './metacom.mjs';
 
+import { bytesToHex } from './metautil.js';
 import { broadcastSignaling, windowSignaling } from './signaling.mjs';
+import { hostKeys } from './keys.mjs';
+
+// Peer connections of this page, to compare protection with their SDP
+const peerConnections = [];
+const NativePeerConnection = globalThis.RTCPeerConnection;
+globalThis.RTCPeerConnection = class extends NativePeerConnection {
+  constructor(...args) {
+    super(...args);
+    peerConnections.push(this);
+  }
+};
+
+const fingerprintOf = (description) => {
+  const lines = (description?.sdp ?? '').split(/\r?\n/);
+  const found = lines.filter((line) => line.startsWith('a=fingerprint:'));
+  const values = new Set(found.map((line) => line.slice(14).trim()));
+  return values.size === 1 ? [...values][0] : null;
+};
+
+// Host key the harness generated, its worker trusts the fingerprint
+const importIdentity = async () => {
+  const algorithm = { name: 'Ed25519' };
+  const { subtle } = globalThis.crypto;
+  const publicJwk = hostKeys.publicKey;
+  const privateJwk = hostKeys.privateKey;
+  const publicKey = await subtle.importKey('jwk', publicJwk, algorithm, true, [
+    'verify',
+  ]);
+  const privateKey = await subtle.importKey(
+    'jwk',
+    privateJwk,
+    algorithm,
+    false,
+    ['sign'],
+  );
+  return { publicKey, privateKey, credential: { host: 'browser' } };
+};
+const hostIdentity = importIdentity();
 
 const signaling = broadcastSignaling('metacom-browser-test');
 const useWindow = new URL(location.href).searchParams.get('mode') === 'window';
@@ -27,6 +66,49 @@ const equalBytes = (actual, expected) => {
   throw new Error('Browser stream bytes differ');
 };
 
+// Plain data for the harness, which takes no class instances
+const toJson = (value) => JSON.parse(JSON.stringify(value));
+
+// Registers a worker and waits until it controls this page
+const controlledBy = async (url, options) => {
+  const { serviceWorker } = navigator;
+  const registered = await serviceWorker.register(url, options);
+  await serviceWorker.ready;
+  if (serviceWorker.controller) return registered;
+  await new Promise((resolve) => {
+    const once = { once: true };
+    serviceWorker.addEventListener('controllerchange', resolve, once);
+  });
+  return registered;
+};
+
+// The same label and context, derived here by the browser and on the
+// server from the two ends of one session
+const exchangeBinding = async (metacom) => {
+  const label = 'test/browser';
+  const data = new Uint8Array([1, 2, 3, 250]);
+  const own = bytesToHex(await metacom.exportBinding(label, data));
+  const server = await metacom.api.test.bind({ label, data: bytesToHex(data) });
+  return { own, server };
+};
+
+// A sealed call, then a protected upload and download, of unit `secure`
+const exerciseSealed = async (metacom) => {
+  await metacom.load('secure');
+  const sealed = await metacom.api.secure.sealed();
+  const text = 'sealed upload 😀';
+  const blob = new Blob([text]);
+  const uploader = metacom.createBlobUploader(blob, { protect: true });
+  const uploading = metacom.api.secure.upload({ id: uploader.id });
+  await uploader.upload();
+  const upload = await uploading;
+  const readable = metacom.createReadable({ protect: true });
+  const content = 'sealed download 😀';
+  await metacom.api.secure.download({ id: readable.id, text: content });
+  const download = await (await readable.toBlob()).text();
+  return { sealed, upload, download };
+};
+
 let host = null;
 let client = null;
 let owner = null;
@@ -41,6 +123,7 @@ globalThis.lab = {
     host = new MetacomPeer({
       rtc: peerIds.map((id) => rtc(localId, id, role)),
       reconnectTimeout: 100,
+      protection: { session: 'auto', identity: () => hostIdentity },
     });
     host.register('test', {
       echo: (args) => args,
@@ -67,6 +150,21 @@ globalThis.lab = {
         return id;
       },
     });
+    const secure = {
+      sealed: (args, context) => context.sealed,
+      upload: async ({ id }, context) =>
+        (await context.getStream(id).toBlob()).text(),
+      download: ({ id, text }, context) => {
+        const payload = new TextEncoder().encode(text);
+        const stream = context.createStream('sealed', payload.length, id);
+        queueMicrotask(() => {
+          stream.write(payload);
+          stream.end();
+        });
+        return id;
+      },
+    };
+    host.register('secure', secure, { protect: true });
     this.hostReady = host.open();
     this.hostReady.catch(() => {});
   },
@@ -76,6 +174,39 @@ globalThis.lab = {
       rtc: rtc(localId, peerId, role),
       reconnectTimeout: 100,
     });
+  },
+  // WebSocket client that requires an endpoint session with the harness
+  async connectSecure(url, fingerprint) {
+    const protection = {
+      session: 'required',
+      trusted: [fingerprint],
+      protect: ['secure'],
+    };
+    const secure = await Metacom.connect(url, { protection });
+    try {
+      await secure.load('test');
+      const reply = await secure.api.test.hello({ name: 'browser' });
+      const server = await secure.api.test.who();
+      const own = toJson(secure.protection);
+      const sealed = await exerciseSealed(secure);
+      const { active } = secure;
+      const binding = await exchangeBinding(secure);
+      return { reply, server, protection: own, active, sealed, binding };
+    } finally {
+      secure.close();
+    }
+  },
+  protection() {
+    return toJson(client.protection);
+  },
+  hostProtection(peerId) {
+    return toJson(host.protection(peerId));
+  },
+  sdpFingerprints() {
+    return peerConnections.map((pc) => ({
+      local: fingerprintOf(pc.localDescription),
+      remote: fingerprintOf(pc.remoteDescription),
+    }));
   },
   async exercise(marker) {
     await client.load('test');
@@ -115,17 +246,7 @@ globalThis.lab = {
     return { marker, bytes: bytes().length, active: client.active };
   },
   async startWorker() {
-    registration = await navigator.serviceWorker.register('/worker.mjs', {
-      type: 'module',
-    });
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller) {
-      await new Promise((resolve) => {
-        navigator.serviceWorker.addEventListener('controllerchange', resolve, {
-          once: true,
-        });
-      });
-    }
+    registration = await controlledBy('/worker.mjs', { type: 'module' });
     return registration.scope;
   },
   async attachOwner() {
@@ -148,6 +269,34 @@ globalThis.lab = {
     if (localSum !== 5) {
       throw new Error('Worker local RPC mismatch');
     }
+  },
+  // Tab of the worker at /ws/, whose upstream is the harness server
+  async connectSealedWorker() {
+    const options = { type: 'module', scope: '/ws/' };
+    await controlledBy('/ws/worker.mjs', options);
+    const tab = await Metacom.connect(location.origin, {
+      worker: navigator.serviceWorker.controller,
+      reconnectTimeout: 100,
+    });
+    try {
+      await new Promise((resolve) => {
+        const check = () => {
+          if (tab.protection.endpoint.state !== 'established') return;
+          tab.off('protection', check);
+          resolve();
+        };
+        tab.on('protection', check);
+        check();
+      });
+      const sealed = await exerciseSealed(tab);
+      const protection = toJson(tab.protection);
+      return { sealed, protection };
+    } finally {
+      tab.close();
+    }
+  },
+  exerciseSealed() {
+    return exerciseSealed(client);
   },
   ownerClosed() {
     return owner?.closed ?? true;

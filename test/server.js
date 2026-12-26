@@ -1,5 +1,6 @@
 'use strict';
 
+const { once } = require('node:events');
 const http = require('node:http');
 const timers = require('node:timers/promises');
 const { randomUUID } = require('node:crypto');
@@ -7,20 +8,11 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const { Server, Session } = require('../lib/server.js');
-const { ProtocolClient } = require('./websocket/protocolClient.js');
-
-const parseStatusCode = (statusLine) => {
-  if (!statusLine) return null;
-  const parts = statusLine.split(' ');
-  const code = parseInt(parts[1], 10);
-  return Number.isFinite(code) ? code : null;
-};
-
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
+const { logger, startServer } = require('./helpers/server.js');
+const {
+  ProtocolClient,
+  parseStatusCode,
+} = require('./websocket/protocolClient.js');
 
 class ProcedureMock {
   constructor({ access, ...options }) {
@@ -49,17 +41,16 @@ test('Server / calls', async (t) => {
       },
     },
   };
-  const noop = () => {};
   const options = {
     host: 'localhost',
-    port: 8003,
+    port: 0,
     protocol: 'http',
     timeouts: { bind: 100 },
     queue: { concurrency: 100, size: 100, timeout: 5_000 },
     generateId: randomUUID,
   };
   const application = {
-    console: { log: noop, info: noop, warn: noop, error: noop, debug: noop },
+    console: logger,
     static: { constructor: { name: 'Static' } },
     auth: { saveSession: async () => {} },
     getMethod: (unit, _version, method) => new ProcedureMock(api[unit][method]),
@@ -68,8 +59,10 @@ test('Server / calls', async (t) => {
   let server = null;
 
   t.beforeEach(async () => {
-    server = new Server(application, options);
+    // Own port for each test: fetch keeps connections of the closed server
+    server = new Server(application, { ...options, port: 0 });
     await server.listen();
+    options.port = server.httpServer.address().port;
   });
 
   t.afterEach(async () => {
@@ -179,9 +172,7 @@ test('Server / calls', async (t) => {
 });
 
 test('Server / listen retries busy port without timeouts', async () => {
-  const noop = () => {};
-  const console = { log: noop, info: noop, warn: noop, error: noop };
-  const application = { console, auth: {}, getMethod: () => null };
+  const application = { console: logger, auth: {}, getMethod: () => null };
   const options = { host: 'localhost', port: 8005, protocol: 'http' };
   const blocker = http.createServer();
   await new Promise((resolve) => {
@@ -193,10 +184,63 @@ test('Server / listen retries busy port without timeouts', async () => {
   blocker.close();
 });
 
+test('Server / listen announces success once after retries', async (t) => {
+  const blocker = http.createServer();
+  await once(blocker.listen(0, '127.0.0.1'), 'listening');
+  t.after(() => blocker.close());
+  const { port } = blocker.address();
+  const messages = [];
+  let failures = 0;
+  const info = (message) => messages.push(message);
+  const warn = () => {
+    failures++;
+    if (failures === 2) blocker.close();
+  };
+  const application = { console: { ...logger, info, warn } };
+  const timeouts = { bind: 20 };
+  const options = { host: '127.0.0.1', port, protocol: 'http', timeouts };
+  const server = new Server(application, { ...options, retry: 10 });
+  const { httpServer } = server;
+  const initial = httpServer.listenerCount('listening');
+  await server.listen();
+  t.after(() => server.close());
+  assert.ok(failures >= 2);
+  assert.deepStrictEqual(messages, [`Listen port ${port}`]);
+  assert.strictEqual(httpServer.listenerCount('listening'), initial);
+});
+
+test('Server / listen leaves no handlers after the last retry', async (t) => {
+  const blocker = http.createServer();
+  await once(blocker.listen(0, '127.0.0.1'), 'listening');
+  t.after(() => blocker.close());
+  const { port } = blocker.address();
+  const timeouts = { bind: 20 };
+  const options = { host: '127.0.0.1', port, protocol: 'http', timeouts };
+  const server = new Server({ console: logger }, { ...options, retry: 3 });
+  const { httpServer } = server;
+  const count = (name) => httpServer.listenerCount(name);
+  const initial = [count('listening'), count('error')];
+  await assert.rejects(server.listen(), { code: 'EADDRINUSE' });
+  assert.deepStrictEqual([count('listening'), count('error')], initial);
+});
+
+test('Server / reports errors after listen and keeps serving', async (t) => {
+  const errors = [];
+  const error = (value) => errors.push(value);
+  const application = { console: { ...logger, error } };
+  const { server, port } = await startServer(t, {}, application);
+  const first = new Error('accept EMFILE');
+  const second = new Error('accept ENFILE');
+  server.httpServer.emit('error', first);
+  server.httpServer.emit('error', second);
+  assert.deepStrictEqual(errors, [first, second]);
+  const client = new ProtocolClient(`ws://127.0.0.1:${port}/`);
+  t.after(() => client.close());
+  await once(client, 'open');
+});
+
 test('Server / rejects oversized requests', async (t) => {
-  const noop = () => {};
-  const console = { log: noop, info: noop, warn: noop, error: noop };
-  const application = { console, auth: {}, getMethod: () => null };
+  const application = { console: logger, auth: {}, getMethod: () => null };
   const limits = { maxBodySize: 64, maxMessageSize: 64 };
   const options = { host: 'localhost', port: 8006, protocol: 'http' };
   const server = new Server(application, { ...options, ...limits });

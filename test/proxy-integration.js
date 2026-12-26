@@ -6,20 +6,14 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const { Server } = require('../lib/server.js');
+const { logger, readText } = require('./helpers/server.js');
+const { createEnvironment, createWorker } = require('./helpers/worker.js');
 const { Metacom } = require('../lib/metacom.js');
 const { MetacomProxy } = require('../lib/proxy.js');
 const { ClientEventTransport } = require('../lib/client.js');
 
-const { emitWarning } = process;
-process.emitWarning = (warning, type, ...args) => {
-  if (type === 'ExperimentalWarning') return;
-  emitWarning(warning, type, ...args);
-};
-
 const DELIVERY_MS = 50;
 const PAYLOAD = 'hello from server';
-
-const noop = () => {};
 
 const api = {
   hello: async ({ name }) => `Hello, ${name}`,
@@ -29,9 +23,7 @@ const api = {
   },
   readUpload: async ({ id }, context) => {
     const stream = context.client.getStream(id);
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-    const data = Buffer.concat(chunks).toString('utf8');
+    const data = await readText(stream);
     return { name: stream.name, size: stream.size, data };
   },
   download: async ({ name, id }, context) => {
@@ -46,7 +38,6 @@ const api = {
 };
 
 const clients = new Set();
-const logger = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 const application = { console: logger };
 
 // Every call records its client: all tabs share one through the worker
@@ -69,35 +60,17 @@ const createServer = async () => {
   return server;
 };
 
-const createEnvironment = (port) => {
-  const listeners = [];
-  return {
-    location: { protocol: 'http:', host: `127.0.0.1:${port}` },
-    addEventListener(type, listener) {
-      listeners.push({ type, listener });
-    },
-    dispatch(event) {
-      for (const { type, listener } of listeners) {
-        if (type === 'message') listener(event);
-      }
-    },
-  };
-};
-
 test('MetacomProxy with Server', async (t) => {
   const server = await createServer();
   const { port } = server.httpServer.address();
-  const environment = createEnvironment(port);
+  const environment = createEnvironment(`127.0.0.1:${port}`);
   globalThis.self = environment;
   const proxy = new MetacomProxy();
   await proxy.open();
   const tabs = [];
 
   const connect = async (id) => {
-    const postMessage = (data, ports = []) => {
-      environment.dispatch({ data, ports, source: { id } });
-    };
-    const worker = { postMessage };
+    const worker = createWorker(environment, id);
     const url = `ws://127.0.0.1:${port}`;
     const transport = new ClientEventTransport(url);
     const tab = new Metacom(url, transport, { worker });
@@ -193,16 +166,14 @@ test('MetacomProxy with Server', async (t) => {
 test('MetacomProxy with Server over HTTP', async (t) => {
   const server = await createServer();
   const { port } = server.httpServer.address();
-  const environment = createEnvironment(port);
+  const environment = createEnvironment(`127.0.0.1:${port}`);
   globalThis.self = environment;
   const proxy = new MetacomProxy({ url: `http://127.0.0.1:${port}/api` });
   await proxy.open();
-  const postMessage = (data, ports = []) => {
-    environment.dispatch({ data, ports, source: { id: 'tab' } });
-  };
+  const worker = createWorker(environment, 'tab');
   const url = `ws://127.0.0.1:${port}`;
   const transport = new ClientEventTransport(url);
-  const tab = new Metacom(url, transport, { worker: { postMessage } });
+  const tab = new Metacom(url, transport, { worker });
   t.after(async () => {
     tab.close();
     proxy.close();
