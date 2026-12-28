@@ -8,3 +8,5 @@ node_modules
 .claude/skills
 .example
 .reslop
+.plan
+.agents
