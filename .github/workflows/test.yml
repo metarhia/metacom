@@ -13,11 +13,13 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
-          - macos-latest
+        include:
+          - os: macos-latest
+            node: latest
     steps:
       - uses: actions/checkout@v4
       - name: Use Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ matrix.node }}
       - uses: actions/cache@v4
@@ -26,5 +28,14 @@ jobs:
           key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-node-
-      - run: npm ci
+      # Temporary while Metautil comes from Git: npm 12 refuses Git
+      # dependencies by default, and npm 11.12 of Node.js 25 refuses direct
+      # ones with --allow-git=root
+      - run: npm ci --allow-git=all
+      # The tracked bundle has to be the build of its sources
+      - name: Check the browser build
+        if: runner.os == 'Linux'
+        run: |
+          npm run build
+          git diff --exit-code -- metacom.mjs
       - run: npm test

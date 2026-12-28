@@ -1,165 +1,27 @@
 'use strict';
 
 const { test } = require('node:test');
-const assert = require('node:assert');
+const assert = require('node:assert/strict');
 
-const { chunkEncode, chunkDecode } = require('../lib/chunks-node.js');
+const codec = require('../lib/chunks-node.js');
+const { testCodec } = require('./helpers/chunks.js');
 
-test('Chunk / chunkEncode', async (t) => {
-  await t.test('encodes string ID and payload', () => {
-    const id = 'test-id';
-    const payload = new Uint8Array([1, 2, 3, 4, 5]);
-    const chunk = chunkEncode(id, payload);
+const { chunkEncode, chunkDecode } = codec;
 
-    assert.ok(chunk instanceof Uint8Array);
-    assert.strictEqual(chunk[0], 7);
-    assert.strictEqual(chunk.length, 1 + 7 + 5);
-  });
+testCodec(codec);
 
-  await t.test('handles empty payload', () => {
-    const id = 'test';
-    const payload = new Uint8Array([]);
-    const chunk = chunkEncode(id, payload);
-
-    assert.strictEqual(chunk[0], 4);
-    assert.strictEqual(chunk.length, 1 + 4);
-  });
-
-  await t.test('handles single character ID', () => {
-    const id = 'a';
-    const payload = new Uint8Array([42]);
-    const chunk = chunkEncode(id, payload);
-
-    assert.strictEqual(chunk[0], 1);
-    assert.strictEqual(chunk.length, 1 + 1 + 1);
-  });
-
-  await t.test('handles UTF-8 characters', () => {
-    const id = 'тест';
-    const payload = new Uint8Array([1, 2, 3]);
-    const chunk = chunkEncode(id, payload);
-
-    // UTF-8 encoded length is longer than character count
-    assert.ok(chunk[0] > 4);
-    assert.ok(chunk instanceof Uint8Array);
-  });
-
-  await t.test('throws error for ID exceeding 255 bytes', () => {
-    const id = 'a'.repeat(256);
-    const payload = new Uint8Array([1]);
-
-    assert.throws(
-      () => chunkEncode(id, payload),
-      /ID length \d+ exceeds maximum of 255 characters/,
-    );
-  });
-
-  await t.test('accepts maximum ID length of 255 bytes', () => {
-    const id = 'a'.repeat(255);
-    const payload = new Uint8Array([1]);
-    const chunk = chunkEncode(id, payload);
-
-    assert.strictEqual(chunk[0], 255);
-    assert.strictEqual(chunk.length, 1 + 255 + 1);
-  });
+test('Chunk / Node.js: decodes Buffer input', () => {
+  const chunk = Buffer.from(chunkEncode('buf-id', new Uint8Array([1, 2])));
+  const { id, payload } = chunkDecode(chunk);
+  assert.equal(id, 'buf-id');
+  assert.deepEqual([...payload], [1, 2]);
 });
 
-test('Chunk / chunkDecode', async (t) => {
-  await t.test('decodes chunk back to ID and payload', () => {
-    const originalId = 'test-id';
-    const originalPayload = new Uint8Array([1, 2, 3, 4, 5]);
-    const chunk = chunkEncode(originalId, originalPayload);
-
-    const { id, payload } = chunkDecode(chunk);
-
-    assert.strictEqual(id, originalId);
-    assert.deepStrictEqual(payload, originalPayload);
-  });
-
-  await t.test('handles empty payload', () => {
-    const originalId = 'test';
-    const originalPayload = new Uint8Array([]);
-    const chunk = chunkEncode(originalId, originalPayload);
-
-    const { id, payload } = chunkDecode(chunk);
-
-    assert.strictEqual(id, originalId);
-    assert.strictEqual(payload.length, 0);
-  });
-
-  await t.test('handles UTF-8 characters', () => {
-    const originalId = '测试';
-    const originalPayload = new Uint8Array([10, 20, 30]);
-    const chunk = chunkEncode(originalId, originalPayload);
-
-    const { id, payload } = chunkDecode(chunk);
-
-    assert.strictEqual(id, originalId);
-    assert.deepStrictEqual(payload, originalPayload);
-  });
-
-  await t.test('handles maximum ID length', () => {
-    const originalId = 'x'.repeat(255);
-    const originalPayload = new Uint8Array([99]);
-    const chunk = chunkEncode(originalId, originalPayload);
-
-    const { id, payload } = chunkDecode(chunk);
-
-    assert.strictEqual(id, originalId);
-    assert.deepStrictEqual(payload, originalPayload);
-  });
-
-  await t.test('decodes Buffer input', () => {
-    const chunk = Buffer.from(chunkEncode('buf-id', new Uint8Array([1, 2])));
-    const { id, payload } = chunkDecode(chunk);
-    assert.strictEqual(id, 'buf-id');
-    assert.deepStrictEqual([...payload], [1, 2]);
-  });
-
-  await t.test('decodes subarray with non-zero byteOffset', () => {
-    const encoded = chunkEncode('off', new Uint8Array([5, 6, 7]));
-    const backing = new Uint8Array(encoded.length + 4);
-    backing.set(encoded, 4);
-    const { id, payload } = chunkDecode(backing.subarray(4));
-    assert.strictEqual(id, 'off');
-    assert.deepStrictEqual([...payload], [5, 6, 7]);
-  });
-});
-
-test('Chunk / encode-decode', async (t) => {
-  await t.test('round-trip with various payloads', () => {
-    const testCases = [
-      { id: 'short', payload: new Uint8Array([1]) },
-      {
-        id: 'medium-id-name',
-        payload: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
-      },
-      { id: 'emoji-🚀', payload: new Uint8Array(Array(100).fill(42)) },
-      { id: 'special!@#$%', payload: new Uint8Array([255, 0, 128, 64, 32]) },
-    ];
-
-    for (const { id: originalId, payload: originalPayload } of testCases) {
-      const chunk = chunkEncode(originalId, originalPayload);
-      const { id, payload } = chunkDecode(chunk);
-      assert.strictEqual(id, originalId);
-      assert.deepStrictEqual(payload, originalPayload);
-    }
-  });
-
-  await t.test('preserves binary data integrity', () => {
-    const id = 'binary-test';
-    const originalPayload = new Uint8Array(256);
-    for (let i = 0; i < 256; i++) {
-      originalPayload[i] = i;
-    }
-
-    const chunk = chunkEncode(id, originalPayload);
-    const { id: decodedId, payload } = chunkDecode(chunk);
-
-    assert.strictEqual(decodedId, id);
-    assert.strictEqual(payload.length, 256);
-    for (let i = 0; i < 256; i++) {
-      assert.strictEqual(payload[i], i);
-    }
-  });
+test('Chunk / Node.js: decodes a view with an offset', () => {
+  const encoded = chunkEncode('off', new Uint8Array([5, 6, 7]));
+  const backing = new Uint8Array(encoded.length + 4);
+  backing.set(encoded, 4);
+  const { id, payload } = chunkDecode(backing.subarray(4));
+  assert.equal(id, 'off');
+  assert.deepEqual([...payload], [5, 6, 7]);
 });

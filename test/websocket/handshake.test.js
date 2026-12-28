@@ -3,17 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
+const { once } = require('node:events');
 const crypto = require('node:crypto');
 
 const { MAGIC, WebsocketServer } = require('#ws');
-const { ProtocolClient } = require('./protocolClient.js');
-
-const parseStatusCode = (statusLine) => {
-  if (!statusLine) return null;
-  const parts = statusLine.split(' ');
-  const code = parseInt(parts[1], 10);
-  return Number.isFinite(code) ? code : null;
-};
+const { ProtocolClient, parseStatusCode } = require('./protocolClient.js');
 
 test('handshake: successful upgrade', async () => {
   const httpServer = http.createServer();
@@ -22,9 +16,7 @@ test('handshake: successful upgrade', async () => {
     // no-op: we only assert that handshake upgraded successfully
   });
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const client = new ProtocolClient(`ws://localhost:${port}`);
@@ -52,9 +44,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -87,9 +77,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -119,9 +107,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -152,9 +138,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -185,9 +169,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -219,9 +201,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -252,9 +232,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -285,9 +263,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -319,9 +295,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -353,9 +327,7 @@ test('handshake: negative cases', async (t) => {
     const tinyWsServer = new WebsocketServer({ server: httpServer });
     tinyWsServer.on('connection', () => {});
 
-    await new Promise((resolve) => {
-      httpServer.listen(0, resolve);
-    });
+    await once(httpServer.listen(0), 'listening');
     const port = httpServer.address().port;
 
     const res = await ProtocolClient.attemptHandshake({
@@ -389,9 +361,7 @@ test('handshake: Sec-WebSocket-Accept correct, no subprotocol', async () => {
   // Terminate immediately to avoid waiting for heartbeat timeouts
   tinyWsServer.on('connection', (connection) => connection.terminate());
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const key = Buffer.from('0123456789abcdef').toString('base64');
@@ -429,9 +399,7 @@ test('handshake: Connection token match is case-insensitive', async () => {
   // Terminate immediately to avoid waiting for heartbeat timeouts
   tinyWsServer.on('connection', (connection) => connection.terminate());
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const res = await ProtocolClient.attemptHandshake({
@@ -462,9 +430,7 @@ test('handshake: rejects upgrade when path does not match', async () => {
   });
   tinyWsServer.on('connection', () => {});
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const res = await ProtocolClient.attemptHandshake({
@@ -494,9 +460,7 @@ test('handshake: verifyClient can reject upgrade', async () => {
   });
   tinyWsServer.on('connection', () => {});
 
-  await new Promise((resolve) => {
-    httpServer.listen(0, resolve);
-  });
+  await once(httpServer.listen(0), 'listening');
   const port = httpServer.address().port;
 
   const res = await ProtocolClient.attemptHandshake({

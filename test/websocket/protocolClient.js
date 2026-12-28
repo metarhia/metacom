@@ -361,4 +361,4 @@ class ProtocolClient extends EventEmitter {
   }
 }
 
-module.exports = { ProtocolClient };
+module.exports = { ProtocolClient, parseStatusCode };
