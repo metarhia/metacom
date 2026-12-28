@@ -712,7 +712,17 @@ export interface RouterUpstreamStatus {
   replaced: boolean;
 }
 
-export class MetacomRouter extends Emitter {
+export interface RouterPort extends PeerPortLike {
+  start(): void;
+  close(): void;
+  hops?(): ProtectionHop[];
+  // Seal a stream refusal in the receiving session or throw.
+  postSealed?(data: string): void;
+}
+
+export class MetacomRouter<
+  Port extends RouterPort = MessagePort,
+> extends Emitter {
   readonly instance: string;
   readonly server: Metacom | null;
   readonly active: boolean;
@@ -735,7 +745,7 @@ export class MetacomRouter extends Emitter {
   // A failed write is reported through 'error' and the other ports continue.
   broadcast(name: string, data?: unknown): void;
   attach(
-    port: MessagePort,
+    port: Port,
     options?: {
       id?: string;
       clientId?: string;
@@ -743,8 +753,8 @@ export class MetacomRouter extends Emitter {
     },
   ): void;
   detach(id: string): void;
-  port(id: string): MessagePort | undefined;
-  receive(port: MessagePort, data: unknown): void;
+  port(id: string): Port | undefined;
+  receive(port: Port, data: unknown, sealed?: boolean): void;
 }
 
 export interface PeerOptions extends UnclaimedStreamOptions {

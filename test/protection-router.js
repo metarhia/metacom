@@ -90,8 +90,6 @@ test('Router protection: a port that describes itself is read', async (t) => {
   assert.deepEqual(links(result), ['webrtc']);
 });
 
-const isError = ({ error }) => error !== undefined;
-
 // Port that marks what arrived sealed, its uploads stay in the worker
 const attachSealed = (t) => {
   const router = new MetacomRouter({ localStreams: true });
@@ -110,9 +108,9 @@ const attachSealed = (t) => {
     send({ type: 'stream', id: 's', name: 'x', size }, sealed);
   const callRead = (id, sealed) =>
     send({ type: 'call', id, method: 'files/read', args: { id: 's' } }, sealed);
-  const reply = async (id, check = () => true) => {
+  const reply = async (id) => {
     const packets = () => port.packets.map((data) => JSON.parse(data));
-    const isReply = (packet) => packet.id === id && check(packet);
+    const isReply = (packet) => packet.id === id;
     const find = () => packets().find(isReply);
     await until(() => find() !== undefined);
     return find();
@@ -148,12 +146,16 @@ test('Router protection: a sealed init replaces a plain one', async (t) => {
 });
 
 test('Router protection: an upload past its size is answered', async (t) => {
-  const { upload, reply, chunk, port } = attachSealed(t);
+  const { upload, chunk, port } = attachSealed(t);
+  const sealed = [];
+  port.postSealed = (data) => sealed.push(JSON.parse(data));
   upload(true, 2);
   chunk(true);
-  const { error } = await reply('s', isError);
-  assert.equal(error.message, 'Stream exceeded its declared size');
-  assert.equal(port.packets.length, 1, 'no end without a reason before');
+  await until(() => sealed.length > 0);
+  assert.equal(sealed[0].id, 's');
+  assert.equal(sealed[0].error.message, 'Stream exceeded its declared size');
+  assert.equal(sealed.length, 1);
+  assert.deepEqual(port.packets, []);
 });
 
 test('Router protection: an ended plain upload is replaced', async (t) => {
@@ -260,6 +262,11 @@ test('Router protection: a stream does not answer a call', async (t) => {
   chunk();
   send({ type: 'stream', id: 's', status: 'end' });
   send({ ...init, size: -1 });
+  const sealed = [];
+  port.postSealed = (data) => sealed.push(JSON.parse(data));
+  router.receive(port, JSON.stringify({ ...init, size: -1 }), true);
+  assert.equal(sealed[0].id, '');
+  assert.equal(sealed[0].error.code, 400);
   await new Promise(setImmediate);
   const errors = replies().filter(({ error }) => error);
   assert.deepEqual(

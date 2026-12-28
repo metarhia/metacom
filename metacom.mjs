@@ -6028,12 +6028,19 @@ class LocalRouter {
   }
 
   // A failed write cannot be answered on the same port.
-  static post(owner, port, data, broadcast = false) {
+  static post(owner, port, data, mode = '') {
     try {
-      port.postMessage(data);
+      if (mode === 'sealed' && !LocalRouter.isLocalPort(port)) {
+        if (!port.postSealed) return false;
+        port.postSealed(data);
+      } else {
+        port.postMessage(data);
+      }
       return true;
     } catch (error) {
-      if (!broadcast || !isProtectionRefusal(error)) emitError(owner, error);
+      if (mode !== 'broadcast' || !isProtectionRefusal(error)) {
+        emitError(owner, error);
+      }
       return false;
     }
   }
@@ -6051,9 +6058,10 @@ class LocalRouter {
     this.#worker = worker;
   }
 
-  sendError(port, id, error) {
+  sendError(port, id, error, sealed = false) {
     const packet = { type: 'callback', id, error };
-    LocalRouter.post(this.#owner, port, JSON.stringify(packet));
+    const mode = sealed ? 'sealed' : '';
+    LocalRouter.post(this.#owner, port, JSON.stringify(packet), mode);
     return null;
   }
 
@@ -6072,7 +6080,9 @@ class LocalRouter {
   broadcast(name, data, except = null) {
     const packet = encodeEvent(name, data);
     for (const port of this.ports.keys()) {
-      if (port !== except) LocalRouter.post(this.#owner, port, packet, true);
+      if (port !== except) {
+        LocalRouter.post(this.#owner, port, packet, 'broadcast');
+      }
     }
   }
 
@@ -7714,7 +7724,7 @@ class MetacomRouter extends Emitter {
     if (typeof name !== 'string') return;
     const { unit } = parseMethod(name);
     for (const [port, { units }] of this.#ports) {
-      if (units.has(unit)) LocalRouter.post(this, port, data, true);
+      if (units.has(unit)) LocalRouter.post(this, port, data, 'broadcast');
     }
   }
 
@@ -7724,13 +7734,14 @@ class MetacomRouter extends Emitter {
     if (typeof data === 'string') {
       return void this.#receivePacket(port, jsonParse(data), data, sealed);
     }
-    if (ArrayBuffer.isView(data)) this.#forwardChunk(port, data);
+    if (ArrayBuffer.isView(data)) this.#forwardChunk(port, data, sealed);
   }
 
   #receivePacket(port, packet, data, sealed) {
-    if (!packet) return void this.#local.sendError(port, '', BAD_REQUEST);
+    if (!packet || !isId(packet.id)) {
+      return void this.#local.sendError(port, '', BAD_REQUEST, sealed);
+    }
     const { type, id } = packet;
-    if (!isId(id)) return void this.#local.sendError(port, '', BAD_REQUEST);
     if (type === 'call') {
       return void this.#dispatchCall(port, packet, data, sealed);
     }
@@ -7739,10 +7750,10 @@ class MetacomRouter extends Emitter {
       return void this.#forwardStream(port, packet, data, sealed);
     }
     if (type === 'metacom:stream') {
-      const protect = packet.protect === true && isLocalPort(port);
+      const protect = sealed || (packet.protect === true && isLocalPort(port));
       return void this.#expectStream(port, id, protect);
     }
-    this.#local.sendError(port, id, BAD_REQUEST);
+    this.#local.sendError(port, id, BAD_REQUEST, sealed);
   }
 
   // Cancel stops the call of the same port only, other ids are ignored
@@ -7821,11 +7832,11 @@ class MetacomRouter extends Emitter {
 
   // The reply to a call is its handler's alone: a stream refused while a
   // call of the port with the same id runs is answered without the id
-  #refuseStream(port, id, error) {
+  #refuseStream(port, id, error, sealed) {
     if (!this.#ports.has(port)) return;
     const isLocal = this.#invocations.get(id)?.port === port;
     const isCall = isLocal || this.#calls.get(id)?.port === port;
-    this.#local.sendError(port, isCall ? '' : id, error);
+    this.#local.sendError(port, isCall ? '' : id, error, sealed);
   }
 
   // With localIntrospection units that all have local methods are answered
@@ -7937,7 +7948,7 @@ class MetacomRouter extends Emitter {
   #failUpload(id, stream, error) {
     if (!this.#streams.remove(id, stream)) return;
     stream.readable?.abort();
-    this.#local.sendError(stream.port, id, error);
+    this.#local.sendError(stream.port, id, error, stream.protect);
     const isOpen = stream.forwarded && stream.upstream === this.#upstream;
     if (isOpen) this.#terminateUpstream(id);
   }
@@ -7957,7 +7968,7 @@ class MetacomRouter extends Emitter {
     const { id, status } = packet;
     const existing = this.#streams.get(id);
     if (existing && existing.port !== port) {
-      return void this.#refuseStream(port, id, BAD_REQUEST);
+      return void this.#refuseStream(port, id, BAD_REQUEST, sealed);
     }
     if (status === 'terminate' && existing && !existing.upload) {
       this.#streams.delete(id);
@@ -7967,16 +7978,16 @@ class MetacomRouter extends Emitter {
     }
     if (!this.#localStreams && !this.active) {
       this.#streams.delete(id);
-      return void this.#refuseStream(port, id, SERVICE_UNAVAILABLE);
+      return void this.#refuseStream(port, id, SERVICE_UNAVAILABLE, sealed);
     }
     if (status === undefined) {
       return void this.#startUpload(port, packet, data, sealed);
     }
     if (!isOpenUpload(existing) || !FINAL_STATUSES.includes(status)) {
-      return void this.#refuseStream(port, id, BAD_REQUEST);
+      return void this.#refuseStream(port, id, BAD_REQUEST, sealed);
     }
     if (this.#holdsUpload(existing)) {
-      return void this.#endHeld(port, id, existing, status);
+      return void this.#endHeld(port, id, existing, status, sealed);
     }
     const isRelayed = this.#relayUpload(id, existing, packet, data);
     if (isRelayed) this.#finishUpload(id, existing);
@@ -7992,7 +8003,7 @@ class MetacomRouter extends Emitter {
     const isForged = sealed && isPlainUpload(existing, port);
     const isTaken = existing !== undefined && !isForged;
     if (isTaken || !isStreamMeta(name, size)) {
-      return void this.#refuseStream(port, id, BAD_REQUEST);
+      return void this.#refuseStream(port, id, BAD_REQUEST, sealed);
     }
     if (isForged) {
       this.#streams.delete(id);
@@ -8001,7 +8012,7 @@ class MetacomRouter extends Emitter {
     const { quota, callTimeout } = this.#ports.get(port);
     const isAccepted = !this.#localStreams || quota.accepts(id, name);
     if (!isAccepted || this.#streams.isFull(port)) {
-      return void this.#refuseStream(port, id, TOO_MANY_STREAMS);
+      return void this.#refuseStream(port, id, TOO_MANY_STREAMS, sealed);
     }
     const stream = this.#createUpload(port, packet, data, sealed);
     if (this.#localStreams) {
@@ -8014,7 +8025,7 @@ class MetacomRouter extends Emitter {
   }
 
   // A sealed upload may take the place of this one while it waits
-  #endHeld(port, id, stream, status) {
+  #endHeld(port, id, stream, status, sealed) {
     const { readable } = stream;
     if (status !== 'end') {
       this.#streams.delete(id);
@@ -8022,7 +8033,8 @@ class MetacomRouter extends Emitter {
     }
     const fail = ({ message }) => {
       if (this.#streams.get(id) !== stream) return;
-      this.#refuseStream(port, id, { message, code: 400 });
+      const error = { message, code: 400 };
+      this.#refuseStream(port, id, error, sealed || stream.protect);
     };
     const finish = () => void this.#streams.remove(id, stream);
     readable.close().catch(fail).finally(finish);
@@ -8171,12 +8183,12 @@ class MetacomRouter extends Emitter {
   }
 
   // The first chunk ends the deadline of an upload that waits
-  #forwardChunk(port, data) {
+  #forwardChunk(port, data, sealed) {
     if (!this.#localStreams && !this.active) return;
     const { id, payload } = chunkDecode(data);
     const stream = this.#streams.get(id);
     if (!isOpenUpload(stream) || stream.port !== port) {
-      return void this.#refuseStream(port, id, BAD_REQUEST);
+      return void this.#refuseStream(port, id, BAD_REQUEST, sealed);
     }
     stream.expires = 0;
     if (this.#holdsUpload(stream)) {
@@ -8187,7 +8199,8 @@ class MetacomRouter extends Emitter {
         if (current && current !== stream) return;
         this.#streams.delete(id);
         readable.abort(error);
-        this.#refuseStream(port, id, { message: error.message, code: 400 });
+        const reason = { message: error.message, code: 400 };
+        this.#refuseStream(port, id, reason, sealed || stream.protect);
       });
       return;
     }
@@ -8199,7 +8212,7 @@ class MetacomRouter extends Emitter {
   #expectStream(port, id, protect) {
     if (this.#streams.has(id)) return;
     if (this.#streams.isFull(port)) {
-      return void this.#refuseStream(port, id, TOO_MANY_STREAMS);
+      return void this.#refuseStream(port, id, TOO_MANY_STREAMS, protect);
     }
     const { callTimeout } = this.#ports.get(port);
     const expires = Date.now() + 2 * callTimeout;

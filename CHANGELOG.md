@@ -2,6 +2,8 @@
 
 ## [Unreleased][unreleased]
 
+- For a refused sealed upload, `MetacomRouter` uses the custom network
+  port's `postSealed(data)`. Without it the port gets no such reply.
 - Connection limits on calls, malformed packets, streams, messages, HTTP
   bodies and pending bytes, and the server's `messageTimeout`, require
   positive safe integers. Omit a limit to use the default. Invalid values

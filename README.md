@@ -1304,9 +1304,17 @@ const download = metacom.createReadable({ protect: true });
   event, and a stream with `protect` (`createStream`, `createReadable`,
   `createBlobUploader`), go sealed with every packet and chunk. A call
   made while the session is negotiated waits for it, in order with the rest.
-  Nothing protected is ever written unsealed: without a session it fails
-  with `EPROTECTION` before anything is written, also when a call queued
-  offline is flushed into a connection without one.
+  On the built-in network transports, protected traffic fails with
+  `EPROTECTION` before any write without a session. This also applies when
+  a call queued offline reaches a connection without a session.
+- A custom network port attached to `MetacomRouter` marks a verified
+  incoming packet or chunk with `sealed: true` on its message event.
+  For a refusal of a sealed upload, even before the stream exists, the
+  router calls `port.postSealed(data)` with the JSON callback. Seal it in
+  that session or throw. If the method is missing or fails, the router
+  skips the reply and the sender can time out. It never retries through
+  `postMessage`. Local `MessagePort` traffic between a tab and its worker
+  is unchanged.
 - `context.sealed` is true when the call arrived sealed in the session of its
   connection, so `context.protection.endpoint.peer` made it: authorize by that
   key only such calls. A stream from `context.createStream` is sealed when its

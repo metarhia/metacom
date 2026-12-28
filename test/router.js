@@ -582,6 +582,70 @@ test('Router: with forwards an upload goes only with its call', async (t) => {
 
 const initOf = (id, size = 1) => ({ type: 'stream', id, name: 'f', size });
 
+test('Router: sealed stream refusals before and after init', async (t) => {
+  const router = new MetacomRouter({
+    localStreams: true,
+    maxUnclaimedStreams: 1,
+  });
+  t.after(() => router.close());
+  const port = new RouterPort();
+  port.hops = () => [webrtcHop('remote')];
+  const refusals = [];
+  port.postSealed = (data) => {
+    const { id, error } = JSON.parse(data);
+    refusals.push([id, error.code]);
+  };
+  router.attach(port);
+  const send = (packet) => {
+    const data = JSON.stringify(packet);
+    port.dispatch('message', { data, sealed: true });
+  };
+  send(initOf('bad', -1));
+  router.receive(port, '{', true);
+  send(initOf('first'));
+  send(initOf('full'));
+  router.receive(port, chunkEncode('missing', Uint8Array.of(1)), true);
+  router.receive(port, chunkEncode('first', Uint8Array.of(1, 2)), true);
+  await settle();
+  send(initOf('short'));
+  send({ type: 'stream', id: 'short', status: 'end' });
+  await settle();
+  assert.deepEqual(refusals, [
+    ['bad', 400],
+    ['', 400],
+    ['full', 429],
+    ['missing', 400],
+    ['first', 400],
+    ['short', 400],
+  ]);
+  assert.deepEqual(port.packets, []);
+  router.receive(port, JSON.stringify(initOf('plain', -1)));
+  assert.equal(JSON.parse(port.packets[0]).id, 'plain');
+});
+
+test('Router: a failed sealed refusal never falls back to a plain one', (t) => {
+  const router = new MetacomRouter({ localStreams: true });
+  t.after(() => router.close());
+  const port = new RouterPort();
+  port.hops = () => [webrtcHop('remote')];
+  router.attach(port);
+  const data = JSON.stringify(initOf('bad', -1));
+  router.receive(port, data, true);
+  const failure = new Error('Session closed');
+  const errors = [];
+  router.on('error', (error) => errors.push(error));
+  port.postSealed = () => {
+    throw failure;
+  };
+  router.receive(port, data, true);
+  assert.deepEqual(port.packets, []);
+  assert.deepEqual(errors, [failure]);
+  const tab = new RouterPort();
+  router.attach(tab);
+  router.receive(tab, data, true);
+  assert.equal(JSON.parse(tab.packets[0]).error.code, 400);
+});
+
 test('Router: a call goes with all uploads it lists or not', async (t) => {
   const forwards = (unit) => unit === 'files';
   const tab = await startWorkerTab(t, { forwards });
