@@ -1,7 +1,7 @@
 # Metacom backlog
 
-Branch baseline [#573](https://github.com/metarhia/metacom/pull/573) at
-`d395693`. Priorities indicate the order of work within the current branch.
+This list tracks [PR #573](https://github.com/metarhia/metacom/pull/573)
+from its December 26, 2026 baseline. Priorities indicate the order of work.
 Checked items include the regression tests or commands that verify them.
 
 ## P0 · Delivery and resource lifetime
