@@ -65,13 +65,13 @@
     "node": ">=22"
   },
   "dependencies": {
-    "metautil": "^5.5.2"
+    "metautil": "git+https://github.com/metarhia/metautil.git#alternative"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "eslint": "^10.14.0",
     "eslint-config-metarhia": "^10.0.1",
-    "metarhia-build": "^0.0.3",
+    "metarhia-build": "git+https://github.com/metarhia/metarhia-build.git#alternative",
     "metaskills": "^1.0.6",
     "prettier": "^3.10.0",
     "typescript": "^7.0.2"
